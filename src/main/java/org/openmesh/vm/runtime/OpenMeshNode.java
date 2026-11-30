@@ -52,6 +52,8 @@ public final class OpenMeshNode implements AutoCloseable {
     private final Duration retryInterval;
     private final Duration callTimeout;
     private final int maxMailboxSize;
+    private final int maxMailboxBytes;
+    private final int maxInboundQueue;
     private final int maxReplicas;
     private final int maxDirectoryEntries;
 
@@ -88,6 +90,8 @@ public final class OpenMeshNode implements AutoCloseable {
         this.retryInterval = builder.retryInterval;
         this.callTimeout = builder.callTimeout;
         this.maxMailboxSize = builder.maxMailboxSize;
+        this.maxMailboxBytes = builder.maxMailboxBytes;
+        this.maxInboundQueue = builder.maxInboundQueue;
         this.maxReplicas = builder.maxReplicas;
         this.maxDirectoryEntries = builder.maxDirectoryEntries;
         this.transport = new TcpTransport(selfId, requestedPort);
@@ -705,8 +709,13 @@ public final class OpenMeshNode implements AutoCloseable {
                     "unexpected HELLO after handshake from " + hello.nodeId());
             return;
         }
-        inboundQueues.computeIfAbsent(from, ignored -> new SerialExecutor(actorExecutor))
-                .execute(() -> handleMessage(from, message));
+        SerialExecutor queue = inboundQueues.computeIfAbsent(from,
+                ignored -> new SerialExecutor(actorExecutor, maxInboundQueue));
+        if (!queue.submit(() -> handleMessage(from, message))) {
+            LOG.log(System.Logger.Level.WARNING,
+                    "[" + selfId + "] inbound queue for " + from
+                            + " is full; dropping " + message.getClass().getSimpleName());
+        }
     }
 
     private void handleMessage(String from, WireMessage message) {
@@ -830,6 +839,16 @@ public final class OpenMeshNode implements AutoCloseable {
                             + sync.version());
             return;
         }
+        long mailboxBytes = 0;
+        for (Message message : sync.mailbox()) {
+            mailboxBytes += message.payloadDirect().length;
+        }
+        if (mailboxBytes > maxMailboxBytes) {
+            LOG.log(System.Logger.Level.WARNING,
+                    "rejecting replica snapshot for " + sync.actor() + ": mailbox "
+                            + mailboxBytes + " bytes exceeds limit " + maxMailboxBytes);
+            return;
+        }
         if (!replicas.containsKey(sync.actor()) && replicas.size() >= maxReplicas) {
             LOG.log(System.Logger.Level.WARNING,
                     "rejecting replica for " + sync.actor() + ": replica limit reached ("
@@ -951,6 +970,14 @@ public final class OpenMeshNode implements AutoCloseable {
             LOG.log(System.Logger.Level.WARNING,
                     "[" + selfId + "] rejecting stale transfer of " + transfer.actor()
                             + " epoch " + transfer.epoch() + " (current " + currentEpoch + ")");
+            return;
+        }
+        if (!cells.containsKey(transfer.actor())
+                && (cells.size() >= maxDirectoryEntries
+                    || directory.size() >= maxDirectoryEntries)) {
+            LOG.log(System.Logger.Level.WARNING,
+                    "[" + selfId + "] rejecting transfer of " + transfer.actor()
+                            + ": local actor/directory limit reached");
             return;
         }
         ActorCell cell = null;
@@ -1294,7 +1321,7 @@ public final class OpenMeshNode implements AutoCloseable {
         ActorState state = new ActorState(block);
         ActorContext context = new ActorContext(id, ownerNode, state, this::tell);
         return new ActorCell(id, type, ownerNode, epoch, durable, factory.get(), state, context,
-                maxMailboxSize, this::schedule, () -> allocator.free(block));
+                maxMailboxSize, maxMailboxBytes, this::schedule, () -> allocator.free(block));
     }
 
     private void schedule(ActorCell cell) {
@@ -1501,6 +1528,8 @@ public final class OpenMeshNode implements AutoCloseable {
         private final Map<String, Supplier<Actor>> actorTypes = new ConcurrentHashMap<>();
         private int stateCapacity = 1024;
         private int maxMailboxSize = 10_000;
+        private int maxMailboxBytes = 16 * 1024 * 1024;
+        private int maxInboundQueue = 4_096;
         private int maxReplicas = 10_000;
         private int maxDirectoryEntries = 100_000;
         private Duration heartbeatInterval = Duration.ofMillis(200);
@@ -1551,6 +1580,24 @@ public final class OpenMeshNode implements AutoCloseable {
         }
 
         /** Maximum replica snapshots retained from other nodes. */
+        /** Maximum queued payload bytes per actor; further offers are rejected. */
+        public Builder maxMailboxBytes(int bytes) {
+            if (bytes < 1) {
+                throw new IllegalArgumentException("maxMailboxBytes must be positive");
+            }
+            this.maxMailboxBytes = bytes;
+            return this;
+        }
+
+        /** Maximum decoded frames queued per peer. */
+        public Builder maxInboundQueue(int frames) {
+            if (frames < 1) {
+                throw new IllegalArgumentException("maxInboundQueue must be positive");
+            }
+            this.maxInboundQueue = frames;
+            return this;
+        }
+
         public Builder maxReplicas(int replicas) {
             if (replicas < 0) {
                 throw new IllegalArgumentException("maxReplicas must not be negative");

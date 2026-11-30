@@ -13,24 +13,41 @@ import java.util.concurrent.Executor;
 final class SerialExecutor implements Executor {
 
     private final Executor delegate;
+    private final int maxTasks;
     private final ArrayDeque<Runnable> tasks = new ArrayDeque<>();
     private boolean running;
 
     SerialExecutor(Executor delegate) {
-        this.delegate = Objects.requireNonNull(delegate, "delegate");
+        this(delegate, 10_000);
     }
 
-    @Override
-    public void execute(Runnable task) {
+    SerialExecutor(Executor delegate, int maxTasks) {
+        this.delegate = Objects.requireNonNull(delegate, "delegate");
+        this.maxTasks = maxTasks;
+    }
+
+    /** Returns false when the queue is at its bound; the caller should drop and log. */
+    boolean submit(Runnable task) {
         Objects.requireNonNull(task, "task");
         synchronized (this) {
+            if (tasks.size() >= maxTasks) {
+                return false;
+            }
             tasks.addLast(task);
             if (running) {
-                return;
+                return true;
             }
             running = true;
         }
         delegate.execute(this::drain);
+        return true;
+    }
+
+    @Override
+    public void execute(Runnable task) {
+        if (!submit(task)) {
+            throw new IllegalStateException("inbound queue is full");
+        }
     }
 
     private void drain() {

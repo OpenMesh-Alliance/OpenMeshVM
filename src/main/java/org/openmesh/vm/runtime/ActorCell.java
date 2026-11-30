@@ -45,6 +45,7 @@ final class ActorCell {
     private final Consumer<ActorCell> scheduler;
     private final Runnable disposeAction;
     private final int maxMailboxSize;
+    private final int maxMailboxBytes;
     private final AtomicBoolean disposed = new AtomicBoolean();
 
     private final Object mailboxLock = new Object();
@@ -58,6 +59,7 @@ final class ActorCell {
     private volatile String replicaNode;
     private volatile boolean dirty;
     private volatile int mailboxDepth;
+    private volatile long mailboxBytes;
     private volatile long mailboxVersion;
     private volatile long lastSyncedMailboxVersion;
     private volatile long lastFullWarningNanos;
@@ -70,7 +72,7 @@ final class ActorCell {
 
     ActorCell(ActorId id, String type, String ownerNode, long epoch, boolean durable,
               Actor behavior, ActorState state, ActorContext context, int maxMailboxSize,
-              Consumer<ActorCell> scheduler, Runnable disposeAction) {
+              int maxMailboxBytes, Consumer<ActorCell> scheduler, Runnable disposeAction) {
         this.id = Objects.requireNonNull(id, "id");
         this.type = Objects.requireNonNull(type, "type");
         this.ownerNode = Objects.requireNonNull(ownerNode, "ownerNode");
@@ -80,6 +82,7 @@ final class ActorCell {
         this.state = Objects.requireNonNull(state, "state");
         this.context = Objects.requireNonNull(context, "context");
         this.maxMailboxSize = maxMailboxSize;
+        this.maxMailboxBytes = maxMailboxBytes;
         this.scheduler = Objects.requireNonNull(scheduler, "scheduler");
         this.disposeAction = Objects.requireNonNull(disposeAction, "disposeAction");
     }
@@ -189,13 +192,15 @@ final class ActorCell {
             if (recentMessageIds.contains(dedupKey)) {
                 return true;
             }
-            if (mailbox.size() >= maxMailboxSize) {
+            int messageBytes = message.payloadDirect().length;
+            if (mailbox.size() >= maxMailboxSize
+                    || mailboxBytes + messageBytes > maxMailboxBytes) {
                 long now = System.nanoTime();
                 if (now - lastFullWarningNanos > 1_000_000_000L) {
                     lastFullWarningNanos = now;
                     LOG.log(System.Logger.Level.WARNING,
-                            "mailbox full for " + id + " (" + maxMailboxSize
-                                    + "); rejecting messages");
+                            "mailbox full for " + id + " (" + maxMailboxSize + " messages, "
+                                    + maxMailboxBytes + " bytes); rejecting messages");
                 }
                 return false;
             }
@@ -206,6 +211,7 @@ final class ActorCell {
                 iterator.remove();
             }
             mailbox.addLast(message);
+            mailboxBytes += messageBytes;
             mailboxDepth = mailbox.size();
             mailboxVersion++;
             schedule = !scheduled && !frozen;
@@ -229,6 +235,9 @@ final class ActorCell {
                     return;
                 }
                 message = mailbox.pollFirst();
+                if (message != null) {
+                    mailboxBytes -= message.payloadDirect().length;
+                }
                 mailboxDepth = mailbox.size();
                 processing = true;
             }
@@ -300,6 +309,7 @@ final class ActorCell {
             snapshotMailbox = new ArrayList<>(mailbox);
             snapshotMailboxVersion = mailboxVersion;
             mailbox.clear();
+            mailboxBytes = 0;
             mailboxDepth = 0;
         }
         return new Snapshot(snapshotVersion, snapshotMailboxVersion, snapshotState,
@@ -320,7 +330,9 @@ final class ActorCell {
                 return;
             }
             for (int i = messages.size() - 1; i >= 0; i--) {
-                mailbox.addFirst(messages.get(i));
+                Message message = messages.get(i);
+                mailbox.addFirst(message);
+                mailboxBytes += message.payloadDirect().length;
             }
             mailboxDepth = mailbox.size();
             mailboxVersion++;
@@ -367,6 +379,7 @@ final class ActorCell {
             }
             List<Message> remaining = new ArrayList<>(mailbox);
             mailbox.clear();
+            mailboxBytes = 0;
             mailboxDepth = 0;
             return remaining;
         }
