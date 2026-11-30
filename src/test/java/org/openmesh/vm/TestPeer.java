@@ -43,6 +43,15 @@ public final class TestPeer implements AutoCloseable {
         write(out, payload);
     }
 
+    /** Reads the next frame from the server (for negative/ack assertions). */
+    public WireMessage receive() throws IOException {
+        return readFrame(in);
+    }
+
+    public void readTimeoutMillis(int millis) throws IOException {
+        socket.setSoTimeout(millis);
+    }
+
     @Override
     public void close() {
         try {

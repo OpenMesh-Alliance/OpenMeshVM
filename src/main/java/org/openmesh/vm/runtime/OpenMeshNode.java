@@ -790,6 +790,7 @@ public final class OpenMeshNode implements AutoCloseable {
         boolean ours = effective != null
                 && effective.nodeId().equals(sync.ownerNode())
                 && effective.epoch() == sync.epoch();
+        boolean acknowledge = false;
         if (ours) {
             ReplicaData current = replicas.get(sync.actor());
             List<Message> mailbox = sync.mailboxIncluded()
@@ -807,6 +808,12 @@ public final class OpenMeshNode implements AutoCloseable {
                 replicas.put(sync.actor(), new ReplicaData(sync.actor(), sync.ownerNode(),
                         sync.epoch(), sync.durable(), sync.type(), sync.version(), mailboxVersion,
                         sync.state(), mailbox));
+                acknowledge = true;
+            } else if (current != null
+                    && current.ownerNode().equals(sync.ownerNode())
+                    && current.version() >= sync.version()) {
+                // Already holding at least this version for the same owner.
+                acknowledge = true;
             }
         } else if (effective != null) {
             LOG.log(System.Logger.Level.WARNING,
@@ -814,7 +821,13 @@ public final class OpenMeshNode implements AutoCloseable {
                             + " epoch " + sync.epoch() + "; current owner is "
                             + effective.nodeId() + " epoch " + effective.epoch());
         }
-        send(from, new WireMessage.StateAck(sync.actor(), sync.version()));
+        if (acknowledge) {
+            send(from, new WireMessage.StateAck(sync.actor(), sync.version()));
+        } else {
+            LOG.log(System.Logger.Level.WARNING,
+                    "[" + selfId + "] not acknowledging discarded sync for " + sync.actor()
+                            + " from " + sync.ownerNode() + " epoch " + sync.epoch());
+        }
     }
 
     private void onStateAck(String from, WireMessage.StateAck ack) {
