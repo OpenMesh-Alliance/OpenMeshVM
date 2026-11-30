@@ -1259,15 +1259,16 @@ public final class OpenMeshNode implements AutoCloseable {
         alive.remove(peer);
         contacted.remove(peer);
         LOG.log(System.Logger.Level.INFO, "[" + selfId + "] node " + peer + " is dead");
-        promoteReplicas(peer);
-        removePlacementsWithoutReplica(peer);
-        // Replica repair takes actor locks; never run it on the heartbeat thread.
+        // Promotion, cleanup, and replica repair take actor locks and can be large; never run
+        // them on the heartbeat/tell-retry timer thread.
         actorExecutor.execute(() -> {
             try {
+                promoteReplicas(peer);
+                removePlacementsWithoutReplica(peer);
                 handleReplicaDeath(peer);
             } catch (RuntimeException e) {
                 LOG.log(System.Logger.Level.WARNING,
-                        "replica repair after losing " + peer + " failed: " + e, e);
+                        "repair after losing " + peer + " failed: " + e, e);
             }
         });
     }
