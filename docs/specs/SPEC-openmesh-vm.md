@@ -49,7 +49,7 @@ The first user is the author. The product target is a platform third parties bui
 - Replication is **asynchronous** and coalesced:
   - After a batch of processed messages the owner marks the actor dirty.
   - A replicator tick (default 50 ms) snapshots `(version, state bytes, pending mailbox)` under the actor lock and sends `STATE_SYNC` to the replica.
-  - The replica stores the snapshot only if its version is newer and replies `STATE_ACK(version)`.
+  - The replica stores the snapshot only if its state version is newer, or the state version is equal and the snapshot carries a newer mailbox version; it replies `STATE_ACK(version)`.
   - A sync also carries the owner, epoch, durability, and type, so a replica can repair a missed placement broadcast.
   - If a sync is in flight, further changes are folded into the next sync.
 - `flush(actorId)` forces a sync and completes when the replica has acknowledged the current version.

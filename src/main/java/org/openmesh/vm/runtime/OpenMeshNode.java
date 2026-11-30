@@ -742,10 +742,18 @@ public final class OpenMeshNode implements AutoCloseable {
             List<Message> mailbox = sync.mailboxIncluded()
                     ? sync.mailbox()
                     : (current == null ? List.of() : current.mailbox());
-            if (current == null || sync.version() >= current.version()) {
+            long mailboxVersion = sync.mailboxIncluded()
+                    ? sync.mailboxVersion()
+                    : (current == null ? 0 : current.mailboxVersion());
+            boolean newerState = current == null || sync.version() > current.version();
+            boolean newerMailbox = current != null
+                    && sync.version() == current.version()
+                    && sync.mailboxIncluded()
+                    && sync.mailboxVersion() > current.mailboxVersion();
+            if (newerState || newerMailbox) {
                 replicas.put(sync.actor(), new ReplicaData(sync.actor(), sync.ownerNode(),
-                        sync.epoch(), sync.durable(), sync.type(), sync.version(), sync.state(),
-                        mailbox));
+                        sync.epoch(), sync.durable(), sync.type(), sync.version(), mailboxVersion,
+                        sync.state(), mailbox));
             }
         } else if (effective != null) {
             LOG.log(System.Logger.Level.WARNING,
