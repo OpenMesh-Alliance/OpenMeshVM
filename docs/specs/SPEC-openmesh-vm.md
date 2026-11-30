@@ -61,7 +61,7 @@ The first user is the author. The product target is a platform third parties bui
 - `move(actorId, targetNode)` is an explicit command, initiated on any node and routed to the owner.
 - Protocol: freeze the actor, snapshot state and mailbox, send `TRANSFER`, wait for `TRANSFER_ACK`, flush messages that arrived during the freeze with `MAILBOX_PUSH`, drop the local actor, announce the new placement with `epoch + 1`.
 - Migration MUST preserve the state byte-for-byte, including the used length. The actor resumes on the target and continues processing.
-- During a freeze, incoming messages are still enqueued (not rejected) and are pushed to the target after the transfer.
+- During a freeze, incoming messages are still enqueued (not rejected) and are pushed to the target after the transfer — unless the configured mailbox bound is reached. At the bound the message is rejected and logged at `WARN`; this is the same backpressure contract as a running actor.
 - Migration fails cleanly if the target is unknown, dead, or the actor is not found. The actor stays on the owner.
 
 ### 2.5 Delivery
