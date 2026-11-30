@@ -270,7 +270,8 @@ public final class TcpTransport implements Transport {
                 return handshake.session();
             } catch (IOException | RuntimeException e) {
                 closeQuietly(socket);
-                throw new IllegalStateException("cannot connect to node " + nodeId, e);
+                throw new IllegalStateException("cannot connect to node " + nodeId + ": "
+                        + e.getMessage(), e);
             }
         }
     }
