@@ -320,6 +320,11 @@ public final class OpenMeshNode implements AutoCloseable {
         return directory.size();
     }
 
+    boolean isReplicated(ActorId actor) {
+        ActorCell cell = cells.get(actor);
+        return cell != null && cell.replicaNode() != null;
+    }
+
     Duration retryInterval() {
         return retryInterval;
     }
@@ -920,6 +925,48 @@ public final class OpenMeshNode implements AutoCloseable {
         LOG.log(System.Logger.Level.INFO, "[" + selfId + "] node " + peer + " is dead");
         promoteReplicas(peer);
         removePlacementsWithoutReplica(peer);
+        handleReplicaDeath(peer);
+    }
+
+    private void handleReplicaDeath(String deadNode) {
+        for (ActorCell cell : cells.values()) {
+            if (!deadNode.equals(cell.replicaNode())) {
+                continue;
+            }
+            String replacement = chooseReplica(cell.id());
+            cell.replicaNode(replacement);
+            if (replacement != null) {
+                LOG.log(System.Logger.Level.INFO,
+                        "actor " + cell.id() + " switched replica from " + deadNode
+                                + " to " + replacement);
+                sendSync(cell);
+            } else {
+                LOG.log(System.Logger.Level.WARNING,
+                        "actor " + cell.id() + " lost its replica " + deadNode
+                                + " and has no replacement; it is no longer durable");
+                failFlushWaiters(cell.id(),
+                        "replica " + deadNode + " died and no replacement is available");
+            }
+        }
+    }
+
+    private void failFlushWaiters(ActorId actor, String reason) {
+        List<FlushWaiter> waiters = flushWaiters.remove(actor);
+        if (waiters == null) {
+            return;
+        }
+        synchronized (waiters) {
+            for (FlushWaiter waiter : waiters) {
+                if (waiter.replyTo != null) {
+                    send(waiter.replyTo,
+                            new WireMessage.FlushReply(waiter.requestId, false, 0, reason));
+                } else {
+                    waiter.future.completeExceptionally(
+                            new IllegalStateException(reason));
+                }
+            }
+            waiters.clear();
+        }
     }
 
     private void promoteReplicas(String deadNode) {

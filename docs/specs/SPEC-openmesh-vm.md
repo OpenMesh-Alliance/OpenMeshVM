@@ -273,7 +273,7 @@ v0 is done when `.\mvnw.cmd test` is green and the following are demonstrated wi
 - No quorum: partitions can produce two owners (split brain).
 - Replication lag loses the newest state on failover.
 - Fixed state capacity; no growth or compaction.
-- One replica per actor; no replica rebalancing when nodes join.
+- One replica per actor; no replica rebalancing when nodes join. If the replica node dies, the owner switches to another live node when one exists; otherwise the actor is no longer replicated, that is logged at `WARN`, and `flush` returns the current version instead of waiting for a dead replica.
 - Best-effort dedup; duplicates are possible after failover.
 - Actor behavior classes must be registered on every node before promotion.
 - Move does not transfer in-flight transport messages; they are retried by the sender.

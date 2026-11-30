@@ -137,7 +137,7 @@ The wire format is documented in the spec (§3.1). Frames are hand-encoded; the 
 - No quorum: a partitioned owner can keep writing while its replica promotes (split brain).
 - Replication is asynchronous: state written after the last acknowledged snapshot is lost on failover. Use `flush` as a barrier when it matters.
 - Fixed state capacity; no growth, compaction, or disk persistence.
-- One replica per actor; no rebalancing when nodes join.
+- One replica per actor; no rebalancing when nodes join. If the replica dies, the owner picks another live node or, without one, stays unreplicated (`flush` then returns immediately and logs a warning).
 - Best-effort deduplication; duplicates are allowed after failover.
 - Actor behavior types must be registered on every node before promotion.
 - The CLI is a demo harness, not a control plane.
