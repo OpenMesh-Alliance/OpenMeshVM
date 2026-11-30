@@ -11,7 +11,6 @@ import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.SocketTimeoutException;
 import java.util.Map;
-import java.util.Set;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.LinkedBlockingQueue;
@@ -111,23 +110,6 @@ public final class TcpTransport implements Transport {
         // Never connect or write on the caller's thread. Each peer has one serial writer, so
         // frames stay ordered while heartbeats/actors are not held hostage by a slow socket.
         outbound.computeIfAbsent(nodeId, OutboundQueue::new).enqueue(message);
-    }
-
-    @Override
-    public void broadcast(WireMessage message) {
-        for (String peer : peers.keySet()) {
-            try {
-                send(peer, message);
-            } catch (RuntimeException e) {
-                LOG.log(System.Logger.Level.DEBUG,
-                        "broadcast to " + peer + " failed: " + e.getMessage());
-            }
-        }
-    }
-
-    @Override
-    public Set<String> connectedPeers() {
-        return Set.copyOf(sessions.keySet());
     }
 
     @Override

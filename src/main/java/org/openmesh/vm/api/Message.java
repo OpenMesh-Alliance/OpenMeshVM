@@ -43,10 +43,6 @@ public final class Message {
         return payload;
     }
 
-    public int size() {
-        return payload.length;
-    }
-
     @Override
     public boolean equals(Object other) {
         if (this == other) {

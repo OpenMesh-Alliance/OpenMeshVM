@@ -111,18 +111,25 @@ public final class OpenMeshNode implements AutoCloseable {
         });
     }
 
+    /** Starts a fluent configuration for a node with a static peer list. */
     public static Builder builder(String nodeId, int port) {
         return new Builder(nodeId, port);
     }
 
+    /** Stable id of this node within the cluster. */
     public String nodeId() {
         return selfId;
     }
 
+    /** Actual bound port; only valid after {@link #start()}. */
     public int port() {
         return transport.port();
     }
 
+    /**
+     * Registers a stateless behavior factory. Every node must know a type before it can host or
+     * promote an actor of that type. Must be called before {@link #start()}.
+     */
     public void registerActorType(String type, Supplier<Actor> factory) {
         if (started) {
             throw new IllegalStateException("register actor types before start()");
@@ -130,6 +137,7 @@ public final class OpenMeshNode implements AutoCloseable {
         actorTypes.put(Objects.requireNonNull(type, "type"), Objects.requireNonNull(factory, "factory"));
     }
 
+    /** Binds the transport and starts heartbeat, replication, and retry tasks. */
     public void start() {
         if (started) {
             throw new IllegalStateException("node already started");
@@ -177,9 +185,19 @@ public final class OpenMeshNode implements AutoCloseable {
         }
     }
 
+    /**
+     * Creates an actor on this node. {@code durable} opts into asynchronous replication.
+     *
+     * @throws IllegalArgumentException if the id is invalid or the type is unknown
+     * @throws IllegalStateException if the node is not running or the actor already exists
+     */
     public ActorId createActor(String actorId, String type, boolean durable) {
+        return createActor(ActorId.of(actorId), type, durable);
+    }
+
+    /** Creates an actor on this node using an already validated {@link ActorId}. */
+    public ActorId createActor(ActorId id, String type, boolean durable) {
         ensureStarted();
-        ActorId id = ActorId.of(actorId);
         Supplier<Actor> factory = actorTypes.get(type);
         if (factory == null) {
             throw new IllegalArgumentException("unknown actor type: " + type);
@@ -207,16 +225,26 @@ public final class OpenMeshNode implements AutoCloseable {
         return id;
     }
 
+    /**
+     * Sends a message to an actor. Delivery is asynchronous; the call returns after routing or
+     * deferral. Cross-node delivery is retried until acknowledged or the call timeout expires.
+     */
     public void tell(ActorId actor, byte[] payload) {
         ensureStarted();
         Message message = new Message(messageIds.incrementAndGet(), selfId, payload);
         routeTell(actor, message);
     }
 
+    /** Reads the current state using the default call timeout. */
     public StateSnapshot queryState(ActorId actor) {
         return queryState(actor, callTimeout);
     }
 
+    /**
+     * Reads the current state from the owner, waiting for a consistent snapshot.
+     *
+     * @throws IllegalStateException if the actor is unknown, unreachable, or the timeout expires
+     */
     public StateSnapshot queryState(ActorId actor, Duration timeout) {
         ensureStarted();
         Placement placement = directory.get(actor).orElseThrow(
@@ -234,6 +262,7 @@ public final class OpenMeshNode implements AutoCloseable {
                 queryReply.state(), queryReply.mailboxSize());
     }
 
+    /** Forces replication and returns the acknowledged version using the default timeout. */
     public long flush(ActorId actor) {
         return flush(actor, callTimeout);
     }
@@ -255,10 +284,18 @@ public final class OpenMeshNode implements AutoCloseable {
         return flushReply.version();
     }
 
+    /** Moves an actor to another node using the default timeout. */
     public void move(ActorId actor, String targetNode) {
         move(actor, targetNode, callTimeout);
     }
 
+    /**
+     * Moves an actor to another node. The state and the mailbox drained at freeze time are
+     * transferred byte-for-byte; a failed move leaves the actor on the owner.
+     *
+     * @throws IllegalArgumentException if the target is unknown or already the owner
+     * @throws IllegalStateException if the actor is unknown or the move times out
+     */
     public void move(ActorId actor, String targetNode, Duration timeout) {
         ensureStarted();
         if (!targetNode.equals(selfId) && !peerIds.contains(targetNode)) {
@@ -282,6 +319,7 @@ public final class OpenMeshNode implements AutoCloseable {
         }
     }
 
+    /** Last known placement of an actor, if the directory has heard of it. */
     public Optional<Placement> placement(ActorId actor) {
         return directory.get(actor);
     }
@@ -316,10 +354,7 @@ public final class OpenMeshNode implements AutoCloseable {
         return callTimeout;
     }
 
-    public Set<String> peerIds() {
-        return Set.copyOf(peerIds);
-    }
-
+    /** True while heartbeats from the peer keep it inside the failure timeout. */
     public boolean isAlive(String nodeId) {
         return alive.contains(nodeId);
     }
@@ -355,6 +390,7 @@ public final class OpenMeshNode implements AutoCloseable {
                 lagging);
     }
 
+    /** Announces `LEAVE`, stops all tasks, closes the transport, and releases state. */
     @Override
     public void close() {
         shutdown(true);
@@ -1334,16 +1370,19 @@ public final class OpenMeshNode implements AutoCloseable {
             this.port = port;
         }
 
+        /** Adds a statically known peer that this node will connect to. */
         public Builder peer(String id, String host, int port) {
             peers.put(id, new PeerAddress(host, port));
             return this;
         }
 
+        /** Registers a behavior factory used by create and promotion. */
         public Builder actorType(String type, Supplier<Actor> factory) {
             actorTypes.put(type, factory);
             return this;
         }
 
+        /** Fixed off-heap state capacity per actor, in bytes (minimum 64). */
         public Builder stateCapacity(int bytes) {
             if (bytes < 64) {
                 throw new IllegalArgumentException("stateCapacity must be at least 64");
@@ -1352,6 +1391,7 @@ public final class OpenMeshNode implements AutoCloseable {
             return this;
         }
 
+        /** Maximum queued messages per actor; further offers are rejected. */
         public Builder maxMailboxSize(int messages) {
             if (messages < 1) {
                 throw new IllegalArgumentException("maxMailboxSize must be positive");
@@ -1360,6 +1400,7 @@ public final class OpenMeshNode implements AutoCloseable {
             return this;
         }
 
+        /** Maximum replica snapshots retained from other nodes. */
         public Builder maxReplicas(int replicas) {
             if (replicas < 0) {
                 throw new IllegalArgumentException("maxReplicas must not be negative");
@@ -1368,6 +1409,7 @@ public final class OpenMeshNode implements AutoCloseable {
             return this;
         }
 
+        /** Maximum placement entries retained from the cluster. */
         public Builder maxDirectoryEntries(int entries) {
             if (entries < 0) {
                 throw new IllegalArgumentException("maxDirectoryEntries must not be negative");
@@ -1376,26 +1418,31 @@ public final class OpenMeshNode implements AutoCloseable {
             return this;
         }
 
+        /** Interval between heartbeats (default 200 ms). */
         public Builder heartbeatInterval(Duration interval) {
             this.heartbeatInterval = requirePositive(interval, "heartbeatInterval");
             return this;
         }
 
+        /** Silence after which a peer is declared dead; must exceed the heartbeat interval. */
         public Builder failureTimeout(Duration timeout) {
             this.failureTimeout = requirePositive(timeout, "failureTimeout");
             return this;
         }
 
+        /** Interval of the replication tick (default 50 ms). */
         public Builder replicationInterval(Duration interval) {
             this.replicationInterval = requirePositive(interval, "replicationInterval");
             return this;
         }
 
+        /** Interval between tell retries (default 200 ms). */
         public Builder retryInterval(Duration interval) {
             this.retryInterval = requirePositive(interval, "retryInterval");
             return this;
         }
 
+        /** Deadline for queries, flushes, moves, and tell redelivery (default 5 s). */
         public Builder callTimeout(Duration timeout) {
             this.callTimeout = requirePositive(timeout, "callTimeout");
             return this;
@@ -1411,6 +1458,7 @@ public final class OpenMeshNode implements AutoCloseable {
             return value;
         }
 
+        /** Validates the configuration and constructs the node; call {@link #start()}. */
         public OpenMeshNode build() {
             if (failureTimeout.compareTo(heartbeatInterval) <= 0) {
                 throw new IllegalArgumentException(

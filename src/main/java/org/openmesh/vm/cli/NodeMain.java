@@ -64,7 +64,7 @@ public final class NodeMain {
                         throw new IllegalArgumentException("mode must be durable or volatile");
                     }
                     boolean durable = mode.equals("durable");
-                    node.createActor(actor.value(), CounterActor.TYPE, durable);
+                    node.createActor(actor, CounterActor.TYPE, durable);
                     reply("OK " + actor + " " + (durable ? "durable" : "volatile"));
                 }
                 case "TELL" -> {

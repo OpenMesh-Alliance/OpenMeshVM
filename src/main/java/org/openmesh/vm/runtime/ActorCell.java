@@ -97,10 +97,6 @@ final class ActorCell {
         return type;
     }
 
-    String ownerNode() {
-        return ownerNode;
-    }
-
     boolean durable() {
         return durable;
     }
@@ -108,12 +104,6 @@ final class ActorCell {
     long epoch() {
         synchronized (stateLock) {
             return epoch;
-        }
-    }
-
-    void epoch(long value) {
-        synchronized (stateLock) {
-            epoch = value;
         }
     }
 
@@ -179,21 +169,9 @@ final class ActorCell {
         }
     }
 
-    boolean isClosed() {
-        synchronized (mailboxLock) {
-            return closed;
-        }
-    }
-
     boolean isFull() {
         synchronized (mailboxLock) {
             return mailbox.size() >= maxMailboxSize;
-        }
-    }
-
-    boolean isFrozen() {
-        synchronized (mailboxLock) {
-            return frozen;
         }
     }
 
