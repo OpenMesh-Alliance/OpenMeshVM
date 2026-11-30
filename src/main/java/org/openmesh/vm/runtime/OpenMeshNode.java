@@ -77,6 +77,7 @@ public final class OpenMeshNode implements AutoCloseable {
     private final Map<String, Long> lastSeen = new ConcurrentHashMap<>();
     private final Map<String, Long> lastIncarnation = new ConcurrentHashMap<>();
     private final Set<String> contacted = ConcurrentHashMap.newKeySet();
+    private final Set<String> left = ConcurrentHashMap.newKeySet();
     private final AtomicLong messageIds = new AtomicLong(ThreadLocalRandom.current().nextLong(1 << 20));
     private final AtomicLong requestIds = new AtomicLong(1);
     private final long incarnation = System.currentTimeMillis();
@@ -488,20 +489,25 @@ public final class OpenMeshNode implements AutoCloseable {
                     new IllegalStateException("target node " + targetNode + " is dead"));
         }
         long newEpoch = cell.epoch() + 1;
+        MoveContext context = new MoveContext(cell, targetNode, newEpoch);
+        if (moves.putIfAbsent(actor, context) != null) {
+            return CompletableFuture.failedFuture(
+                    new IllegalStateException("a move is already in progress for " + actor));
+        }
         ActorCell.Snapshot snapshot;
         try {
             snapshot = cell.freezeAndDrain(timeout);
         } catch (RuntimeException e) {
+            moves.remove(actor, context);
             return CompletableFuture.failedFuture(e);
         }
-        MoveContext context = new MoveContext(cell, targetNode, newEpoch, snapshot);
-        moves.put(actor, context);
+        context.snapshot = snapshot;
         context.timeout = timer.schedule(() -> failMove(actor, "move timed out"),
                 timeout.toMillis(), TimeUnit.MILLISECONDS);
         boolean sent = send(targetNode, new WireMessage.Transfer(actor, newEpoch, cell.durable(),
                 cell.type(), snapshot.version(), snapshot.state(), snapshot.mailbox()));
         if (!sent) {
-            if (moves.remove(actor) != null) {
+            if (moves.remove(actor, context)) {
                 cancel(context.timeout);
                 cell.restoreMailbox(snapshot.mailbox());
                 cell.unfreezeAndSchedule();
@@ -513,8 +519,8 @@ public final class OpenMeshNode implements AutoCloseable {
     }
 
     private void failMove(ActorId actor, String reason) {
-        MoveContext context = moves.remove(actor);
-        if (context == null) {
+        MoveContext context = moves.get(actor);
+        if (context == null || !moves.remove(actor, context)) {
             return;
         }
         cancel(context.timeout);
@@ -805,6 +811,7 @@ public final class OpenMeshNode implements AutoCloseable {
                             + " claiming " + leave.nodeId());
             return;
         }
+        left.add(from);
         markDead(from);
     }
 
@@ -819,7 +826,15 @@ public final class OpenMeshNode implements AutoCloseable {
         String peer = heartbeat.nodeId();
         if (dead.contains(peer)) {
             Long previous = lastIncarnation.get(peer);
-            if (previous != null && heartbeat.incarnation() > previous) {
+            // Equal incarnation is a resuming live node (e.g. GC pause/partition); a higher
+            // incarnation is a restart. A peer never contacted before has no previous value
+            // and must still be admitted on first contact. A peer that sent LEAVE needs a
+            // strictly newer incarnation, so delayed heartbeats cannot resurrect it.
+            boolean rejoin = left.contains(peer)
+                    ? previous != null && heartbeat.incarnation() > previous
+                    : previous == null || heartbeat.incarnation() >= previous;
+            if (rejoin) {
+                left.remove(peer);
                 dead.remove(peer);
                 alive.add(peer);
                 lastSeen.put(peer, System.nanoTime());
@@ -1266,16 +1281,20 @@ public final class OpenMeshNode implements AutoCloseable {
         LOG.log(System.Logger.Level.INFO, "[" + selfId + "] node " + peer + " is dead");
         // Promotion, cleanup, and replica repair take actor locks and can be large; never run
         // them on the heartbeat/tell-retry timer thread.
-        actorExecutor.execute(() -> {
-            try {
-                promoteReplicas(peer);
-                removePlacementsWithoutReplica(peer);
-                handleReplicaDeath(peer);
-            } catch (RuntimeException e) {
-                LOG.log(System.Logger.Level.WARNING,
-                        "repair after losing " + peer + " failed: " + e, e);
-            }
-        });
+        try {
+            actorExecutor.execute(() -> {
+                try {
+                    promoteReplicas(peer);
+                    removePlacementsWithoutReplica(peer);
+                    handleReplicaDeath(peer);
+                } catch (RuntimeException e) {
+                    LOG.log(System.Logger.Level.WARNING,
+                            "repair after losing " + peer + " failed: " + e, e);
+                }
+            });
+        } catch (RejectedExecutionException e) {
+            LOG.log(System.Logger.Level.DEBUG, "repair skipped during shutdown");
+        }
     }
 
     private void handleReplicaDeath(String deadNode) {
@@ -1599,16 +1618,14 @@ public final class OpenMeshNode implements AutoCloseable {
         private final ActorCell cell;
         private final String targetNode;
         private final long newEpoch;
-        private final ActorCell.Snapshot snapshot;
+        private volatile ActorCell.Snapshot snapshot;
         private final CompletableFuture<Void> done = new CompletableFuture<>();
         private volatile ScheduledFuture<?> timeout;
 
-        private MoveContext(ActorCell cell, String targetNode, long newEpoch,
-                            ActorCell.Snapshot snapshot) {
+        private MoveContext(ActorCell cell, String targetNode, long newEpoch) {
             this.cell = cell;
             this.targetNode = targetNode;
             this.newEpoch = newEpoch;
-            this.snapshot = snapshot;
         }
     }
 
