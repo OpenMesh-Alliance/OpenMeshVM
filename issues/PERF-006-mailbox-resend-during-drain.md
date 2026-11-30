@@ -3,7 +3,7 @@ id: PERF-006
 title: "Stop re-sending the whole drain backlog on every replication tick"
 category: debt
 severity: high
-status: open
+status: fixed
 labels: [replication, performance, design]
 files:
   - "src/main/java/org/openmesh/vm/runtime/OpenMeshNode.java:678"
@@ -43,4 +43,6 @@ O(backlog) copy + wire every tick; outbound queue overflows, dirty never clears 
 
 ## Fix
 
-<!-- Filled in the same commit as the fix. -->
+Replication is now split: continuous ticks are state-only (`stateView`, no mailbox copy), while the full mailbox is shipped only on initial sync, `flush`, and migration. A replica receiving a state-only sync drops its stale mailbox instead of replaying it, so state/mailbox always correspond to the last full snapshot.
+
+Tests: `ReplicationTest`, `FreshDurableFlushTest`, `ReplicaOwnerChangeTest`, `MailboxVersionTest`. Verification: `.\mvnw.cmd test` (80 tests, 0 failures).

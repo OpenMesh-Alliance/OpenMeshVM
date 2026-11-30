@@ -47,14 +47,13 @@ The first user is the author. The product target is a platform third parties bui
 - Durability is **opt-in per actor** at creation time.
 - A durable actor gets one replica on another live node, chosen deterministically by rendezvous hashing over the actor id.
 - Replication is **asynchronous** and coalesced:
-  - After a batch of processed messages the owner marks the actor dirty.
-  - A replicator tick (default 50 ms) snapshots `(version, state bytes, pending mailbox)` under the actor lock and sends `STATE_SYNC` to the replica.
-  - The replica stores the snapshot only if its state version is newer, or the state version is equal and the snapshot carries a newer mailbox version; it replies `STATE_ACK(version)`.
-  - A sync also carries the owner, epoch, durability, and type, so a replica can repair a missed placement broadcast.
-  - If a sync is in flight, further changes are folded into the next sync.
-- `flush(actorId)` forces a sync and completes when the replica has acknowledged the current version.
-- On the abrupt death of the owner, the replica promotes itself: it restores the last acknowledged state and pending mailbox, increments the placement epoch, and announces the new placement.
-- Durability is **best effort**. State written after the last acknowledged snapshot is lost on failover. This is a deliberate v0 trade-off.
+  - Continuous replication is **state-only**: after processing, the owner marks the actor dirty; a tick (default 50 ms) sends `(version, state bytes)` without copying the mailbox.
+  - The **mailbox** is shipped in full on the initial sync, on `flush`, and on migration. It is not re-sent every tick, so a draining backlog does not amplify replication.
+  - The replica stores state when its version is newer; a snapshot from a different owner/epoch replaces the old replica even at the same version. It replies `STATE_ACK(version)`.
+  - A sync carries the owner, epoch, durability, and type, so a replica can repair a missed placement broadcast.
+- `flush(actorId)` sends state **plus the current mailbox** and completes when the replica acknowledges that snapshot. It is the only state+mailbox durability barrier.
+- On owner death the replica promotes with the last acknowledged state and mailbox. Messages enqueued after the last flush are not covered by that barrier and may be lost; they are never replayed on top of a newer state.
+- Durability is **best effort**. State and mailbox changes after the last acknowledged `flush` can be lost. This is a deliberate v0 trade-off.
 
 ### 2.4 Migration
 

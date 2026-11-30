@@ -229,7 +229,7 @@ public final class OpenMeshNode implements AutoCloseable {
             String replica = chooseReplica(id);
             cell.replicaNode(replica);
             if (replica != null) {
-                sendSync(cell);
+                sendSync(cell, true);
             } else {
                 LOG.log(System.Logger.Level.WARNING,
                         "[" + selfId + "] durable actor " + id
@@ -544,13 +544,14 @@ public final class OpenMeshNode implements AutoCloseable {
                             + " returned without a replica; this is not a durability guarantee");
             return version;
         }
-        if (cell.lastAckedVersion() >= version && !cell.hasUnsyncedMailbox()) {
+        if (cell.replicaSynced() && cell.lastAckedVersion() >= version
+                && !cell.hasUnsyncedMailbox()) {
             return version;
         }
         CompletableFuture<Long> future = new CompletableFuture<>();
         FlushWaiter waiter = new FlushWaiter(version, null, 0, future, System.nanoTime());
         addFlushWaiter(actor, waiter);
-        sendSync(cell);
+        sendSync(cell, true);
         try {
             return future.get(timeout.toMillis(), TimeUnit.MILLISECONDS);
         } catch (TimeoutException e) {
@@ -661,11 +662,13 @@ public final class OpenMeshNode implements AutoCloseable {
     private void replicatorTick() {
         for (ActorCell cell : cells.values()) {
             if (cell.durable() && cell.replicaNode() != null
-                    && (cell.isDirty() || cell.hasUnsyncedMailbox())
+                    && cell.isDirty()
                     && cell.beginSync()) {
                 actorExecutor.execute(() -> {
                     try {
-                        sendSync(cell);
+                        // Continuous replication is state-only; the mailbox is shipped on
+                        // flush, initial sync, and migration.
+                        sendSync(cell, false);
                     } finally {
                         cell.endSync();
                     }
@@ -674,30 +677,45 @@ public final class OpenMeshNode implements AutoCloseable {
         }
     }
 
-    private void sendSync(ActorCell cell) {
+    private void sendSync(ActorCell cell, boolean includeMailbox) {
         String replica = cell.replicaNode();
         if (replica == null) {
             return;
         }
         Placement placement = directory.get(cell.id()).orElse(null);
         long epoch = placement == null ? cell.epoch() : placement.epoch();
-        ActorCell.Snapshot snapshot = cell.snapshot();
-        boolean includeMailbox = cell.hasUnsyncedMailbox();
-        List<Message> mailbox = includeMailbox ? snapshot.mailbox() : List.of();
+        long version;
+        long mailboxVersion;
+        byte[] state;
+        List<Message> mailbox;
+        if (includeMailbox) {
+            ActorCell.Snapshot snapshot = cell.snapshot();
+            version = snapshot.version();
+            mailboxVersion = snapshot.mailboxVersion();
+            state = snapshot.state();
+            mailbox = snapshot.mailbox();
+        } else {
+            // State-only: do not copy the mailbox on the hot replication path.
+            ActorCell.StateView view = cell.stateView();
+            version = view.version();
+            mailboxVersion = cell.mailboxVersion();
+            state = view.state();
+            mailbox = List.of();
+        }
         long mailboxBytes = 0;
         for (Message message : mailbox) {
             mailboxBytes += message.payloadDirect().length;
         }
-        if (1024L + snapshot.state().length + mailboxBytes > org.openmesh.vm.transport.Codec.MAX_BYTES) {
+        if (1024L + state.length + mailboxBytes > org.openmesh.vm.transport.Codec.MAX_BYTES) {
             LOG.log(System.Logger.Level.WARNING,
                     "[" + selfId + "] replica snapshot for " + cell.id()
                             + " exceeds the wire frame limit; keeping the mailbox unsynced");
             return;
         }
-        cell.markSyncSent(snapshot.version(), snapshot.mailboxVersion(), includeMailbox);
+        cell.markSyncSent(version, mailboxVersion, includeMailbox);
         send(replica, new WireMessage.StateSync(cell.id(), selfId, epoch,
-                cell.durable(), cell.type(), snapshot.version(), includeMailbox,
-                snapshot.mailboxVersion(), snapshot.state(), mailbox));
+                cell.durable(), cell.type(), version, includeMailbox,
+                mailboxVersion, state, mailbox));
     }
 
     private void heartbeatTick() {
@@ -965,18 +983,21 @@ public final class OpenMeshNode implements AutoCloseable {
         boolean acknowledge = false;
         if (ours) {
             ReplicaData current = replicas.get(sync.actor());
-            List<Message> mailbox = sync.mailboxIncluded()
-                    ? sync.mailbox()
-                    : (current == null ? List.of() : current.mailbox());
+            // A state-only sync advances state but carries no mailbox: the replica's old
+            // mailbox is stale relative to that state and must not be replayed on promotion.
+            List<Message> mailbox = sync.mailboxIncluded() ? sync.mailbox() : List.of();
             long mailboxVersion = sync.mailboxIncluded()
                     ? sync.mailboxVersion()
                     : (current == null ? 0 : current.mailboxVersion());
+            boolean ownerChanged = current != null
+                    && (!current.ownerNode().equals(sync.ownerNode())
+                        || current.epoch() != sync.epoch());
             boolean newerState = current == null || sync.version() > current.version();
             boolean newerMailbox = current != null
                     && sync.version() == current.version()
                     && sync.mailboxIncluded()
                     && sync.mailboxVersion() > current.mailboxVersion();
-            if (newerState || newerMailbox) {
+            if (ownerChanged || newerState || newerMailbox) {
                 replicas.put(sync.actor(), new ReplicaData(sync.actor(), sync.ownerNode(),
                         sync.epoch(), sync.durable(), sync.type(), sync.version(), mailboxVersion,
                         sync.state(), mailbox));
@@ -1121,7 +1142,7 @@ public final class OpenMeshNode implements AutoCloseable {
         }
         cell.unfreezeAndSchedule();
         if (cell.replicaNode() != null) {
-            sendSync(cell);
+            sendSync(cell, true);
         }
         send(from, new WireMessage.TransferAck(transfer.actor(), transfer.epoch()));
     }
@@ -1236,14 +1257,15 @@ public final class OpenMeshNode implements AutoCloseable {
         }
         long version = cell.version();
         if (!cell.durable() || cell.replicaNode() == null
-                || cell.lastAckedVersion() >= version) {
+                || (cell.replicaSynced() && cell.lastAckedVersion() >= version
+                    && !cell.hasUnsyncedMailbox())) {
             send(from, new WireMessage.FlushReply(flush.requestId(), true, version, ""));
             return;
         }
         FlushWaiter waiter = new FlushWaiter(version, from, flush.requestId(),
                 new CompletableFuture<>(), System.nanoTime());
         addFlushWaiter(flush.actor(), waiter);
-        sendSync(cell);
+        sendSync(cell, true);
     }
 
     private void completeReply(long requestId, String from, WireMessage reply) {
@@ -1308,7 +1330,7 @@ public final class OpenMeshNode implements AutoCloseable {
                 LOG.log(System.Logger.Level.INFO,
                         "actor " + cell.id() + " switched replica from " + deadNode
                                 + " to " + replacement);
-                sendSync(cell);
+                sendSync(cell, true);
             } else {
                 LOG.log(System.Logger.Level.WARNING,
                         "actor " + cell.id() + " lost its replica " + deadNode
@@ -1404,7 +1426,7 @@ public final class OpenMeshNode implements AutoCloseable {
         cell.replicaNode(replica);
         data.mailbox().forEach(cell::offer);
         if (replica != null) {
-            sendSync(cell);
+            sendSync(cell, true);
         }
         replicas.remove(data.actor());
         LOG.log(System.Logger.Level.INFO,
@@ -1813,4 +1835,5 @@ public final class OpenMeshNode implements AutoCloseable {
     private record PeerAddress(String host, int port) {
     }
 }
+
 

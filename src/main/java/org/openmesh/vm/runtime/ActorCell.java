@@ -66,6 +66,7 @@ final class ActorCell {
     private volatile long lastSentStateVersion;
     private volatile long lastSentMailboxVersion;
     private volatile boolean mailboxSent;
+    private volatile boolean replicaSynced;
     private volatile long mailboxVersion;
     private volatile long lastSyncedMailboxVersion;
     private volatile long lastFullWarningNanos;
@@ -133,6 +134,7 @@ final class ActorCell {
     void markAcked(long value) {
         synchronized (stateLock) {
             lastAckedVersion = Math.max(lastAckedVersion, value);
+            replicaSynced = true;
         }
     }
 
@@ -141,7 +143,16 @@ final class ActorCell {
     }
 
     void replicaNode(String node) {
-        replicaNode = node;
+        if (!java.util.Objects.equals(replicaNode, node)) {
+            replicaNode = node;
+            replicaSynced = false;
+            lastAckedVersion = 0;
+            lastSyncedMailboxVersion = -1;
+        }
+    }
+
+    boolean replicaSynced() {
+        return replicaSynced;
     }
 
     boolean isDirty() {

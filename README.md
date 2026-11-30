@@ -90,7 +90,7 @@ node.flush(counter);          // barrier: replica acknowledged this version
 node.move(counter, "b");      // byte-identical migration
 ```
 
-`tell` is asynchronous. `queryState` may observe the actor before the message was processed, so poll the state or implement a request/reply protocol on top of actors. `flush` forces a state snapshot including the currently unsynced mailbox, but does not drain pending messages: a message the owner acknowledged can still be lost if the owner dies before the mailbox is replicated.
+`tell` is asynchronous. `queryState` may observe the actor before the message was processed, so poll the state or implement a request/reply protocol on top of actors. `flush` sends a state+mailbox snapshot and is the durability barrier at that point. Continuous replication is state-only, so a message enqueued after the last flush can be lost if the owner dies; it is never replayed on top of a newer state.
 
 Behaviors must be stateless. The following is correct:
 
