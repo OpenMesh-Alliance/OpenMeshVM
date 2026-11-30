@@ -369,9 +369,15 @@ public final class OpenMeshNode implements AutoCloseable {
         }
         int unsynced = 0;
         int lagging = 0;
+        int unreplicated = 0;
+        int mailboxDepth = 0;
         for (ActorCell cell : cells.values()) {
+            mailboxDepth += cell.mailboxDepth();
             if (cell.hasUnsyncedMailbox()) {
                 unsynced++;
+            }
+            if (cell.durable() && cell.replicaNode() == null) {
+                unreplicated++;
             }
             if (cell.durable() && cell.replicaNode() != null
                     && cell.lastAckedVersion() < cell.version()) {
@@ -379,15 +385,37 @@ public final class OpenMeshNode implements AutoCloseable {
             }
         }
         int flushCount = 0;
+        long oldestFlushMillis = 0;
+        long now = System.nanoTime();
         for (List<FlushWaiter> waiters : flushWaiters.values()) {
             synchronized (waiters) {
                 flushCount += waiters.size();
+                for (FlushWaiter waiter : waiters) {
+                    oldestFlushMillis = Math.max(oldestFlushMillis,
+                            (now - waiter.createdAt) / 1_000_000L);
+                }
+            }
+        }
+        long oldestTellMillis = 0;
+        long callNanos = callTimeout.toNanos();
+        for (PendingTell pending : pendingTells.values()) {
+            long createdAt = pending.deadline - callNanos;
+            oldestTellMillis = Math.max(oldestTellMillis,
+                    (now - createdAt) / 1_000_000L);
+        }
+        long oldestDeadMillis = 0;
+        for (String peer : dead) {
+            Long seen = lastSeen.get(peer);
+            if (seen != null) {
+                oldestDeadMillis = Math.max(oldestDeadMillis, (now - seen) / 1_000_000L);
             }
         }
         return new NodeHealth(selfId, started, closed, cells.size(), replicas.size(),
-                peerIds.size(), alivePeers, dead.size(), pendingTells.size(),
-                pendingPushes.size(), moves.size(), directory.size(), flushCount, unsynced,
-                lagging);
+                unreplicated, peerIds.size(), alivePeers, dead.size(), List.copyOf(dead),
+                oldestDeadMillis, pendingTells.size(), oldestTellMillis, pendingPushes.size(),
+                moves.size(), directory.size(), flushCount, oldestFlushMillis, unsynced,
+                lagging, mailboxDepth, transport.outboundQueueDepth(), transport.droppedFrames(),
+                allocator.allocatedBlocks(), allocator.slabCount());
     }
 
     /** Announces `LEAVE`, stops all tasks, closes the transport, and releases state. */

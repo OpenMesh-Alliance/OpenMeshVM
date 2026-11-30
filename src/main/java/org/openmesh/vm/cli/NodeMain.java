@@ -120,11 +120,18 @@ public final class NodeMain {
         return "STATUS node=" + health.nodeId() + " started=" + health.started()
                 + " actors=" + health.localActors() + " replicas=" + health.heldReplicas()
                 + " peers=" + health.peers() + " alive=" + health.alivePeers()
-                + " dead=" + health.deadPeers() + " tells=" + health.pendingTells()
-                + " pushes=" + health.pendingPushes() + " moves=" + health.pendingMoves()
-                + " directory=" + health.directoryEntries() + " flushes="
-                + health.pendingFlushes() + " unsynced=" + health.unsyncedMailboxes()
-                + " lag=" + health.replicationLagActors();
+                + " dead=" + health.deadPeers() + " deadIds=" + health.deadPeerIds()
+                + " deadAgeMs=" + health.oldestDeadPeerAgeMillis()
+                + " tells=" + health.pendingTells() + " tellAgeMs="
+                + health.oldestPendingTellAgeMillis() + " pushes=" + health.pendingPushes()
+                + " moves=" + health.pendingMoves() + " directory=" + health.directoryEntries()
+                + " flushes=" + health.pendingFlushes() + " flushAgeMs="
+                + health.oldestPendingFlushAgeMillis() + " unsynced="
+                + health.unsyncedMailboxes() + " lag=" + health.replicationLagActors()
+                + " unreplicated=" + health.unreplicatedDurableActors()
+                + " mailboxDepth=" + health.mailboxDepth() + " outbound="
+                + health.outboundQueueDepth() + " dropped=" + health.droppedFrames()
+                + " blocks=" + health.allocatedBlocks() + " slabs=" + health.slabCount();
     }
 
     private record Peer(String id, String host, int port) {

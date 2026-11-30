@@ -1,14 +1,21 @@
 package org.openmesh.vm.runtime;
 
+import java.util.List;
+
 /**
  * Point-in-time operational view of a node.
  *
  * <p>Counts are advisory snapshots taken without stopping the node; they are meant for health
- * endpoints and the CLI, not for invariants.</p>
+ * endpoints and the CLI, not for invariants. Ages are milliseconds and may be 0 when nothing is
+ * pending.</p>
  */
 public record NodeHealth(String nodeId, boolean started, boolean closed, int localActors,
-                         int heldReplicas, int peers, int alivePeers, int deadPeers,
-                         int pendingTells, int pendingPushes, int pendingMoves,
-                         int directoryEntries, int pendingFlushes, int unsyncedMailboxes,
-                         int replicationLagActors) {
+                         int heldReplicas, int unreplicatedDurableActors, int peers,
+                         int alivePeers, int deadPeers, List<String> deadPeerIds,
+                         long oldestDeadPeerAgeMillis, int pendingTells,
+                         long oldestPendingTellAgeMillis, int pendingPushes, int pendingMoves,
+                         int directoryEntries, int pendingFlushes,
+                         long oldestPendingFlushAgeMillis, int unsyncedMailboxes,
+                         int replicationLagActors, int mailboxDepth, int outboundQueueDepth,
+                         long droppedFrames, int allocatedBlocks, int slabCount) {
 }

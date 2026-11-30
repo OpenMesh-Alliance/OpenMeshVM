@@ -46,6 +46,8 @@ public final class TcpTransport implements Transport {
     private final Map<String, Object> connectLocks = new ConcurrentHashMap<>();
     private final Map<String, OutboundQueue> outbound = new ConcurrentHashMap<>();
     private final AtomicBoolean running = new AtomicBoolean();
+    private final java.util.concurrent.atomic.AtomicLong droppedFrames =
+            new java.util.concurrent.atomic.AtomicLong();
 
     private volatile ServerSocket server;
     private volatile Consumer<Envelope> messageHandler = envelope -> {
@@ -66,6 +68,20 @@ public final class TcpTransport implements Transport {
         peers.put(nodeId, new InetSocketAddress(host, port));
         allowedIds.add(nodeId);
         return this;
+    }
+
+    /** Total frames currently waiting in all per-peer outbound queues. */
+    public int outboundQueueDepth() {
+        int depth = 0;
+        for (OutboundQueue queue : outbound.values()) {
+            depth += queue.queue.size();
+        }
+        return depth;
+    }
+
+    /** Frames dropped because an outbound queue was full or a write failed. */
+    public long droppedFrames() {
+        return droppedFrames.get();
     }
 
     /** Caps concurrent inbound TCP connections; excess accepts are closed immediately. */
@@ -397,6 +413,7 @@ public final class TcpTransport implements Transport {
 
         private void enqueue(WireMessage message) {
             if (!queue.offer(message)) {
+                droppedFrames.incrementAndGet();
                 LOG.log(System.Logger.Level.WARNING,
                         "outbound queue for " + peerId + " is full; dropping "
                                 + message.getClass().getSimpleName());
@@ -420,11 +437,14 @@ public final class TcpTransport implements Transport {
                     session = ensureSession(peerId);
                     session.write(message);
                 } catch (IOException | RuntimeException e) {
+                    droppedFrames.incrementAndGet();
                     if (session != null) {
                         closeSession(peerId, session);
                     }
-                    LOG.log(System.Logger.Level.DEBUG,
-                            "send to " + peerId + " failed: " + e.getMessage());
+                    System.Logger.Level level = message instanceof WireMessage.Heartbeat
+                            ? System.Logger.Level.DEBUG : System.Logger.Level.WARNING;
+                    LOG.log(level, "send of " + message.getClass().getSimpleName() + " to "
+                            + peerId + " failed: " + e.getMessage());
                 }
             }
         }

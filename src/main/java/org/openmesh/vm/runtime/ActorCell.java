@@ -53,10 +53,11 @@ final class ActorCell {
     private final LinkedHashSet<String> recentMessageIds = new LinkedHashSet<>();
 
     private volatile long epoch;
-    private long version;
-    private long lastAckedVersion;
-    private String replicaNode;
-    private boolean dirty;
+    private volatile long version;
+    private volatile long lastAckedVersion;
+    private volatile String replicaNode;
+    private volatile boolean dirty;
+    private volatile int mailboxDepth;
     private volatile long mailboxVersion;
     private volatile long lastSyncedMailboxVersion;
     private volatile long lastFullWarningNanos;
@@ -106,9 +107,7 @@ final class ActorCell {
     }
 
     long version() {
-        synchronized (stateLock) {
-            return version;
-        }
+        return version;
     }
 
     void restoreVersion(long value) {
@@ -118,9 +117,7 @@ final class ActorCell {
     }
 
     long lastAckedVersion() {
-        synchronized (stateLock) {
-            return lastAckedVersion;
-        }
+        return lastAckedVersion;
     }
 
     void markAcked(long value) {
@@ -130,27 +127,23 @@ final class ActorCell {
     }
 
     String replicaNode() {
-        synchronized (stateLock) {
-            return replicaNode;
-        }
+        return replicaNode;
     }
 
     void replicaNode(String node) {
-        synchronized (stateLock) {
-            replicaNode = node;
-        }
+        replicaNode = node;
     }
 
     boolean isDirty() {
-        synchronized (stateLock) {
-            return dirty;
-        }
+        return dirty;
     }
 
     void clearDirty() {
-        synchronized (stateLock) {
-            dirty = false;
-        }
+        dirty = false;
+    }
+
+    int mailboxDepth() {
+        return mailboxDepth;
     }
 
     long mailboxVersion() {
@@ -204,6 +197,7 @@ final class ActorCell {
                 iterator.remove();
             }
             mailbox.addLast(message);
+            mailboxDepth = mailbox.size();
             mailboxVersion++;
             schedule = !scheduled && !frozen;
             if (schedule) {
@@ -226,6 +220,7 @@ final class ActorCell {
                     return;
                 }
                 message = mailbox.pollFirst();
+                mailboxDepth = mailbox.size();
                 processing = true;
             }
             try {
@@ -296,6 +291,7 @@ final class ActorCell {
             snapshotMailbox = new ArrayList<>(mailbox);
             snapshotMailboxVersion = mailboxVersion;
             mailbox.clear();
+            mailboxDepth = 0;
         }
         return new Snapshot(snapshotVersion, snapshotMailboxVersion, snapshotState,
                 snapshotMailbox);
@@ -317,6 +313,7 @@ final class ActorCell {
             for (int i = messages.size() - 1; i >= 0; i--) {
                 mailbox.addFirst(messages.get(i));
             }
+            mailboxDepth = mailbox.size();
             mailboxVersion++;
             schedule = !scheduled && !frozen;
             if (schedule) {
@@ -361,6 +358,7 @@ final class ActorCell {
             }
             List<Message> remaining = new ArrayList<>(mailbox);
             mailbox.clear();
+            mailboxDepth = 0;
             return remaining;
         }
     }
