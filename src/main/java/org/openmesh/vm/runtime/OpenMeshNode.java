@@ -307,7 +307,7 @@ public final class OpenMeshNode implements AutoCloseable {
             if (targetNode.equals(selfId)) {
                 throw new IllegalArgumentException("actor is already on " + targetNode);
             }
-            awaitDone(initiateMove(actor, targetNode), timeout, "move " + actor);
+            awaitDone(initiateMove(actor, targetNode, timeout), timeout, "move " + actor);
             return;
         }
         long requestId = requestIds.getAndIncrement();
@@ -424,7 +424,8 @@ public final class OpenMeshNode implements AutoCloseable {
         allocator.close();
     }
 
-    private CompletableFuture<Void> initiateMove(ActorId actor, String targetNode) {
+    private CompletableFuture<Void> initiateMove(ActorId actor, String targetNode,
+                                                 Duration timeout) {
         ActorCell cell = cells.get(actor);
         if (cell == null) {
             return CompletableFuture.failedFuture(
@@ -434,12 +435,21 @@ public final class OpenMeshNode implements AutoCloseable {
             return CompletableFuture.failedFuture(
                     new IllegalArgumentException("actor is already on " + targetNode));
         }
+        if (dead.contains(targetNode)) {
+            return CompletableFuture.failedFuture(
+                    new IllegalStateException("target node " + targetNode + " is dead"));
+        }
         long newEpoch = cell.epoch() + 1;
-        ActorCell.Snapshot snapshot = cell.freezeAndDrain();
+        ActorCell.Snapshot snapshot;
+        try {
+            snapshot = cell.freezeAndDrain(timeout);
+        } catch (RuntimeException e) {
+            return CompletableFuture.failedFuture(e);
+        }
         MoveContext context = new MoveContext(cell, targetNode, newEpoch, snapshot);
         moves.put(actor, context);
         context.timeout = timer.schedule(() -> failMove(actor, "move timed out"),
-                callTimeout.toMillis(), TimeUnit.MILLISECONDS);
+                timeout.toMillis(), TimeUnit.MILLISECONDS);
         boolean sent = send(targetNode, new WireMessage.Transfer(actor, newEpoch, cell.durable(),
                 cell.type(), snapshot.version(), snapshot.state(), snapshot.mailbox()));
         if (!sent) {
@@ -1005,7 +1015,8 @@ public final class OpenMeshNode implements AutoCloseable {
             send(from, new WireMessage.MoveReply(move.requestId(), false, "not owner"));
             return;
         }
-        initiateMove(move.actor(), move.targetNode()).whenComplete((ignored, failure) ->
+        initiateMove(move.actor(), move.targetNode(), callTimeout)
+                .whenComplete((ignored, failure) ->
                 send(from, new WireMessage.MoveReply(move.requestId(), failure == null,
                         failure == null ? "" : String.valueOf(failure.getMessage()))));
     }

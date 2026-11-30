@@ -52,7 +52,7 @@ final class ActorCell {
     private final ArrayDeque<Message> mailbox = new ArrayDeque<>();
     private final LinkedHashSet<String> recentMessageIds = new LinkedHashSet<>();
 
-    private long epoch;
+    private volatile long epoch;
     private long version;
     private long lastAckedVersion;
     private String replicaNode;
@@ -102,9 +102,7 @@ final class ActorCell {
     }
 
     long epoch() {
-        synchronized (stateLock) {
-            return epoch;
-        }
+        return epoch;
     }
 
     long version() {
@@ -253,13 +251,26 @@ final class ActorCell {
 
     /** Blocks new processing once the in-flight message (if any) has completed. */
     void freeze() {
+        freeze(java.time.Duration.ofSeconds(30));
+    }
+
+    /** Freezes the actor, failing and unfreezing if the in-flight message exceeds the deadline. */
+    void freeze(java.time.Duration timeout) {
+        long deadline = System.nanoTime() + timeout.toNanos();
         synchronized (mailboxLock) {
             frozen = true;
             while (processing) {
+                long remainingNanos = deadline - System.nanoTime();
+                if (remainingNanos <= 0) {
+                    frozen = false;
+                    throw new IllegalStateException(
+                            "timed out freezing " + id + " after " + timeout.toMillis() + " ms");
+                }
                 try {
-                    mailboxLock.wait(1_000);
+                    mailboxLock.wait(Math.max(1, Math.min(1_000, remainingNanos / 1_000_000)));
                 } catch (InterruptedException e) {
                     Thread.currentThread().interrupt();
+                    frozen = false;
                     throw new IllegalStateException("interrupted while freezing " + id, e);
                 }
             }
@@ -268,7 +279,11 @@ final class ActorCell {
 
     /** Freezes the actor and atomically takes its state plus every message still queued. */
     Snapshot freezeAndDrain() {
-        freeze();
+        return freezeAndDrain(java.time.Duration.ofSeconds(30));
+    }
+
+    Snapshot freezeAndDrain(java.time.Duration timeout) {
+        freeze(timeout);
         long snapshotVersion;
         byte[] snapshotState;
         synchronized (stateLock) {
