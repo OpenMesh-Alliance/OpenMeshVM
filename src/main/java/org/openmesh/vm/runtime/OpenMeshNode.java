@@ -54,6 +54,7 @@ public final class OpenMeshNode implements AutoCloseable {
     private final TcpTransport transport;
     private final ExecutorService actorExecutor = Executors.newVirtualThreadPerTaskExecutor();
     private final ScheduledExecutorService timer;
+    private final ScheduledExecutorService replicationTimer;
     private final Directory directory = new Directory();
     private final Map<ActorId, ActorCell> cells = new ConcurrentHashMap<>();
     private final Map<ActorId, ReplicaData> replicas = new ConcurrentHashMap<>();
@@ -61,6 +62,7 @@ public final class OpenMeshNode implements AutoCloseable {
     private final Map<String, PendingTell> pendingTells = new ConcurrentHashMap<>();
     private final Map<ActorId, MoveContext> moves = new ConcurrentHashMap<>();
     private final Map<ActorId, PendingPush> pendingPushes = new ConcurrentHashMap<>();
+    private final Map<String, SerialExecutor> inboundQueues = new ConcurrentHashMap<>();
     private final Map<ActorId, List<FlushWaiter>> flushWaiters = new ConcurrentHashMap<>();
     private final Set<String> alive = ConcurrentHashMap.newKeySet();
     private final Set<String> dead = ConcurrentHashMap.newKeySet();
@@ -90,6 +92,11 @@ public final class OpenMeshNode implements AutoCloseable {
         this.actorTypes.putAll(builder.actorTypes);
         this.timer = Executors.newSingleThreadScheduledExecutor(runnable -> {
             Thread thread = new Thread(runnable, "openmesh-" + selfId + "-timer");
+            thread.setDaemon(true);
+            return thread;
+        });
+        this.replicationTimer = Executors.newSingleThreadScheduledExecutor(runnable -> {
+            Thread thread = new Thread(runnable, "openmesh-" + selfId + "-replication");
             thread.setDaemon(true);
             return thread;
         });
@@ -127,12 +134,22 @@ public final class OpenMeshNode implements AutoCloseable {
             lastSeen.put(peer, now);
         }
         started = true;
-        timer.scheduleAtFixedRate(this::heartbeatTick,
+        timer.scheduleAtFixedRate(() -> safeTick("heartbeat", this::heartbeatTick),
                 heartbeatInterval.toMillis(), heartbeatInterval.toMillis(), TimeUnit.MILLISECONDS);
-        timer.scheduleAtFixedRate(this::replicatorTick,
+        replicationTimer.scheduleAtFixedRate(
+                () -> safeTick("replication", this::replicatorTick),
                 replicationInterval.toMillis(), replicationInterval.toMillis(), TimeUnit.MILLISECONDS);
-        timer.scheduleAtFixedRate(this::retryTells,
+        timer.scheduleAtFixedRate(() -> safeTick("tell-retry", this::retryTells),
                 100, 100, TimeUnit.MILLISECONDS);
+    }
+
+    private void safeTick(String name, Runnable task) {
+        try {
+            task.run();
+        } catch (Throwable failure) {
+            LOG.log(System.Logger.Level.ERROR,
+                    name + " tick failed but will run again: " + failure, failure);
+        }
     }
 
     public ActorId createActor(String actorId, String type, boolean durable) {
@@ -310,6 +327,7 @@ public final class OpenMeshNode implements AutoCloseable {
         }
         transport.close();
         timer.shutdownNow();
+        replicationTimer.shutdownNow();
         actorExecutor.shutdownNow();
         for (ActorCell cell : cells.values()) {
             cell.dispose();
@@ -471,6 +489,7 @@ public final class OpenMeshNode implements AutoCloseable {
 
     private void heartbeatTick() {
         broadcast(new WireMessage.Heartbeat(selfId, incarnation));
+        LOG.log(System.Logger.Level.DEBUG, "[" + selfId + "] heartbeat sent to " + peerIds);
         long now = System.nanoTime();
         long timeout = failureTimeout.toNanos();
         for (String peer : peerIds) {
@@ -487,11 +506,38 @@ public final class OpenMeshNode implements AutoCloseable {
         }
         String from = envelope.from();
         WireMessage message = envelope.message();
+        LOG.log(System.Logger.Level.DEBUG,
+                "[" + selfId + "] received " + message.getClass().getSimpleName()
+                        + " from " + from);
+        // Liveness and placement updates stay on the reader thread: they are cheap and must
+        // never queue behind an actor that is busy. Everything else is serialized per peer on
+        // the actor executor, so a handler waiting on an actor lock cannot block heartbeats.
+        if (message instanceof WireMessage.Heartbeat heartbeat) {
+            onHeartbeat(heartbeat);
+            return;
+        }
+        if (message instanceof WireMessage.Placement placement) {
+            try {
+                onPlacement(placement);
+            } catch (RuntimeException e) {
+                LOG.log(System.Logger.Level.ERROR,
+                        "failed to handle " + message + ": " + e, e);
+            }
+            return;
+        }
+        if (message instanceof WireMessage.Hello hello) {
+            LOG.log(System.Logger.Level.DEBUG,
+                    "unexpected HELLO after handshake from " + hello.nodeId());
+            return;
+        }
+        inboundQueues.computeIfAbsent(from, ignored -> new SerialExecutor(actorExecutor))
+                .execute(() -> handleMessage(from, message));
+    }
+
+    private void handleMessage(String from, WireMessage message) {
         try {
             switch (message) {
-                case WireMessage.Heartbeat heartbeat -> onHeartbeat(heartbeat);
                 case WireMessage.Leave leave -> markDead(leave.nodeId());
-                case WireMessage.Placement placement -> onPlacement(placement);
                 case WireMessage.Tell tell -> onTell(from, tell);
                 case WireMessage.TellAck ack ->
                         pendingTells.remove(tellKey(ack.actor(), ack.messageId()));
@@ -507,8 +553,12 @@ public final class OpenMeshNode implements AutoCloseable {
                 case WireMessage.QueryReply reply -> completeReply(reply.requestId(), reply);
                 case WireMessage.Flush flush -> onFlushRequest(from, flush);
                 case WireMessage.FlushReply reply -> completeReply(reply.requestId(), reply);
-                case WireMessage.Hello hello -> LOG.log(System.Logger.Level.DEBUG,
-                        "unexpected HELLO after handshake from " + hello.nodeId());
+                case WireMessage.Heartbeat ignored -> {
+                }
+                case WireMessage.Placement ignored -> {
+                }
+                case WireMessage.Hello ignored -> {
+                }
             }
         } catch (RuntimeException e) {
             LOG.log(System.Logger.Level.ERROR, "failed to handle " + message + ": " + e, e);
@@ -522,6 +572,7 @@ public final class OpenMeshNode implements AutoCloseable {
         }
         alive.add(peer);
         lastSeen.put(peer, System.nanoTime());
+        LOG.log(System.Logger.Level.DEBUG, "[" + selfId + "] heartbeat from " + peer);
     }
 
     private void onPlacement(WireMessage.Placement message) {
@@ -780,7 +831,7 @@ public final class OpenMeshNode implements AutoCloseable {
             return;
         }
         alive.remove(peer);
-        LOG.log(System.Logger.Level.INFO, "node " + peer + " is dead");
+        LOG.log(System.Logger.Level.INFO, "[" + selfId + "] node " + peer + " is dead");
         promoteReplicas(peer);
         removePlacementsWithoutReplica(peer);
     }
