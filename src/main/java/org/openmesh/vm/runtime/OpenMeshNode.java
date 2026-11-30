@@ -295,6 +295,11 @@ public final class OpenMeshNode implements AutoCloseable {
         shutdown(false);
     }
 
+    /** Test hook: drop the TCP session while the peer stays alive. */
+    void dropConnectionTo(String peer) {
+        transport.dropConnection(peer);
+    }
+
     private void shutdown(boolean graceful) {
         if (closed) {
             return;
@@ -765,7 +770,9 @@ public final class OpenMeshNode implements AutoCloseable {
     }
 
     private void onPeerDisconnected(String peer) {
-        markDead(peer);
+        // A closed socket is not a dead node. The heartbeat timeout decides that, so a
+        // reconnect stays healthy instead of permanently removing a live peer.
+        LOG.log(System.Logger.Level.DEBUG, "connection to " + peer + " closed");
     }
 
     private void markDead(String peer) {

@@ -300,6 +300,14 @@ public final class TcpTransport implements Transport {
         session.close();
     }
 
+    /** Test/admin hook: close the socket but leave the transport running. */
+    public void dropConnection(String nodeId) {
+        Session session = sessions.get(nodeId);
+        if (session != null) {
+            session.close();
+        }
+    }
+
     static WireMessage readFrame(DataInputStream in) throws IOException {
         int length = in.readInt();
         if (length <= 0 || length > Codec.MAX_BYTES) {
