@@ -245,7 +245,7 @@ final class ActorCell {
                 synchronized (stateLock) {
                     try {
                         behavior.onMessage(context, message);
-                    } catch (Exception e) {
+                    } catch (Throwable e) {
                         LOG.log(System.Logger.Level.ERROR,
                                 "actor " + id + " failed on message " + message.id()
                                         + " from " + message.sender(), e);
