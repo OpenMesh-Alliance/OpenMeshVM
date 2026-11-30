@@ -60,6 +60,7 @@ public final class OpenMeshNode implements AutoCloseable {
     private final Map<Long, CompletableFuture<WireMessage>> pendingReplies = new ConcurrentHashMap<>();
     private final Map<String, PendingTell> pendingTells = new ConcurrentHashMap<>();
     private final Map<ActorId, MoveContext> moves = new ConcurrentHashMap<>();
+    private final Map<ActorId, PendingPush> pendingPushes = new ConcurrentHashMap<>();
     private final Map<ActorId, List<FlushWaiter>> flushWaiters = new ConcurrentHashMap<>();
     private final Set<String> alive = ConcurrentHashMap.newKeySet();
     private final Set<String> dead = ConcurrentHashMap.newKeySet();
@@ -323,15 +324,17 @@ public final class OpenMeshNode implements AutoCloseable {
         }
         long newEpoch = cell.epoch() + 1;
         ActorCell.Snapshot snapshot = cell.freezeAndDrain();
-        MoveContext context = new MoveContext(cell, targetNode, newEpoch);
+        MoveContext context = new MoveContext(cell, targetNode, newEpoch, snapshot);
         moves.put(actor, context);
         timer.schedule(() -> failMove(actor, "move timed out"),
                 callTimeout.toMillis(), TimeUnit.MILLISECONDS);
         boolean sent = send(targetNode, new WireMessage.Transfer(actor, newEpoch, cell.durable(),
                 cell.type(), snapshot.version(), snapshot.state(), snapshot.mailbox()));
         if (!sent) {
-            moves.remove(actor);
-            cell.unfreezeAndSchedule();
+            if (moves.remove(actor) != null) {
+                cell.restoreMailbox(snapshot.mailbox());
+                cell.unfreezeAndSchedule();
+            }
             return CompletableFuture.failedFuture(
                     new IllegalStateException("cannot reach target node " + targetNode));
         }
@@ -343,6 +346,7 @@ public final class OpenMeshNode implements AutoCloseable {
         if (context == null) {
             return;
         }
+        context.cell.restoreMailbox(context.snapshot.mailbox());
         context.cell.unfreezeAndSchedule();
         context.done.completeExceptionally(new IllegalStateException(reason));
     }
@@ -384,18 +388,20 @@ public final class OpenMeshNode implements AutoCloseable {
         }
         if (placement.nodeId().equals(selfId)) {
             ActorCell cell = cells.get(actor);
-            if (cell != null) {
-                cell.offer(message);
+            if (cell != null && cell.offer(message)) {
                 return;
             }
+            // The cell may be closing for a move, or the placement may be stale. Keep the
+            // message pending so the retry loop can deliver it once the new owner is known.
             LOG.log(System.Logger.Level.DEBUG,
-                    "placement says self but actor " + actor + " is missing");
-            return;
+                    "deferring tell to " + actor + " while its owner changes");
         }
         PendingTell pending = new PendingTell(actor, message,
                 System.nanoTime() + callTimeout.toNanos());
         pendingTells.put(tellKey(actor, message.id()), pending);
-        send(placement.nodeId(), new WireMessage.Tell(actor, message.id(), message.payload()));
+        if (!placement.nodeId().equals(selfId)) {
+            send(placement.nodeId(), new WireMessage.Tell(actor, message.id(), message.payload()));
+        }
     }
 
     private void retryTells() {
@@ -419,6 +425,20 @@ public final class OpenMeshNode implements AutoCloseable {
                 send(placement.nodeId(),
                         new WireMessage.Tell(pending.actor, pending.message.id(),
                                 pending.message.payload()));
+            }
+        }
+        for (Map.Entry<ActorId, PendingPush> entry : pendingPushes.entrySet()) {
+            PendingPush push = entry.getValue();
+            if (now > push.deadline) {
+                pendingPushes.remove(entry.getKey());
+                LOG.log(System.Logger.Level.ERROR,
+                        "mailbox push for " + push.actor + " to " + push.targetNode
+                                + " timed out; " + push.messages.size()
+                                + " late messages could not be delivered");
+                push.done.completeExceptionally(new IllegalStateException(
+                        "mailbox push timed out for " + push.actor));
+            } else {
+                sendPush(push);
             }
         }
     }
@@ -474,12 +494,8 @@ public final class OpenMeshNode implements AutoCloseable {
                 case WireMessage.StateAck ack -> onStateAck(ack);
                 case WireMessage.Transfer transfer -> onTransfer(from, transfer);
                 case WireMessage.TransferAck ack -> onTransferAck(ack);
-                case WireMessage.MailboxPush push -> {
-                    ActorCell cell = cells.get(push.actor());
-                    if (cell != null) {
-                        push.mailbox().forEach(cell::offer);
-                    }
-                }
+                case WireMessage.MailboxPush push -> onMailboxPush(from, push);
+                case WireMessage.MailboxPushAck ack -> onMailboxPushAck(ack);
                 case WireMessage.Move move -> onMoveRequest(from, move);
                 case WireMessage.MoveReply reply -> completeReply(reply.requestId(), reply);
                 case WireMessage.Query query -> onQueryRequest(from, query);
@@ -630,16 +646,52 @@ public final class OpenMeshNode implements AutoCloseable {
             return;
         }
         List<Message> remaining = context.cell.closeAndDrain();
-        if (!remaining.isEmpty()) {
-            send(context.targetNode, new WireMessage.MailboxPush(ack.actor(), remaining));
-        }
         cells.remove(ack.actor(), context.cell);
         context.cell.dispose();
         Placement placement = new Placement(ack.actor(), context.targetNode, context.newEpoch,
                 context.cell.durable(), context.cell.type());
         directory.apply(placement);
         broadcast(placementMessage(placement));
-        context.done.complete(null);
+        if (remaining.isEmpty()) {
+            context.done.complete(null);
+            return;
+        }
+        PendingPush push = new PendingPush(ack.actor(), context.targetNode, context.newEpoch,
+                remaining, context.done, System.nanoTime() + callTimeout.toNanos());
+        pendingPushes.put(ack.actor(), push);
+        sendPush(push);
+    }
+
+    private void sendPush(PendingPush push) {
+        if (!send(push.targetNode, new WireMessage.MailboxPush(push.actor, push.epoch,
+                push.messages))) {
+            LOG.log(System.Logger.Level.WARNING,
+                    "cannot push " + push.messages.size() + " late messages for "
+                            + push.actor + " to " + push.targetNode);
+        }
+    }
+
+    private void onMailboxPush(String from, WireMessage.MailboxPush push) {
+        ActorCell cell = cells.get(push.actor());
+        if (cell == null || cell.epoch() != push.epoch()) {
+            // Do not acknowledge: the source retries until the actor is where it expects it.
+            return;
+        }
+        boolean accepted = true;
+        for (Message message : push.mailbox()) {
+            accepted &= cell.offer(message);
+        }
+        if (accepted) {
+            send(from, new WireMessage.MailboxPushAck(push.actor(), push.epoch()));
+        }
+    }
+
+    private void onMailboxPushAck(WireMessage.MailboxPushAck ack) {
+        PendingPush push = pendingPushes.get(ack.actor());
+        if (push != null && push.epoch == ack.epoch()
+                && pendingPushes.remove(ack.actor(), push)) {
+            push.done.complete(null);
+        }
     }
 
     private void onMoveRequest(String from, WireMessage.Move move) {
@@ -950,13 +1002,21 @@ public final class OpenMeshNode implements AutoCloseable {
         private final ActorCell cell;
         private final String targetNode;
         private final long newEpoch;
+        private final ActorCell.Snapshot snapshot;
         private final CompletableFuture<Void> done = new CompletableFuture<>();
 
-        private MoveContext(ActorCell cell, String targetNode, long newEpoch) {
+        private MoveContext(ActorCell cell, String targetNode, long newEpoch,
+                            ActorCell.Snapshot snapshot) {
             this.cell = cell;
             this.targetNode = targetNode;
             this.newEpoch = newEpoch;
+            this.snapshot = snapshot;
         }
+    }
+
+    private record PendingPush(ActorId actor, String targetNode, long epoch,
+                               List<Message> messages, CompletableFuture<Void> done,
+                               long deadline) {
     }
 
     private record FlushWaiter(long version, String replyTo, long requestId,

@@ -40,7 +40,10 @@ public sealed interface WireMessage {
     record TransferAck(ActorId actor, long epoch) implements WireMessage {
     }
 
-    record MailboxPush(ActorId actor, List<Message> mailbox) implements WireMessage {
+    record MailboxPush(ActorId actor, long epoch, List<Message> mailbox) implements WireMessage {
+    }
+
+    record MailboxPushAck(ActorId actor, long epoch) implements WireMessage {
     }
 
     record Move(ActorId actor, String targetNode, long requestId) implements WireMessage {

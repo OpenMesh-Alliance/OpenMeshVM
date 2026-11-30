@@ -267,6 +267,32 @@ final class ActorCell {
         return new Snapshot(snapshotVersion, snapshotState, snapshotMailbox);
     }
 
+    /**
+     * Puts a drained mailbox snapshot back in front of anything that arrived during the freeze.
+     * Used when a move fails after {@link #freezeAndDrain()}.
+     */
+    void restoreMailbox(List<Message> messages) {
+        if (messages.isEmpty()) {
+            return;
+        }
+        boolean schedule;
+        synchronized (mailboxLock) {
+            if (closed) {
+                return;
+            }
+            for (int i = messages.size() - 1; i >= 0; i--) {
+                mailbox.addFirst(messages.get(i));
+            }
+            schedule = !scheduled && !frozen;
+            if (schedule) {
+                scheduled = true;
+            }
+        }
+        if (schedule) {
+            scheduler.accept(this);
+        }
+    }
+
     /** Returns to normal processing if a move failed before the target took over. */
     void unfreezeAndSchedule() {
         boolean schedule;

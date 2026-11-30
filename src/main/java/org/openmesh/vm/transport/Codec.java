@@ -39,6 +39,7 @@ public final class Codec {
     private static final int QUERY_REPLY = 15;
     private static final int FLUSH = 16;
     private static final int FLUSH_REPLY = 17;
+    private static final int MAILBOX_PUSH_ACK = 18;
 
     private Codec() {
     }
@@ -114,7 +115,13 @@ public final class Codec {
                     case WireMessage.MailboxPush push -> {
                         out.writeByte(MAILBOX_PUSH);
                         writeString(out, push.actor().value());
+                        out.writeLong(push.epoch());
                         writeMailbox(out, push.mailbox());
+                    }
+                    case WireMessage.MailboxPushAck ack -> {
+                        out.writeByte(MAILBOX_PUSH_ACK);
+                        writeString(out, ack.actor().value());
+                        out.writeLong(ack.epoch());
                     }
                     case WireMessage.Move move -> {
                         out.writeByte(MOVE);
@@ -208,7 +215,11 @@ public final class Codec {
                         in.readLong());
                 case MAILBOX_PUSH -> new WireMessage.MailboxPush(
                         ActorId.of(readString(in)),
+                        in.readLong(),
                         readMailbox(in));
+                case MAILBOX_PUSH_ACK -> new WireMessage.MailboxPushAck(
+                        ActorId.of(readString(in)),
+                        in.readLong());
                 case MOVE -> new WireMessage.Move(
                         ActorId.of(readString(in)),
                         readString(in),
