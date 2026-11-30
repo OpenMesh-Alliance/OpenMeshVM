@@ -75,9 +75,11 @@ public final class OpenMeshNode implements AutoCloseable {
     private final Set<String> alive = ConcurrentHashMap.newKeySet();
     private final Set<String> dead = ConcurrentHashMap.newKeySet();
     private final Map<String, Long> lastSeen = new ConcurrentHashMap<>();
+    private final Map<String, Long> lastIncarnation = new ConcurrentHashMap<>();
+    private final Set<String> contacted = ConcurrentHashMap.newKeySet();
     private final AtomicLong messageIds = new AtomicLong(ThreadLocalRandom.current().nextLong(1 << 20));
     private final AtomicLong requestIds = new AtomicLong(1);
-    private final long incarnation = ThreadLocalRandom.current().nextLong();
+    private final long incarnation = System.currentTimeMillis();
 
     private volatile boolean started;
     private volatile boolean closed;
@@ -150,6 +152,7 @@ public final class OpenMeshNode implements AutoCloseable {
         }
         transport.setMessageHandler(this::onMessage);
         transport.setDisconnectHandler(this::onPeerDisconnected);
+        transport.setReadProgressHandler(this::onReadProgress);
         transport.start();
         try {
             long now = System.nanoTime();
@@ -535,7 +538,7 @@ public final class OpenMeshNode implements AutoCloseable {
                             + " returned without a replica; this is not a durability guarantee");
             return version;
         }
-        if (cell.lastAckedVersion() >= version) {
+        if (cell.lastAckedVersion() >= version && !cell.hasUnsyncedMailbox()) {
             return version;
         }
         CompletableFuture<Long> future = new CompletableFuture<>();
@@ -654,7 +657,6 @@ public final class OpenMeshNode implements AutoCloseable {
             if (cell.durable() && cell.replicaNode() != null
                     && (cell.isDirty() || cell.hasUnsyncedMailbox())
                     && cell.beginSync()) {
-                cell.clearDirty();
                 actorExecutor.execute(() -> {
                     try {
                         sendSync(cell);
@@ -686,12 +688,10 @@ public final class OpenMeshNode implements AutoCloseable {
                             + " exceeds the wire frame limit; keeping the mailbox unsynced");
             return;
         }
-        boolean sent = send(replica, new WireMessage.StateSync(cell.id(), selfId, epoch,
+        cell.markSyncSent(snapshot.version(), snapshot.mailboxVersion(), includeMailbox);
+        send(replica, new WireMessage.StateSync(cell.id(), selfId, epoch,
                 cell.durable(), cell.type(), snapshot.version(), includeMailbox,
                 snapshot.mailboxVersion(), snapshot.state(), mailbox));
-        if (sent && includeMailbox) {
-            cell.markMailboxSynced(snapshot.mailboxVersion());
-        }
     }
 
     private void heartbeatTick() {
@@ -803,15 +803,46 @@ public final class OpenMeshNode implements AutoCloseable {
         markDead(from);
     }
 
+    private void onReadProgress(String peer) {
+        if (isMember(peer) && !dead.contains(peer)) {
+            alive.add(peer);
+            lastSeen.put(peer, System.nanoTime());
+        }
+    }
+
     private void onHeartbeat(WireMessage.Heartbeat heartbeat) {
         String peer = heartbeat.nodeId();
         if (dead.contains(peer)) {
+            Long previous = lastIncarnation.get(peer);
+            if (previous != null && heartbeat.incarnation() > previous) {
+                dead.remove(peer);
+                alive.add(peer);
+                lastSeen.put(peer, System.nanoTime());
+                lastIncarnation.put(peer, heartbeat.incarnation());
+                contacted.add(peer);
+                LOG.log(System.Logger.Level.INFO,
+                        "[" + selfId + "] node " + peer + " rejoined with incarnation "
+                                + heartbeat.incarnation());
+                sendDirectoryTo(peer);
+            }
             return;
         }
+        boolean firstContact = contacted.add(peer);
         alive.add(peer);
         lastSeen.put(peer, System.nanoTime());
+        lastIncarnation.put(peer, heartbeat.incarnation());
+        if (firstContact) {
+            sendDirectoryTo(peer);
+        }
         if (LOG.isLoggable(System.Logger.Level.DEBUG)) {
             LOG.log(System.Logger.Level.DEBUG, "[" + selfId + "] heartbeat from " + peer);
+        }
+    }
+
+    /** Sends the current placements to a newly contacted peer so it can bootstrap its directory. */
+    private void sendDirectoryTo(String peer) {
+        for (Placement placement : directory.snapshot()) {
+            send(peer, placementMessage(placement));
         }
     }
 
@@ -964,6 +995,12 @@ public final class OpenMeshNode implements AutoCloseable {
             return;
         }
         cell.markAcked(ack.version());
+        if (ack.version() >= cell.version()) {
+            cell.clearDirty();
+        }
+        if (ack.version() >= cell.lastSentStateVersion() && cell.wasMailboxSent()) {
+            cell.markMailboxSynced(cell.lastSentMailboxVersion());
+        }
         List<FlushWaiter> waiters = flushWaiters.get(ack.actor());
         if (waiters == null) {
             return;
@@ -1220,10 +1257,19 @@ public final class OpenMeshNode implements AutoCloseable {
             return;
         }
         alive.remove(peer);
+        contacted.remove(peer);
         LOG.log(System.Logger.Level.INFO, "[" + selfId + "] node " + peer + " is dead");
         promoteReplicas(peer);
         removePlacementsWithoutReplica(peer);
-        handleReplicaDeath(peer);
+        // Replica repair takes actor locks; never run it on the heartbeat thread.
+        actorExecutor.execute(() -> {
+            try {
+                handleReplicaDeath(peer);
+            } catch (RuntimeException e) {
+                LOG.log(System.Logger.Level.WARNING,
+                        "replica repair after losing " + peer + " failed: " + e, e);
+            }
+        });
     }
 
     private void handleReplicaDeath(String deadNode) {

@@ -3,7 +3,7 @@ id: BUG-022
 title: "Allow a restarted or recovered peer to rejoin"
 category: bug
 severity: critical
-status: open
+status: fixed
 labels: [membership, recovery, availability]
 files:
   - "src/main/java/org/openmesh/vm/runtime/OpenMeshNode.java:1218"
@@ -43,4 +43,6 @@ Permanent partition.
 
 ## Fix
 
-<!-- Filled in the same commit as the fix. -->
+Incarnation is now wall-clock based; a heartbeat from a dead peer with a newer incarnation clears its dead state, marks it alive again, and triggers a directory bootstrap.
+
+Verification: `.\mvnw.cmd test` (76 tests, 0 failures).

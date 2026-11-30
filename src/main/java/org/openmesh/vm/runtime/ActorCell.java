@@ -63,6 +63,9 @@ final class ActorCell {
     private volatile boolean dirty;
     private volatile int mailboxDepth;
     private volatile long mailboxBytes;
+    private volatile long lastSentStateVersion;
+    private volatile long lastSentMailboxVersion;
+    private volatile boolean mailboxSent;
     private volatile long mailboxVersion;
     private volatile long lastSyncedMailboxVersion;
     private volatile long lastFullWarningNanos;
@@ -175,6 +178,24 @@ final class ActorCell {
         }
     }
 
+    void markSyncSent(long stateVersion, long mailboxVersion, boolean included) {
+        lastSentStateVersion = stateVersion;
+        lastSentMailboxVersion = mailboxVersion;
+        mailboxSent = included;
+    }
+
+    long lastSentStateVersion() {
+        return lastSentStateVersion;
+    }
+
+    long lastSentMailboxVersion() {
+        return lastSentMailboxVersion;
+    }
+
+    boolean wasMailboxSent() {
+        return mailboxSent;
+    }
+
     boolean isFull() {
         synchronized (mailboxLock) {
             return mailbox.size() >= maxMailboxSize;
@@ -240,6 +261,7 @@ final class ActorCell {
                 message = mailbox.pollFirst();
                 if (message != null) {
                     mailboxBytes -= message.payloadDirect().length;
+                    mailboxVersion++;
                 }
                 mailboxDepth = mailbox.size();
                 processing = true;
@@ -314,6 +336,7 @@ final class ActorCell {
             mailbox.clear();
             mailboxBytes = 0;
             mailboxDepth = 0;
+            mailboxVersion++;
         }
         return new Snapshot(snapshotVersion, snapshotMailboxVersion, snapshotState,
                 snapshotMailbox);
@@ -396,6 +419,7 @@ final class ActorCell {
             mailbox.clear();
             mailboxBytes = 0;
             mailboxDepth = 0;
+            mailboxVersion++;
             return remaining;
         }
     }

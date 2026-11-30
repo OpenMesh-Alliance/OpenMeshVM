@@ -3,7 +3,7 @@ id: BUG-025
 title: "Do not replay already-applied mailbox entries after promotion"
 category: bug
 severity: high
-status: open
+status: fixed
 labels: [failover, state-corruption, replication]
 files:
   - "src/main/java/org/openmesh/vm/runtime/OpenMeshNode.java:677"
@@ -45,4 +45,6 @@ State 6 plus replayed +2/+3 = 11.
 
 ## Fix
 
-<!-- Filled in the same commit as the fix. -->
+Mailbox version advances on dequeue and drain, and flush no longer returns early while the mailbox is unsynced. The replica snapshot that carries a newer state therefore also carries the drained mailbox.
+
+Verification: `.\mvnw.cmd test` (76 tests, 0 failures).

@@ -3,7 +3,7 @@ id: BUG-026
 title: "Never let failure detection wait on an actor's state lock"
 category: bug
 severity: high
-status: open
+status: fixed
 labels: [failure-detection, split-brain, blocking]
 files:
   - "src/main/java/org/openmesh/vm/runtime/OpenMeshNode.java:697"
@@ -45,4 +45,6 @@ The heartbeat timer blocks in `handleReplicaDeath` → `sendSync` → `snapshot`
 
 ## Fix
 
-<!-- Filled in the same commit as the fix. -->
+Replica repair after a peer death runs on the actor executor, not the heartbeat timer, so a busy actor cannot block failure detection.
+
+Verification: `.\mvnw.cmd test` (76 tests, 0 failures).

@@ -3,7 +3,7 @@ id: BUG-021
 title: "Keep liveness traffic from queuing behind bulk frames"
 category: bug
 severity: critical
-status: open
+status: fixed
 labels: [failure-detection, split-brain, transport]
 files:
   - "src/main/java/org/openmesh/vm/transport/TcpTransport.java:352"
@@ -43,4 +43,6 @@ One in-order reader per peer; heartbeat waits for the bulk frame; timeout marks 
 
 ## Fix
 
-<!-- Filled in the same commit as the fix. -->
+The transport now reports read progress for every received chunk; the node treats that as liveness. A large frame arriving slowly therefore keeps the peer alive instead of letting the heartbeat timer expire.
+
+Verification: `.\mvnw.cmd test` (76 tests, 0 failures).

@@ -3,7 +3,7 @@ id: BUG-024
 title: "Record replication progress only after delivery, not enqueue"
 category: bug
 severity: high
-status: open
+status: fixed
 labels: [durability, replication, retry]
 files:
   - "src/main/java/org/openmesh/vm/runtime/OpenMeshNode.java:652"
@@ -43,4 +43,6 @@ Enqueue counts as success; drops are silent.
 
 ## Fix
 
-<!-- Filled in the same commit as the fix. -->
+Dirty/mailbox-synced flags are now cleared only on STATE_ACK; a dropped or failed sync leaves the actor dirty and the next tick retries.
+
+Verification: `.\mvnw.cmd test` (76 tests, 0 failures).

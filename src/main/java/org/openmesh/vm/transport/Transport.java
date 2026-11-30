@@ -16,6 +16,9 @@ public interface Transport extends AutoCloseable {
 
     void setDisconnectHandler(Consumer<String> handler);
 
+    /** Called whenever bytes for a peer arrive, even inside a large frame. */
+    void setReadProgressHandler(Consumer<String> handler);
+
     @Override
     void close();
 

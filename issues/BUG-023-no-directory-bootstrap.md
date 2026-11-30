@@ -3,7 +3,7 @@ id: BUG-023
 title: "Bootstrap and reconcile the placement directory for late joiners"
 category: bug
 severity: high
-status: open
+status: fixed
 labels: [location-transparency, membership, directory]
 files:
   - "src/main/java/org/openmesh/vm/runtime/OpenMeshNode.java:147"
@@ -43,4 +43,6 @@ No bootstrap/anti-entropy.
 
 ## Fix
 
-<!-- Filled in the same commit as the fix. -->
+On first contact (and after rejoin) a node sends its current placements to the peer; the late joiner learns existing actors without waiting for a new broadcast.
+
+Verification: `.\mvnw.cmd test` (76 tests, 0 failures).

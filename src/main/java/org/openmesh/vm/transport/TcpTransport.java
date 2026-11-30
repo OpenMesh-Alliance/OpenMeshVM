@@ -56,6 +56,8 @@ public final class TcpTransport implements Transport {
     };
     private volatile Consumer<String> disconnectHandler = nodeId -> {
     };
+    private volatile Consumer<String> readProgressHandler = nodeId -> {
+    };
 
     public TcpTransport(String selfId, int port) {
         if (selfId == null || selfId.isBlank()) {
@@ -131,6 +133,12 @@ public final class TcpTransport implements Transport {
     @Override
     public void setDisconnectHandler(Consumer<String> handler) {
         this.disconnectHandler = handler == null ? nodeId -> {
+        } : handler;
+    }
+
+    @Override
+    public void setReadProgressHandler(Consumer<String> handler) {
+        this.readProgressHandler = handler == null ? nodeId -> {
         } : handler;
     }
 
@@ -289,7 +297,8 @@ public final class TcpTransport implements Transport {
 
         WireMessage first;
         try {
-            first = readFrame(in);
+            first = readFrame(in, () -> {
+            });
         } catch (SocketTimeoutException e) {
             closeQuietly(socket);
             throw new IOException("handshake timed out", e);
@@ -352,7 +361,8 @@ public final class TcpTransport implements Transport {
     private void readLoop(String peerId, Session session) {
         try {
             while (running.get() && !session.closed()) {
-                WireMessage message = readFrame(session.in());
+                WireMessage message = readFrame(session.in(),
+                        () -> readProgressHandler.accept(peerId));
                 if (message instanceof WireMessage.Unknown unknown) {
                     LOG.log(System.Logger.Level.DEBUG,
                             "ignoring unknown frame type " + unknown.type() + " from " + peerId);
@@ -398,7 +408,7 @@ public final class TcpTransport implements Transport {
         }
     }
 
-    static WireMessage readFrame(DataInputStream in) throws IOException {
+    static WireMessage readFrame(DataInputStream in, Runnable onProgress) throws IOException {
         int length = in.readInt();
         if (length <= 0 || length > Codec.MAX_BYTES) {
             throw new ProtocolException("invalid frame length: " + length);
@@ -416,6 +426,7 @@ public final class TcpTransport implements Transport {
                 throw new EOFException("peer closed mid-frame");
             }
             offset += read;
+            onProgress.run();
         }
         return Codec.decode(payload);
     }
