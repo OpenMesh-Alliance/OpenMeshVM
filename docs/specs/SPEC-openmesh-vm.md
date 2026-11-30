@@ -170,11 +170,12 @@ STATE <actorId>
 MOVE <actorId> <nodeId>
 FLUSH <actorId>
 WHERE <actorId>
+STATUS
 SLEEP <millis>
 STOP
 ```
 
-Responses: `OK ...`, `STATE <actorId> <value> <owner> <version>`, `ERR <message>`, and `READY <nodeId> <port>` once started.
+Responses: `OK ...`, `STATE <actorId> <value> <owner> <version>`, `WHERE <actorId> <node> <epoch>`, `FLUSH <version>`, `STATUS node=... actors=... replicas=... dead=... lag=...`, `ERR <message>`, and `READY <nodeId> <port>` once started.
 
 ## 6. Project Structure
 

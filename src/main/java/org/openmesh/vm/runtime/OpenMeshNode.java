@@ -341,6 +341,37 @@ public final class OpenMeshNode implements AutoCloseable {
         return alive.contains(nodeId);
     }
 
+    /** Operational snapshot for health endpoints and the CLI. */
+    public NodeHealth health() {
+        int alivePeers = 0;
+        for (String peer : peerIds) {
+            if (alive.contains(peer)) {
+                alivePeers++;
+            }
+        }
+        int unsynced = 0;
+        int lagging = 0;
+        for (ActorCell cell : cells.values()) {
+            if (cell.hasUnsyncedMailbox()) {
+                unsynced++;
+            }
+            if (cell.durable() && cell.replicaNode() != null
+                    && cell.lastAckedVersion() < cell.version()) {
+                lagging++;
+            }
+        }
+        int flushCount = 0;
+        for (List<FlushWaiter> waiters : flushWaiters.values()) {
+            synchronized (waiters) {
+                flushCount += waiters.size();
+            }
+        }
+        return new NodeHealth(selfId, started, closed, cells.size(), replicas.size(),
+                peerIds.size(), alivePeers, dead.size(), pendingTells.size(),
+                pendingPushes.size(), moves.size(), directory.size(), flushCount, unsynced,
+                lagging);
+    }
+
     @Override
     public void close() {
         shutdown(true);

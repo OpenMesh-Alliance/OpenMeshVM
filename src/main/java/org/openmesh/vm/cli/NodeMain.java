@@ -6,6 +6,7 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import org.openmesh.vm.api.ActorId;
 import org.openmesh.vm.demo.CounterActor;
+import org.openmesh.vm.runtime.NodeHealth;
 import org.openmesh.vm.runtime.OpenMeshNode;
 import org.openmesh.vm.runtime.StateSnapshot;
 
@@ -92,6 +93,7 @@ public final class NodeMain {
                             .orElse("none 0");
                     reply("WHERE " + actor + " " + where);
                 }
+                case "STATUS" -> reply(formatHealth(node.health()));
                 case "SLEEP" -> Thread.sleep(Long.parseLong(parts[1]));
                 case "STOP", "QUIT" -> {
                     return false;
@@ -112,6 +114,17 @@ public final class NodeMain {
     private static void reply(String line) {
         System.out.println(line);
         System.out.flush();
+    }
+
+    private static String formatHealth(NodeHealth health) {
+        return "STATUS node=" + health.nodeId() + " started=" + health.started()
+                + " actors=" + health.localActors() + " replicas=" + health.heldReplicas()
+                + " peers=" + health.peers() + " alive=" + health.alivePeers()
+                + " dead=" + health.deadPeers() + " tells=" + health.pendingTells()
+                + " pushes=" + health.pendingPushes() + " moves=" + health.pendingMoves()
+                + " directory=" + health.directoryEntries() + " flushes="
+                + health.pendingFlushes() + " unsynced=" + health.unsyncedMailboxes()
+                + " lag=" + health.replicationLagActors();
     }
 
     private record Peer(String id, String host, int port) {
