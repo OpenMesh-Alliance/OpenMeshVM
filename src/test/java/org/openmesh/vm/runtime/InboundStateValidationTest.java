@@ -15,7 +15,8 @@ class InboundStateValidationTest {
 
     @Test
     void oversizedTransferLeavesTheExistingActorIntact() throws Exception {
-        try (OpenMeshNode node = TestSupport.counterNode("a", 0).stateCapacity(256).build()) {
+        try (OpenMeshNode node = TestSupport.counterNode("a", 0).stateCapacity(256)
+                .peer("evil", "127.0.0.1", TestSupport.freePort()).build()) {
             node.start();
             ActorId actor = node.createActor("victim", CounterActor.TYPE, false);
 
@@ -33,7 +34,8 @@ class InboundStateValidationTest {
 
     @Test
     void oversizedSyncCreatesNoReplicaOrPlacement() throws Exception {
-        try (OpenMeshNode node = TestSupport.counterNode("a", 0).stateCapacity(256).build()) {
+        try (OpenMeshNode node = TestSupport.counterNode("a", 0).stateCapacity(256)
+                .peer("evil", "127.0.0.1", TestSupport.freePort()).build()) {
             node.start();
             ActorId ghost = ActorId.of("ghost");
 

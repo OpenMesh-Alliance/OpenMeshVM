@@ -63,7 +63,7 @@ public final class OpenMeshNode implements AutoCloseable {
     private final Directory directory = new Directory();
     private final Map<ActorId, ActorCell> cells = new ConcurrentHashMap<>();
     private final Map<ActorId, ReplicaData> replicas = new ConcurrentHashMap<>();
-    private final Map<Long, CompletableFuture<WireMessage>> pendingReplies = new ConcurrentHashMap<>();
+    private final Map<Long, PendingReply> pendingReplies = new ConcurrentHashMap<>();
     private final Map<String, PendingTell> pendingTells = new ConcurrentHashMap<>();
     private final Map<ActorId, MoveContext> moves = new ConcurrentHashMap<>();
     private final Map<ActorId, PendingPush> pendingPushes = new ConcurrentHashMap<>();
@@ -622,6 +622,12 @@ public final class OpenMeshNode implements AutoCloseable {
         // never queue behind an actor that is busy. Everything else is serialized per peer on
         // the actor executor, so a handler waiting on an actor lock cannot block heartbeats.
         if (message instanceof WireMessage.Heartbeat heartbeat) {
+            if (!isMember(heartbeat.nodeId()) || !heartbeat.nodeId().equals(from)) {
+                LOG.log(System.Logger.Level.WARNING,
+                        "[" + selfId + "] rejecting heartbeat from " + from
+                                + " claiming " + heartbeat.nodeId());
+                return;
+            }
             onHeartbeat(heartbeat);
             return;
         }
@@ -646,22 +652,22 @@ public final class OpenMeshNode implements AutoCloseable {
     private void handleMessage(String from, WireMessage message) {
         try {
             switch (message) {
-                case WireMessage.Leave leave -> markDead(leave.nodeId());
+                case WireMessage.Leave leave -> onLeave(from, leave);
                 case WireMessage.Tell tell -> onTell(from, tell);
                 case WireMessage.TellAck ack ->
                         pendingTells.remove(tellKey(ack.actor(), ack.messageId()));
                 case WireMessage.StateSync sync -> onStateSync(from, sync);
-                case WireMessage.StateAck ack -> onStateAck(ack);
+                case WireMessage.StateAck ack -> onStateAck(from, ack);
                 case WireMessage.Transfer transfer -> onTransfer(from, transfer);
-                case WireMessage.TransferAck ack -> onTransferAck(ack);
+                case WireMessage.TransferAck ack -> onTransferAck(from, ack);
                 case WireMessage.MailboxPush push -> onMailboxPush(from, push);
-                case WireMessage.MailboxPushAck ack -> onMailboxPushAck(ack);
+                case WireMessage.MailboxPushAck ack -> onMailboxPushAck(from, ack);
                 case WireMessage.Move move -> onMoveRequest(from, move);
-                case WireMessage.MoveReply reply -> completeReply(reply.requestId(), reply);
+                case WireMessage.MoveReply reply -> completeReply(reply.requestId(), from, reply);
                 case WireMessage.Query query -> onQueryRequest(from, query);
-                case WireMessage.QueryReply reply -> completeReply(reply.requestId(), reply);
+                case WireMessage.QueryReply reply -> completeReply(reply.requestId(), from, reply);
                 case WireMessage.Flush flush -> onFlushRequest(from, flush);
-                case WireMessage.FlushReply reply -> completeReply(reply.requestId(), reply);
+                case WireMessage.FlushReply reply -> completeReply(reply.requestId(), from, reply);
                 case WireMessage.Heartbeat ignored -> {
                 }
                 case WireMessage.Placement ignored -> {
@@ -676,6 +682,20 @@ public final class OpenMeshNode implements AutoCloseable {
         }
     }
 
+    private boolean isMember(String nodeId) {
+        return selfId.equals(nodeId) || peerIds.contains(nodeId);
+    }
+
+    private void onLeave(String from, WireMessage.Leave leave) {
+        if (!leave.nodeId().equals(from)) {
+            LOG.log(System.Logger.Level.WARNING,
+                    "[" + selfId + "] rejecting LEAVE from " + from
+                            + " claiming " + leave.nodeId());
+            return;
+        }
+        markDead(from);
+    }
+
     private void onHeartbeat(WireMessage.Heartbeat heartbeat) {
         String peer = heartbeat.nodeId();
         if (dead.contains(peer)) {
@@ -688,6 +708,12 @@ public final class OpenMeshNode implements AutoCloseable {
 
     private void onPlacement(WireMessage.Placement message) {
         Placement placement = toPlacement(message);
+        if (!isMember(placement.nodeId())) {
+            LOG.log(System.Logger.Level.WARNING,
+                    "[" + selfId + "] rejecting placement for " + placement.actor()
+                            + " to unknown node " + placement.nodeId());
+            return;
+        }
         if (directory.get(placement.actor()).isEmpty()
                 && directory.size() >= maxDirectoryEntries) {
             LOG.log(System.Logger.Level.WARNING,
@@ -727,6 +753,12 @@ public final class OpenMeshNode implements AutoCloseable {
     }
 
     private void onStateSync(String from, WireMessage.StateSync sync) {
+        if (!sync.ownerNode().equals(from)) {
+            LOG.log(System.Logger.Level.WARNING,
+                    "[" + selfId + "] rejecting replica sync for " + sync.actor()
+                            + " from " + from + " claiming owner " + sync.ownerNode());
+            return;
+        }
         if (sync.ownerNode().equals(selfId)) {
             return;
         }
@@ -785,9 +817,16 @@ public final class OpenMeshNode implements AutoCloseable {
         send(from, new WireMessage.StateAck(sync.actor(), sync.version()));
     }
 
-    private void onStateAck(WireMessage.StateAck ack) {
+    private void onStateAck(String from, WireMessage.StateAck ack) {
         ActorCell cell = cells.get(ack.actor());
         if (cell == null) {
+            return;
+        }
+        if (!from.equals(cell.replicaNode()) || ack.version() > cell.version()) {
+            LOG.log(System.Logger.Level.WARNING,
+                    "[" + selfId + "] ignoring STATE_ACK for " + ack.actor() + " from "
+                            + from + " version " + ack.version() + " (replica "
+                            + cell.replicaNode() + ", local version " + cell.version() + ")");
             return;
         }
         cell.markAcked(ack.version());
@@ -865,11 +904,19 @@ public final class OpenMeshNode implements AutoCloseable {
         send(from, new WireMessage.TransferAck(transfer.actor(), transfer.epoch()));
     }
 
-    private void onTransferAck(WireMessage.TransferAck ack) {
-        MoveContext context = moves.remove(ack.actor());
+    private void onTransferAck(String from, WireMessage.TransferAck ack) {
+        MoveContext context = moves.get(ack.actor());
         if (context == null) {
             return;
         }
+        if (!context.targetNode.equals(from) || context.newEpoch != ack.epoch()) {
+            LOG.log(System.Logger.Level.WARNING,
+                    "[" + selfId + "] ignoring TRANSFER_ACK for " + ack.actor() + " from "
+                            + from + " epoch " + ack.epoch() + " (target "
+                            + context.targetNode + ", epoch " + context.newEpoch + ")");
+            return;
+        }
+        moves.remove(ack.actor(), context);
         cancel(context.timeout);
         List<Message> remaining = context.cell.closeAndDrain();
         cells.remove(ack.actor(), context.cell);
@@ -912,10 +959,18 @@ public final class OpenMeshNode implements AutoCloseable {
         }
     }
 
-    private void onMailboxPushAck(WireMessage.MailboxPushAck ack) {
+    private void onMailboxPushAck(String from, WireMessage.MailboxPushAck ack) {
         PendingPush push = pendingPushes.get(ack.actor());
-        if (push != null && push.epoch == ack.epoch()
-                && pendingPushes.remove(ack.actor(), push)) {
+        if (push == null) {
+            return;
+        }
+        if (!push.targetNode.equals(from) || push.epoch != ack.epoch()) {
+            LOG.log(System.Logger.Level.WARNING,
+                    "[" + selfId + "] ignoring MAILBOX_PUSH_ACK for " + ack.actor()
+                            + " from " + from + " epoch " + ack.epoch());
+            return;
+        }
+        if (pendingPushes.remove(ack.actor(), push)) {
             push.done.complete(null);
         }
     }
@@ -962,11 +1017,18 @@ public final class OpenMeshNode implements AutoCloseable {
         sendSync(cell);
     }
 
-    private void completeReply(long requestId, WireMessage reply) {
-        CompletableFuture<WireMessage> future = pendingReplies.remove(requestId);
-        if (future != null) {
-            future.complete(reply);
+    private void completeReply(long requestId, String from, WireMessage reply) {
+        PendingReply pending = pendingReplies.remove(requestId);
+        if (pending == null) {
+            return;
         }
+        if (!pending.expectedNode.equals(from)) {
+            LOG.log(System.Logger.Level.WARNING,
+                    "[" + selfId + "] ignoring reply " + requestId + " from " + from
+                            + " (expected " + pending.expectedNode + ")");
+            return;
+        }
+        pending.future.complete(reply);
     }
 
     private void onPeerDisconnected(String peer) {
@@ -1163,7 +1225,7 @@ public final class OpenMeshNode implements AutoCloseable {
     private WireMessage exchange(String nodeId, long requestId, WireMessage request,
                                  Duration timeout, String operation) {
         CompletableFuture<WireMessage> future = new CompletableFuture<>();
-        pendingReplies.put(requestId, future);
+        pendingReplies.put(requestId, new PendingReply(future, nodeId));
         try {
             if (!send(nodeId, request)) {
                 throw new IllegalStateException("cannot reach owner for " + operation);
@@ -1301,6 +1363,9 @@ public final class OpenMeshNode implements AutoCloseable {
     }
 
     private record PendingTell(ActorId actor, Message message, long deadline) {
+    }
+
+    private record PendingReply(CompletableFuture<WireMessage> future, String expectedNode) {
     }
 
     private static final class MoveContext {

@@ -16,7 +16,9 @@ class StaleReplicaTest {
 
     @Test
     void placementFromANewOwnerDropsTheOldReplica() throws Exception {
-        try (OpenMeshNode node = TestSupport.counterNode("d", 0).stateCapacity(256).build()) {
+        try (OpenMeshNode node = TestSupport.counterNode("d", 0).stateCapacity(256)
+                .peer("a", "127.0.0.1", TestSupport.freePort())
+                .peer("b", "127.0.0.1", TestSupport.freePort()).build()) {
             node.start();
             ActorId actor = ActorId.of("moved");
             byte[] state = ByteBuffer.allocate(Long.BYTES).putLong(3).array();

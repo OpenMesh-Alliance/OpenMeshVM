@@ -16,6 +16,7 @@ class RetainedStateBoundTest {
     @Test
     void peerSnapshotsAndPlacementsRespectTheirLimits() throws Exception {
         try (OpenMeshNode node = TestSupport.counterNode("a", 0)
+                .peer("evil", "127.0.0.1", TestSupport.freePort())
                 .stateCapacity(256)
                 .maxReplicas(2)
                 .maxDirectoryEntries(2)

@@ -13,7 +13,10 @@ class SenderScopedDedupTest {
 
     @Test
     void theSameIdFromTwoSendersIsProcessedTwice() throws Exception {
-        try (OpenMeshNode node = TestSupport.counterNode("r", 0).build()) {
+        try (OpenMeshNode node = TestSupport.counterNode("r", 0)
+                .peer("x", "127.0.0.1", TestSupport.freePort())
+                .peer("y", "127.0.0.1", TestSupport.freePort())
+                .build()) {
             node.start();
             ActorId actor = node.createActor("counter-1", CounterActor.TYPE, false);
 

@@ -37,6 +37,7 @@ public final class TcpTransport implements Transport {
     private final int requestedPort;
     private final Map<String, InetSocketAddress> peers = new ConcurrentHashMap<>();
     private final Map<String, Session> sessions = new ConcurrentHashMap<>();
+    private final java.util.Set<String> allowedIds = java.util.concurrent.ConcurrentHashMap.newKeySet();
     private final Map<String, Object> connectLocks = new ConcurrentHashMap<>();
     private final Map<String, OutboundQueue> outbound = new ConcurrentHashMap<>();
     private final AtomicBoolean running = new AtomicBoolean();
@@ -53,10 +54,12 @@ public final class TcpTransport implements Transport {
         }
         this.selfId = selfId;
         this.requestedPort = port;
+        this.allowedIds.add(selfId);
     }
 
     public TcpTransport addPeer(String nodeId, String host, int port) {
         peers.put(nodeId, new InetSocketAddress(host, port));
+        allowedIds.add(nodeId);
         return this;
     }
 
@@ -156,8 +159,12 @@ public final class TcpTransport implements Transport {
             if (handshake.owner()) {
                 startReader(handshake.peerId(), handshake.session());
             }
-        } catch (IOException e) {
+        } catch (IOException | RuntimeException e) {
             closeQuietly(socket);
+            if (running.get()) {
+                LOG.log(System.Logger.Level.WARNING,
+                        "inbound handshake rejected: " + e.getMessage());
+            }
         }
     }
 
@@ -176,8 +183,8 @@ public final class TcpTransport implements Transport {
             if (address == null) {
                 throw new IllegalArgumentException("unknown node: " + nodeId);
             }
+            Socket socket = new Socket();
             try {
-                Socket socket = new Socket();
                 socket.setTcpNoDelay(true);
                 socket.connect(address, CONNECT_TIMEOUT_MS);
                 Handshake handshake = handshake(socket, nodeId, selfId);
@@ -185,7 +192,8 @@ public final class TcpTransport implements Transport {
                     startReader(handshake.peerId(), handshake.session());
                 }
                 return handshake.session();
-            } catch (IOException e) {
+            } catch (IOException | RuntimeException e) {
+                closeQuietly(socket);
                 throw new IllegalStateException("cannot connect to node " + nodeId, e);
             }
         }
@@ -213,6 +221,11 @@ public final class TcpTransport implements Transport {
         if (!(first instanceof WireMessage.Hello hello)) {
             closeQuietly(socket);
             throw new ProtocolException("expected HELLO, got " + first);
+        }
+        if (!allowedIds.contains(hello.nodeId()) || hello.nodeId().equals(selfId)) {
+            closeQuietly(socket);
+            throw new ProtocolException(
+                    "peer " + hello.nodeId() + " is not a configured member");
         }
         if (expectedPeer != null && !expectedPeer.equals(hello.nodeId())) {
             closeQuietly(socket);
