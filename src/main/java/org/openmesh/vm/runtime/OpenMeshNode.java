@@ -306,7 +306,8 @@ public final class OpenMeshNode implements AutoCloseable {
 
     /**
      * Moves an actor to another node. The state and the mailbox drained at freeze time are
-     * transferred byte-for-byte; a failed move leaves the actor on the owner.
+     * transferred byte-for-byte. A move that fails before the target installs leaves the actor on
+     * the owner; a timeout after installation can leave copies on both nodes (SPEC §11).
      *
      * @throws IllegalArgumentException if the target is unknown or already the owner
      * @throws IllegalStateException if the actor is unknown or the move times out
@@ -674,10 +675,20 @@ public final class OpenMeshNode implements AutoCloseable {
         long epoch = placement == null ? cell.epoch() : placement.epoch();
         ActorCell.Snapshot snapshot = cell.snapshot();
         boolean includeMailbox = cell.hasUnsyncedMailbox();
+        List<Message> mailbox = includeMailbox ? snapshot.mailbox() : List.of();
+        long mailboxBytes = 0;
+        for (Message message : mailbox) {
+            mailboxBytes += message.payloadDirect().length;
+        }
+        if (1024L + snapshot.state().length + mailboxBytes > org.openmesh.vm.transport.Codec.MAX_BYTES) {
+            LOG.log(System.Logger.Level.WARNING,
+                    "[" + selfId + "] replica snapshot for " + cell.id()
+                            + " exceeds the wire frame limit; keeping the mailbox unsynced");
+            return;
+        }
         boolean sent = send(replica, new WireMessage.StateSync(cell.id(), selfId, epoch,
                 cell.durable(), cell.type(), snapshot.version(), includeMailbox,
-                snapshot.mailboxVersion(), snapshot.state(),
-                includeMailbox ? snapshot.mailbox() : List.of()));
+                snapshot.mailboxVersion(), snapshot.state(), mailbox));
         if (sent && includeMailbox) {
             cell.markMailboxSynced(snapshot.mailboxVersion());
         }
@@ -872,10 +883,12 @@ public final class OpenMeshNode implements AutoCloseable {
         for (Message message : sync.mailbox()) {
             mailboxBytes += message.payloadDirect().length;
         }
-        if (mailboxBytes > maxMailboxBytes) {
+        if (sync.mailbox().size() > maxMailboxSize || mailboxBytes > maxMailboxBytes) {
             LOG.log(System.Logger.Level.WARNING,
                     "rejecting replica snapshot for " + sync.actor() + ": mailbox "
-                            + mailboxBytes + " bytes exceeds limit " + maxMailboxBytes);
+                            + sync.mailbox().size() + " messages / " + mailboxBytes
+                            + " bytes exceeds limit " + maxMailboxSize + " / "
+                            + maxMailboxBytes);
             return;
         }
         if (!replicas.containsKey(sync.actor()) && replicas.size() >= maxReplicas) {
@@ -1023,6 +1036,18 @@ public final class OpenMeshNode implements AutoCloseable {
                     "cannot install transferred actor " + transfer.actor() + ": " + e, e);
             return;
         }
+        cell.freeze();
+        boolean accepted = true;
+        for (Message message : transfer.mailbox()) {
+            accepted &= cell.offer(message);
+        }
+        if (!accepted) {
+            cell.dispose();
+            LOG.log(System.Logger.Level.WARNING,
+                    "[" + selfId + "] refusing transfer of " + transfer.actor()
+                            + ": target mailbox bound would drop messages");
+            return;
+        }
         ActorCell previous = cells.put(transfer.actor(), cell);
         if (previous != null) {
             previous.closeAndDrain();
@@ -1037,7 +1062,7 @@ public final class OpenMeshNode implements AutoCloseable {
             String replica = chooseReplica(transfer.actor());
             cell.replicaNode(replica);
         }
-        transfer.mailbox().forEach(cell::offer);
+        cell.unfreezeAndSchedule();
         if (cell.replicaNode() != null) {
             sendSync(cell);
         }
@@ -1165,7 +1190,7 @@ public final class OpenMeshNode implements AutoCloseable {
     }
 
     private void completeReply(long requestId, String from, WireMessage reply) {
-        PendingReply pending = pendingReplies.remove(requestId);
+        PendingReply pending = pendingReplies.get(requestId);
         if (pending == null) {
             return;
         }
@@ -1175,7 +1200,9 @@ public final class OpenMeshNode implements AutoCloseable {
                             + " (expected " + pending.expectedNode + ")");
             return;
         }
-        pending.future.complete(reply);
+        if (pendingReplies.remove(requestId, pending)) {
+            pending.future.complete(reply);
+        }
     }
 
     private void onPeerDisconnected(String peer) {
@@ -1563,7 +1590,7 @@ public final class OpenMeshNode implements AutoCloseable {
         private final Map<String, Supplier<Actor>> actorTypes = new ConcurrentHashMap<>();
         private int stateCapacity = 1024;
         private int maxMailboxSize = 10_000;
-        private int maxMailboxBytes = 16 * 1024 * 1024;
+        private int maxMailboxBytes = 8 * 1024 * 1024;
         private int maxInboundQueue = 4_096;
         private int maxPendingTells = 10_000;
         private int maxReplicas = 10_000;
@@ -1620,6 +1647,10 @@ public final class OpenMeshNode implements AutoCloseable {
         public Builder maxMailboxBytes(int bytes) {
             if (bytes < 1) {
                 throw new IllegalArgumentException("maxMailboxBytes must be positive");
+            }
+            if (bytes >= org.openmesh.vm.transport.Codec.MAX_BYTES - 65_536) {
+                throw new IllegalArgumentException(
+                        "maxMailboxBytes must leave room for the wire frame overhead");
             }
             this.maxMailboxBytes = bytes;
             return this;

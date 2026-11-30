@@ -16,7 +16,8 @@ import org.openmesh.vm.api.Message;
  *
  * <p>One message is one flat payload; framing (the length prefix) belongs to the transport. The
  * format is intentionally explicit and versioned by an outer protocol version in the future.
- * Unknown type bytes are rejected instead of silently skipped.</p>
+ * An unknown type byte decodes to {@link WireMessage.Unknown} and is skipped by the transport;
+ * only <em>encoding</em> an unknown type is rejected.</p>
  */
 public final class Codec {
 

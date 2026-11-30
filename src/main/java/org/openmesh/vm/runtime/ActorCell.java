@@ -332,10 +332,22 @@ final class ActorCell {
             if (closed) {
                 return;
             }
+            int dropped = 0;
             for (int i = messages.size() - 1; i >= 0; i--) {
                 Message message = messages.get(i);
+                int bytes = message.payloadDirect().length;
+                if (mailbox.size() >= maxMailboxSize
+                        || mailboxBytes + bytes > maxMailboxBytes) {
+                    dropped++;
+                    continue;
+                }
                 mailbox.addFirst(message);
-                mailboxBytes += message.payloadDirect().length;
+                mailboxBytes += bytes;
+            }
+            if (dropped > 0) {
+                LOG.log(System.Logger.Level.WARNING,
+                        "restoring mailbox for " + id + " dropped " + dropped
+                                + " messages beyond the configured bound");
             }
             mailboxDepth = mailbox.size();
             mailboxVersion++;

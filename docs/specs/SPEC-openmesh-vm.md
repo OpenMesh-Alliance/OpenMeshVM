@@ -139,12 +139,14 @@ Unknown message types decode to an internal `Unknown` marker, are logged at `DEB
 
 There are 18 message types in v0, as listed above.
 
+`PLACEMENT` is accepted from any configured member, because a move's source announces the new owner (which may be another node). Members are trusted in v0: there is no authentication, so a member can forge any control frame; the static-membership allowlist only keeps non-members out.
+
 ### 3.2 Threading
 
-- Transport: virtual threads for accept/read; a lock per outbound connection for writes.
+- Transport: virtual threads for accept/read; one serial outbound writer per peer (heartbeat/`LEAVE` on a priority queue); inbound frames other than liveness/placement are serialized per peer on the actor executor so a handler waiting on an actor lock cannot block heartbeats.
 - Actors: a shared `ExecutorService` of virtual threads; per-actor `scheduled` flag guarantees serial execution and ordering.
-- All state reads for replication/query/move happen under the actor's lock.
-- Timers (heartbeat, replicator, tell retry) run on a single scheduled executor; they never mutate actor state without the actor lock.
+- All state reads for replication/move happen under the actor's lock; queries use a state-only view plus the volatile mailbox depth.
+- Timers: heartbeat/tell-retry and replication each have their own single-thread scheduled executor. The split is deliberate: a replication snapshot waiting on a slow actor must not starve heartbeats. Neither timer mutates actor state without the actor lock.
 
 ## 4. Tech Stack
 
