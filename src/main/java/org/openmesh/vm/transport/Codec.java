@@ -164,6 +164,8 @@ public final class Codec {
                         out.writeLong(reply.version());
                         writeString(out, reply.error());
                     }
+                    case WireMessage.Unknown unknown -> throw new ProtocolException(
+                            "cannot encode unknown message type " + unknown.type());
                 }
             }
             return bytes.toByteArray();
@@ -251,9 +253,9 @@ public final class Codec {
                         in.readBoolean(),
                         in.readLong(),
                         readString(in));
-                default -> throw new ProtocolException("unknown message type: " + type);
+                default -> new WireMessage.Unknown(type);
             };
-            if (in.available() > 0) {
+            if (!(message instanceof WireMessage.Unknown) && in.available() > 0) {
                 throw new ProtocolException("trailing bytes after message type " + type);
             }
             return message;

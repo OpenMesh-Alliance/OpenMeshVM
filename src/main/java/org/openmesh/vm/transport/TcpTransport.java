@@ -279,6 +279,11 @@ public final class TcpTransport implements Transport {
         try {
             while (running.get() && !session.closed()) {
                 WireMessage message = readFrame(session.in());
+                if (message instanceof WireMessage.Unknown unknown) {
+                    LOG.log(System.Logger.Level.DEBUG,
+                            "ignoring unknown frame type " + unknown.type() + " from " + peerId);
+                    continue;
+                }
                 messageHandler.accept(new Envelope(peerId, message));
             }
         } catch (EOFException | SocketTimeoutException e) {

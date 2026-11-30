@@ -46,8 +46,10 @@ class CodecTest {
     }
 
     @Test
-    void rejectsUnknownTypeByte() {
-        assertThrows(ProtocolException.class, () -> Codec.decode(new byte[] {99}));
+    void representsUnknownTypeByteForForwardCompatibility() {
+        assertEquals(new WireMessage.Unknown(99), Codec.decode(new byte[] {99}));
+        assertThrows(ProtocolException.class,
+                () -> Codec.encode(new WireMessage.Unknown(99)));
     }
 
     @Test

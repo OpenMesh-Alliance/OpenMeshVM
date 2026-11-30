@@ -65,4 +65,8 @@ public sealed interface WireMessage {
 
     record FlushReply(long requestId, boolean ok, long version, String error) implements WireMessage {
     }
+
+    /** A frame with a type byte this version does not know. Ignored for forward compatibility. */
+    record Unknown(int type) implements WireMessage {
+    }
 }

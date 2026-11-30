@@ -601,6 +601,8 @@ public final class OpenMeshNode implements AutoCloseable {
                 }
                 case WireMessage.Hello ignored -> {
                 }
+                case WireMessage.Unknown unknown -> LOG.log(System.Logger.Level.DEBUG,
+                        "ignoring unknown wire type " + unknown.type());
             }
         } catch (RuntimeException e) {
             LOG.log(System.Logger.Level.ERROR, "failed to handle " + message + ": " + e, e);

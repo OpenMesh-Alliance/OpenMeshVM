@@ -29,13 +29,18 @@ public final class TestPeer implements AutoCloseable {
         socket.setSoTimeout(5_000);
         DataInputStream in = new DataInputStream(new BufferedInputStream(socket.getInputStream()));
         DataOutputStream out = new DataOutputStream(new BufferedOutputStream(socket.getOutputStream()));
-        write(out, new WireMessage.Hello(nodeId));
+        write(out, Codec.encode(new WireMessage.Hello(nodeId)));
         readFrame(in); // server HELLO
         return new TestPeer(socket, in, out);
     }
 
     public void send(WireMessage message) throws IOException {
-        write(out, message);
+        write(out, Codec.encode(message));
+    }
+
+    /** Sends an arbitrary payload, bypassing the codec (for protocol fuzz tests). */
+    public void sendRaw(byte[] payload) throws IOException {
+        write(out, payload);
     }
 
     @Override
@@ -47,8 +52,7 @@ public final class TestPeer implements AutoCloseable {
         }
     }
 
-    private static void write(DataOutputStream out, WireMessage message) throws IOException {
-        byte[] payload = Codec.encode(message);
+    private static void write(DataOutputStream out, byte[] payload) throws IOException {
         out.writeInt(payload.length);
         out.write(payload);
         out.flush();
