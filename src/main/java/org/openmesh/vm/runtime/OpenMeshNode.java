@@ -225,21 +225,13 @@ public final class OpenMeshNode implements AutoCloseable {
             return localSnapshot(actor);
         }
         long requestId = requestIds.getAndIncrement();
-        CompletableFuture<WireMessage> future = new CompletableFuture<>();
-        pendingReplies.put(requestId, future);
-        try {
-            if (!send(placement.nodeId(), new WireMessage.Query(actor, requestId))) {
-                throw new IllegalStateException("cannot reach owner of " + actor);
-            }
-            WireMessage reply = awaitReply(future, timeout, "query " + actor);
-            if (!(reply instanceof WireMessage.QueryReply queryReply) || !queryReply.found()) {
-                throw new IllegalStateException("actor not found: " + actor);
-            }
-            return new StateSnapshot(actor, queryReply.ownerNode(), queryReply.version(),
-                    queryReply.state(), queryReply.mailboxSize());
-        } finally {
-            pendingReplies.remove(requestId);
+        WireMessage reply = exchange(placement.nodeId(), requestId,
+                new WireMessage.Query(actor, requestId), timeout, "query " + actor);
+        if (!(reply instanceof WireMessage.QueryReply queryReply) || !queryReply.found()) {
+            throw new IllegalStateException("actor not found: " + actor);
         }
+        return new StateSnapshot(actor, queryReply.ownerNode(), queryReply.version(),
+                queryReply.state(), queryReply.mailboxSize());
     }
 
     public long flush(ActorId actor) {
@@ -255,20 +247,12 @@ public final class OpenMeshNode implements AutoCloseable {
             return flushLocal(actor, timeout);
         }
         long requestId = requestIds.getAndIncrement();
-        CompletableFuture<WireMessage> future = new CompletableFuture<>();
-        pendingReplies.put(requestId, future);
-        try {
-            if (!send(placement.nodeId(), new WireMessage.Flush(actor, requestId))) {
-                throw new IllegalStateException("cannot reach owner of " + actor);
-            }
-            WireMessage reply = awaitReply(future, timeout, "flush " + actor);
-            if (!(reply instanceof WireMessage.FlushReply flushReply) || !flushReply.ok()) {
-                throw new IllegalStateException("flush failed for " + actor);
-            }
-            return flushReply.version();
-        } finally {
-            pendingReplies.remove(requestId);
+        WireMessage reply = exchange(placement.nodeId(), requestId,
+                new WireMessage.Flush(actor, requestId), timeout, "flush " + actor);
+        if (!(reply instanceof WireMessage.FlushReply flushReply) || !flushReply.ok()) {
+            throw new IllegalStateException("flush failed for " + actor);
         }
+        return flushReply.version();
     }
 
     public void move(ActorId actor, String targetNode) {
@@ -290,19 +274,11 @@ public final class OpenMeshNode implements AutoCloseable {
             return;
         }
         long requestId = requestIds.getAndIncrement();
-        CompletableFuture<WireMessage> future = new CompletableFuture<>();
-        pendingReplies.put(requestId, future);
-        try {
-            if (!send(placement.nodeId(), new WireMessage.Move(actor, targetNode, requestId))) {
-                throw new IllegalStateException("cannot reach owner of " + actor);
-            }
-            WireMessage reply = awaitReply(future, timeout, "move " + actor);
-            if (!(reply instanceof WireMessage.MoveReply moveReply) || !moveReply.ok()) {
-                throw new IllegalStateException("move failed: "
-                        + (reply instanceof WireMessage.MoveReply mr ? mr.error() : reply));
-            }
-        } finally {
-            pendingReplies.remove(requestId);
+        WireMessage reply = exchange(placement.nodeId(), requestId,
+                new WireMessage.Move(actor, targetNode, requestId), timeout, "move " + actor);
+        if (!(reply instanceof WireMessage.MoveReply moveReply) || !moveReply.ok()) {
+            throw new IllegalStateException("move failed: "
+                    + (reply instanceof WireMessage.MoveReply mr ? mr.error() : reply));
         }
     }
 
@@ -1144,6 +1120,21 @@ public final class OpenMeshNode implements AutoCloseable {
         } catch (RejectedExecutionException e) {
             LOG.log(System.Logger.Level.WARNING,
                     "executor rejected actor " + cell.id() + "; its messages will not run");
+        }
+    }
+
+    /** Sends one request and waits for its reply, cleaning the pending table in every case. */
+    private WireMessage exchange(String nodeId, long requestId, WireMessage request,
+                                 Duration timeout, String operation) {
+        CompletableFuture<WireMessage> future = new CompletableFuture<>();
+        pendingReplies.put(requestId, future);
+        try {
+            if (!send(nodeId, request)) {
+                throw new IllegalStateException("cannot reach owner for " + operation);
+            }
+            return awaitReply(future, timeout, operation);
+        } finally {
+            pendingReplies.remove(requestId);
         }
     }
 
