@@ -486,7 +486,7 @@ public final class OpenMeshNode implements AutoCloseable {
             switch (message) {
                 case WireMessage.Heartbeat heartbeat -> onHeartbeat(heartbeat);
                 case WireMessage.Leave leave -> markDead(leave.nodeId());
-                case WireMessage.Placement placement -> directory.apply(toPlacement(placement));
+                case WireMessage.Placement placement -> onPlacement(placement);
                 case WireMessage.Tell tell -> onTell(from, tell);
                 case WireMessage.TellAck ack ->
                         pendingTells.remove(tellKey(ack.actor(), ack.messageId()));
@@ -517,6 +517,27 @@ public final class OpenMeshNode implements AutoCloseable {
         }
         alive.add(peer);
         lastSeen.put(peer, System.nanoTime());
+    }
+
+    private void onPlacement(WireMessage.Placement message) {
+        Placement placement = toPlacement(message);
+        directory.apply(placement);
+        Placement effective = directory.get(placement.actor()).orElse(null);
+        if (effective == null) {
+            return;
+        }
+        ReplicaData replica = replicas.get(placement.actor());
+        if (replica == null) {
+            return;
+        }
+        boolean stale = effective.nodeId().equals(selfId)
+                || !replica.ownerNode().equals(effective.nodeId());
+        if (stale) {
+            replicas.remove(placement.actor(), replica);
+            LOG.log(System.Logger.Level.INFO,
+                    "dropped stale replica for " + placement.actor() + " (was held for "
+                            + replica.ownerNode() + ", owner is now " + effective.nodeId() + ")");
+        }
     }
 
     private void onTell(String from, WireMessage.Tell tell) {
@@ -760,6 +781,17 @@ public final class OpenMeshNode implements AutoCloseable {
     private void promoteReplicas(String deadNode) {
         for (ReplicaData data : List.copyOf(replicas.values())) {
             if (!data.ownerNode().equals(deadNode)) {
+                continue;
+            }
+            Placement current = directory.get(data.actor()).orElse(null);
+            if (current != null && !current.nodeId().equals(deadNode)
+                    && alive.contains(current.nodeId()) && current.epoch() >= data.epoch()) {
+                // The actor already moved on; this replica is stale even if its placement
+                // message was missed.
+                replicas.remove(data.actor());
+                LOG.log(System.Logger.Level.INFO,
+                        "dropping stale replica for " + data.actor() + " (owner is "
+                                + current.nodeId() + ")");
                 continue;
             }
             if (data.state().length > allocator.blockSize()) {
