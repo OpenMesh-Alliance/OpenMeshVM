@@ -5,8 +5,11 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
 import java.io.IOException;
 import java.net.ServerSocket;
+import java.net.Socket;
 import java.time.Duration;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CountDownLatch;
@@ -81,6 +84,52 @@ class TcpTransportTest {
         } finally {
             a.close();
             b.close();
+        }
+    }
+
+    @Test
+    void capsInboundConnections() throws Exception {
+        try (TcpTransport transport = new TcpTransport("a", 0).maxInboundConnections(1)) {
+            transport.start();
+            try (Socket first = new Socket("127.0.0.1", transport.port())) {
+                first.setSoTimeout(2_000);
+                Thread.sleep(200);
+                try (Socket second = new Socket("127.0.0.1", transport.port())) {
+                    second.setSoTimeout(2_000);
+                    assertEquals(-1, second.getInputStream().read(),
+                            "the second inbound connection should be closed");
+                }
+            }
+        }
+    }
+
+    @Test
+    void aMalformedHandshakeClosesOnlyThatSocket() throws Exception {
+        try (TcpTransport transport = new TcpTransport("a", 0)
+                .addPeer("b", "127.0.0.1", freePort())) {
+            transport.start();
+            try (Socket broken = new Socket("127.0.0.1", transport.port())) {
+                broken.setSoTimeout(2_000);
+                DataInputStream in = new DataInputStream(broken.getInputStream());
+                DataOutputStream out = new DataOutputStream(broken.getOutputStream());
+                int serverHello = in.readInt();
+                in.readFully(new byte[serverHello]);
+                out.writeInt(-1);
+                out.flush();
+                assertEquals(-1, in.read());
+            }
+
+            try (Socket valid = new Socket("127.0.0.1", transport.port())) {
+                valid.setSoTimeout(2_000);
+                DataOutputStream out = new DataOutputStream(valid.getOutputStream());
+                DataInputStream in = new DataInputStream(valid.getInputStream());
+                byte[] hello = Codec.encode(new WireMessage.Hello("b"));
+                out.writeInt(hello.length);
+                out.write(hello);
+                out.flush();
+                int length = in.readInt();
+                assertTrue(length > 0);
+            }
         }
     }
 

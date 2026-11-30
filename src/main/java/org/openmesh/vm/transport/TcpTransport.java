@@ -10,12 +10,14 @@ import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.SocketTimeoutException;
+import java.util.Arrays;
 import java.util.Map;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 import org.openmesh.vm.transport.Transport.Envelope;
 
@@ -32,9 +34,12 @@ public final class TcpTransport implements Transport {
     private static final int HANDSHAKE_TIMEOUT_MS = 5_000;
     private static final int CONNECT_TIMEOUT_MS = 2_000;
     private static final int MAX_OUTBOUND_FRAMES = 4_096;
+    private static final int READ_TIMEOUT_MS = 30_000;
 
     private final String selfId;
     private final int requestedPort;
+    private final AtomicInteger openInbound = new AtomicInteger();
+    private volatile int maxInboundConnections = 1_024;
     private final Map<String, InetSocketAddress> peers = new ConcurrentHashMap<>();
     private final Map<String, Session> sessions = new ConcurrentHashMap<>();
     private final java.util.Set<String> allowedIds = java.util.concurrent.ConcurrentHashMap.newKeySet();
@@ -60,6 +65,15 @@ public final class TcpTransport implements Transport {
     public TcpTransport addPeer(String nodeId, String host, int port) {
         peers.put(nodeId, new InetSocketAddress(host, port));
         allowedIds.add(nodeId);
+        return this;
+    }
+
+    /** Caps concurrent inbound TCP connections; excess accepts are closed immediately. */
+    public TcpTransport maxInboundConnections(int connections) {
+        if (connections < 1) {
+            throw new IllegalArgumentException("maxInboundConnections must be positive");
+        }
+        this.maxInboundConnections = connections;
         return this;
     }
 
@@ -142,6 +156,14 @@ public final class TcpTransport implements Transport {
         while (running.get()) {
             try {
                 Socket socket = server.accept();
+                if (openInbound.incrementAndGet() > maxInboundConnections) {
+                    openInbound.decrementAndGet();
+                    LOG.log(System.Logger.Level.WARNING,
+                            "[" + selfId + "] rejecting inbound connection: limit "
+                                    + maxInboundConnections + " reached");
+                    closeQuietly(socket);
+                    continue;
+                }
                 Thread.ofVirtual()
                         .name("openmesh-tcp-" + selfId + "-in")
                         .start(() -> serveAccepted(socket));
@@ -154,16 +176,23 @@ public final class TcpTransport implements Transport {
     }
 
     private void serveAccepted(Socket socket) {
+        boolean handedOff = false;
         try {
             Handshake handshake = handshake(socket, null, null);
             if (handshake.owner()) {
+                handshake.session().countsAgainstInbound = true;
                 startReader(handshake.peerId(), handshake.session());
+                handedOff = true;
             }
         } catch (IOException | RuntimeException e) {
             closeQuietly(socket);
             if (running.get()) {
                 LOG.log(System.Logger.Level.WARNING,
                         "inbound handshake rejected: " + e.getMessage());
+            }
+        } finally {
+            if (!handedOff) {
+                openInbound.decrementAndGet();
             }
         }
     }
@@ -232,7 +261,7 @@ public final class TcpTransport implements Transport {
             throw new ProtocolException(
                     "expected peer " + expectedPeer + ", got " + hello.nodeId());
         }
-        socket.setSoTimeout(0);
+        socket.setSoTimeout(READ_TIMEOUT_MS);
         String initiator = initiatorHint == null ? hello.nodeId() : initiatorHint;
         session.initiator(initiator);
         Session effective = register(hello.nodeId(), session, initiator);
@@ -297,6 +326,9 @@ public final class TcpTransport implements Transport {
         } finally {
             boolean removed = sessions.remove(peerId, session);
             session.close();
+            if (session.countsAgainstInbound) {
+                openInbound.decrementAndGet();
+            }
             if (removed && running.get()) {
                 disconnectHandler.accept(peerId);
             }
@@ -321,8 +353,20 @@ public final class TcpTransport implements Transport {
         if (length <= 0 || length > Codec.MAX_BYTES) {
             throw new ProtocolException("invalid frame length: " + length);
         }
-        byte[] payload = new byte[length];
-        in.readFully(payload);
+        // Grow only as bytes actually arrive: a peer that declares 16 MiB and sends nothing
+        // must not be able to pin 16 MiB per connection.
+        byte[] payload = new byte[Math.min(length, 4_096)];
+        int offset = 0;
+        while (offset < length) {
+            if (offset == payload.length) {
+                payload = Arrays.copyOf(payload, Math.min(length, payload.length * 2));
+            }
+            int read = in.read(payload, offset, Math.min(payload.length - offset, length - offset));
+            if (read < 0) {
+                throw new EOFException("peer closed mid-frame");
+            }
+            offset += read;
+        }
         return Codec.decode(payload);
     }
 
@@ -397,6 +441,7 @@ public final class TcpTransport implements Transport {
         private final DataInputStream in;
         private final DataOutputStream out;
         private volatile String initiator = "";
+        private volatile boolean countsAgainstInbound;
 
         private Session(Socket socket, DataInputStream in, DataOutputStream out) {
             this.socket = socket;
