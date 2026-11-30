@@ -48,6 +48,8 @@ public final class TcpTransport implements Transport {
     private final AtomicBoolean running = new AtomicBoolean();
     private final java.util.concurrent.atomic.AtomicLong droppedFrames =
             new java.util.concurrent.atomic.AtomicLong();
+    private final java.util.concurrent.atomic.AtomicLong lastDropWarnNanos =
+            new java.util.concurrent.atomic.AtomicLong();
 
     private volatile ServerSocket server;
     private volatile Consumer<Envelope> messageHandler = envelope -> {
@@ -74,7 +76,7 @@ public final class TcpTransport implements Transport {
     public int outboundQueueDepth() {
         int depth = 0;
         for (OutboundQueue queue : outbound.values()) {
-            depth += queue.queue.size();
+            depth += queue.queue.size() + queue.priority.size();
         }
         return depth;
     }
@@ -434,6 +436,8 @@ public final class TcpTransport implements Transport {
         private final String peerId;
         private final BlockingQueue<OutboundFrame> queue =
                 new LinkedBlockingQueue<>(MAX_OUTBOUND_FRAMES);
+        private final BlockingQueue<OutboundFrame> priority =
+                new LinkedBlockingQueue<>(256);
         private final Thread worker;
         private int inFlight;
 
@@ -450,26 +454,37 @@ public final class TcpTransport implements Transport {
 
         private void enqueue(WireMessage message,
                              java.util.concurrent.CompletableFuture<Void> done) {
-            if (!queue.offer(new OutboundFrame(message, done))) {
+            OutboundFrame frame = new OutboundFrame(message, done);
+            boolean urgent = message instanceof WireMessage.Heartbeat
+                    || message instanceof WireMessage.Leave;
+            BlockingQueue<OutboundFrame> target = urgent ? priority : queue;
+            if (!target.offer(frame)) {
                 droppedFrames.incrementAndGet();
                 if (done != null) {
                     done.completeExceptionally(
                             new IllegalStateException("outbound queue full"));
                 }
-                LOG.log(System.Logger.Level.WARNING,
-                        "outbound queue for " + peerId + " is full; dropping "
-                                + message.getClass().getSimpleName());
+                long now = System.nanoTime();
+                long previous = lastDropWarnNanos.get();
+                if (now - previous > 1_000_000_000L
+                        && lastDropWarnNanos.compareAndSet(previous, now)) {
+                    LOG.log(System.Logger.Level.WARNING,
+                            "outbound queue for " + peerId + " is full; dropping "
+                                    + message.getClass().getSimpleName() + " frames");
+                }
             }
         }
 
         private void run() {
             while (running.get()) {
-                OutboundFrame frame;
-                try {
-                    frame = queue.poll(200, TimeUnit.MILLISECONDS);
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                    return;
+                OutboundFrame frame = priority.poll();
+                if (frame == null) {
+                    try {
+                        frame = queue.poll(200, TimeUnit.MILLISECONDS);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        return;
+                    }
                 }
                 if (frame == null) {
                     continue;
@@ -506,7 +521,7 @@ public final class TcpTransport implements Transport {
         }
 
         private synchronized void awaitIdle(long deadlineNanos) {
-            while ((!queue.isEmpty() || inFlight > 0)
+            while ((!queue.isEmpty() || !priority.isEmpty() || inFlight > 0)
                     && System.nanoTime() < deadlineNanos) {
                 long remainingMs = Math.max(1,
                         (deadlineNanos - System.nanoTime()) / 1_000_000L);
@@ -527,7 +542,14 @@ public final class TcpTransport implements Transport {
                             new IllegalStateException("transport closed"));
                 }
             }
+            for (OutboundFrame frame : priority) {
+                if (frame.done != null) {
+                    frame.done.completeExceptionally(
+                            new IllegalStateException("transport closed"));
+                }
+            }
             queue.clear();
+            priority.clear();
         }
     }
 

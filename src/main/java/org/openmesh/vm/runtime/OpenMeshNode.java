@@ -54,6 +54,7 @@ public final class OpenMeshNode implements AutoCloseable {
     private final int maxMailboxSize;
     private final int maxMailboxBytes;
     private final int maxInboundQueue;
+    private final int maxPendingTells;
     private final int maxReplicas;
     private final int maxDirectoryEntries;
 
@@ -92,6 +93,7 @@ public final class OpenMeshNode implements AutoCloseable {
         this.maxMailboxSize = builder.maxMailboxSize;
         this.maxMailboxBytes = builder.maxMailboxBytes;
         this.maxInboundQueue = builder.maxInboundQueue;
+        this.maxPendingTells = builder.maxPendingTells;
         this.maxReplicas = builder.maxReplicas;
         this.maxDirectoryEntries = builder.maxDirectoryEntries;
         this.transport = new TcpTransport(selfId, requestedPort);
@@ -575,8 +577,15 @@ public final class OpenMeshNode implements AutoCloseable {
             LOG.log(System.Logger.Level.DEBUG,
                     "deferring tell to " + actor + " while its owner changes");
         }
+        if (pendingTells.size() >= maxPendingTells) {
+            LOG.log(System.Logger.Level.WARNING,
+                    "dropping tell from " + message.sender() + " to " + actor
+                            + ": pending-tell limit " + maxPendingTells + " reached");
+            return;
+        }
+        long now = System.nanoTime();
         PendingTell pending = new PendingTell(actor, message,
-                System.nanoTime() + callTimeout.toNanos());
+                now + callTimeout.toNanos(), now + retryInterval.toNanos(), 0);
         pendingTells.put(tellKey(actor, message.id()), pending);
         if (!placement.nodeId().equals(selfId)) {
             send(placement.nodeId(), new WireMessage.Tell(actor, message.id(), message.payload()));
@@ -595,19 +604,31 @@ public final class OpenMeshNode implements AutoCloseable {
                                 + ": retry deadline expired");
                 continue;
             }
+            if (now < pending.nextAttempt) {
+                continue;
+            }
             Placement placement = directory.get(pending.actor).orElse(null);
             if (placement == null) {
                 continue;
             }
+            long backoff = Math.min(1_000_000_000L,
+                    retryInterval.toNanos() << Math.min(pending.attempts, 4));
+            PendingTell next = new PendingTell(pending.actor, pending.message,
+                    pending.deadline, now + backoff, pending.attempts + 1);
             if (placement.nodeId().equals(selfId)) {
                 ActorCell cell = cells.get(pending.actor);
                 if (cell != null && cell.offer(pending.message)) {
                     pendingTells.remove(entry.getKey());
+                } else {
+                    pendingTells.put(entry.getKey(), next);
                 }
             } else if (!dead.contains(placement.nodeId())) {
                 send(placement.nodeId(),
                         new WireMessage.Tell(pending.actor, pending.message.id(),
                                 pending.message.payload()));
+                pendingTells.put(entry.getKey(), next);
+            } else {
+                pendingTells.put(entry.getKey(), next);
             }
         }
         for (Map.Entry<ActorId, PendingPush> entry : pendingPushes.entrySet()) {
@@ -664,7 +685,9 @@ public final class OpenMeshNode implements AutoCloseable {
 
     private void heartbeatTick() {
         broadcast(new WireMessage.Heartbeat(selfId, incarnation));
-        LOG.log(System.Logger.Level.DEBUG, "[" + selfId + "] heartbeat sent to " + peerIds);
+        if (LOG.isLoggable(System.Logger.Level.DEBUG)) {
+            LOG.log(System.Logger.Level.DEBUG, "[" + selfId + "] heartbeat sent to " + peerIds);
+        }
         long now = System.nanoTime();
         long timeout = failureTimeout.toNanos();
         for (String peer : peerIds) {
@@ -681,9 +704,11 @@ public final class OpenMeshNode implements AutoCloseable {
         }
         String from = envelope.from();
         WireMessage message = envelope.message();
-        LOG.log(System.Logger.Level.DEBUG,
-                "[" + selfId + "] received " + message.getClass().getSimpleName()
-                        + " from " + from);
+        if (LOG.isLoggable(System.Logger.Level.DEBUG)) {
+            LOG.log(System.Logger.Level.DEBUG,
+                    "[" + selfId + "] received " + message.getClass().getSimpleName()
+                            + " from " + from);
+        }
         // Liveness and placement updates stay on the reader thread: they are cheap and must
         // never queue behind an actor that is busy. Everything else is serialized per peer on
         // the actor executor, so a handler waiting on an actor lock cannot block heartbeats.
@@ -774,7 +799,9 @@ public final class OpenMeshNode implements AutoCloseable {
         }
         alive.add(peer);
         lastSeen.put(peer, System.nanoTime());
-        LOG.log(System.Logger.Level.DEBUG, "[" + selfId + "] heartbeat from " + peer);
+        if (LOG.isLoggable(System.Logger.Level.DEBUG)) {
+            LOG.log(System.Logger.Level.DEBUG, "[" + selfId + "] heartbeat from " + peer);
+        }
     }
 
     private void onPlacement(WireMessage.Placement message) {
@@ -1113,9 +1140,9 @@ public final class OpenMeshNode implements AutoCloseable {
                     0, new byte[0], 0));
             return;
         }
-        ActorCell.Snapshot snapshot = cell.snapshot();
+        ActorCell.StateView view = cell.stateView();
         send(from, new WireMessage.QueryReply(query.requestId(), true, query.actor(), selfId,
-                snapshot.version(), snapshot.state(), snapshot.mailbox().size()));
+                view.version(), view.state(), view.mailboxSize()));
     }
 
     private void onFlushRequest(String from, WireMessage.Flush flush) {
@@ -1361,9 +1388,9 @@ public final class OpenMeshNode implements AutoCloseable {
         if (cell == null) {
             throw new IllegalStateException("actor is not on this node: " + actor);
         }
-        ActorCell.Snapshot snapshot = cell.snapshot();
-        return new StateSnapshot(actor, selfId, snapshot.version(), snapshot.state(),
-                snapshot.mailbox().size());
+        ActorCell.StateView view = cell.stateView();
+        return new StateSnapshot(actor, selfId, view.version(), view.state(),
+                view.mailboxSize());
     }
 
     private void addFlushWaiter(ActorId actor, FlushWaiter waiter) {
@@ -1482,7 +1509,8 @@ public final class OpenMeshNode implements AutoCloseable {
         }
     }
 
-    private record PendingTell(ActorId actor, Message message, long deadline) {
+    private record PendingTell(ActorId actor, Message message, long deadline, long nextAttempt,
+                               int attempts) {
     }
 
     private record PendingReply(CompletableFuture<WireMessage> future, String expectedNode) {
@@ -1537,6 +1565,7 @@ public final class OpenMeshNode implements AutoCloseable {
         private int maxMailboxSize = 10_000;
         private int maxMailboxBytes = 16 * 1024 * 1024;
         private int maxInboundQueue = 4_096;
+        private int maxPendingTells = 10_000;
         private int maxReplicas = 10_000;
         private int maxDirectoryEntries = 100_000;
         private Duration heartbeatInterval = Duration.ofMillis(200);
@@ -1602,6 +1631,15 @@ public final class OpenMeshNode implements AutoCloseable {
                 throw new IllegalArgumentException("maxInboundQueue must be positive");
             }
             this.maxInboundQueue = frames;
+            return this;
+        }
+
+        /** Maximum unacknowledged cross-node tells retained for retry. */
+        public Builder maxPendingTells(int tells) {
+            if (tells < 0) {
+                throw new IllegalArgumentException("maxPendingTells must not be negative");
+            }
+            this.maxPendingTells = tells;
             return this;
         }
 
