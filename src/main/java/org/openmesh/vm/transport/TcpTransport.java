@@ -145,6 +145,37 @@ public final class TcpTransport implements Transport {
         outbound.computeIfAbsent(nodeId, OutboundQueue::new).enqueue(message);
     }
 
+    /** Enqueues a frame and waits (bounded) until the peer writer has written it. */
+    public boolean sendAndAwait(String nodeId, WireMessage message, long timeoutMillis) {
+        if (!running.get()) {
+            throw new IllegalStateException("transport is not running");
+        }
+        if (!peers.containsKey(nodeId)) {
+            throw new IllegalArgumentException("unknown node: " + nodeId);
+        }
+        java.util.concurrent.CompletableFuture<Void> done =
+                new java.util.concurrent.CompletableFuture<>();
+        outbound.computeIfAbsent(nodeId, OutboundQueue::new).enqueue(message, done);
+        try {
+            done.get(timeoutMillis, TimeUnit.MILLISECONDS);
+            return true;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return false;
+        } catch (java.util.concurrent.ExecutionException
+                 | java.util.concurrent.TimeoutException e) {
+            return false;
+        }
+    }
+
+    /** Waits until all outbound queues are empty and no writer is mid-write. */
+    public void awaitOutbound(long timeoutMillis) {
+        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMillis);
+        for (OutboundQueue queue : outbound.values()) {
+            queue.awaitIdle(deadline);
+        }
+    }
+
     @Override
     public void close() {
         if (!running.compareAndSet(true, false)) {
@@ -400,9 +431,10 @@ public final class TcpTransport implements Transport {
     private final class OutboundQueue {
 
         private final String peerId;
-        private final BlockingQueue<WireMessage> queue =
+        private final BlockingQueue<OutboundFrame> queue =
                 new LinkedBlockingQueue<>(MAX_OUTBOUND_FRAMES);
         private final Thread worker;
+        private int inFlight;
 
         private OutboundQueue(String peerId) {
             this.peerId = peerId;
@@ -412,8 +444,17 @@ public final class TcpTransport implements Transport {
         }
 
         private void enqueue(WireMessage message) {
-            if (!queue.offer(message)) {
+            enqueue(message, null);
+        }
+
+        private void enqueue(WireMessage message,
+                             java.util.concurrent.CompletableFuture<Void> done) {
+            if (!queue.offer(new OutboundFrame(message, done))) {
                 droppedFrames.incrementAndGet();
+                if (done != null) {
+                    done.completeExceptionally(
+                            new IllegalStateException("outbound queue full"));
+                }
                 LOG.log(System.Logger.Level.WARNING,
                         "outbound queue for " + peerId + " is full; dropping "
                                 + message.getClass().getSimpleName());
@@ -422,37 +463,75 @@ public final class TcpTransport implements Transport {
 
         private void run() {
             while (running.get()) {
-                WireMessage message;
+                OutboundFrame frame;
                 try {
-                    message = queue.poll(200, TimeUnit.MILLISECONDS);
+                    frame = queue.poll(200, TimeUnit.MILLISECONDS);
                 } catch (InterruptedException e) {
                     Thread.currentThread().interrupt();
                     return;
                 }
-                if (message == null) {
+                if (frame == null) {
                     continue;
+                }
+                synchronized (this) {
+                    inFlight++;
                 }
                 Session session = null;
                 try {
                     session = ensureSession(peerId);
-                    session.write(message);
+                    session.write(frame.message);
+                    if (frame.done != null) {
+                        frame.done.complete(null);
+                    }
                 } catch (IOException | RuntimeException e) {
                     droppedFrames.incrementAndGet();
                     if (session != null) {
                         closeSession(peerId, session);
                     }
-                    System.Logger.Level level = message instanceof WireMessage.Heartbeat
+                    if (frame.done != null) {
+                        frame.done.completeExceptionally(e);
+                    }
+                    System.Logger.Level level = frame.message instanceof WireMessage.Heartbeat
                             ? System.Logger.Level.DEBUG : System.Logger.Level.WARNING;
-                    LOG.log(level, "send of " + message.getClass().getSimpleName() + " to "
+                    LOG.log(level, "send of " + frame.message.getClass().getSimpleName() + " to "
                             + peerId + " failed: " + e.getMessage());
+                } finally {
+                    synchronized (this) {
+                        inFlight--;
+                        notifyAll();
+                    }
+                }
+            }
+        }
+
+        private synchronized void awaitIdle(long deadlineNanos) {
+            while ((!queue.isEmpty() || inFlight > 0)
+                    && System.nanoTime() < deadlineNanos) {
+                long remainingMs = Math.max(1,
+                        (deadlineNanos - System.nanoTime()) / 1_000_000L);
+                try {
+                    wait(Math.min(remainingMs, 50));
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return;
                 }
             }
         }
 
         private void stop() {
             worker.interrupt();
+            for (OutboundFrame frame : queue) {
+                if (frame.done != null) {
+                    frame.done.completeExceptionally(
+                            new IllegalStateException("transport closed"));
+                }
+            }
             queue.clear();
         }
+    }
+
+    private record OutboundFrame(WireMessage message,
+                                 java.util.concurrent.CompletableFuture<Void> done) {
     }
 
     private static final class Session {

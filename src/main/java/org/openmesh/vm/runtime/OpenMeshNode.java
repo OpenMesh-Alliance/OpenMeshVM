@@ -454,6 +454,7 @@ public final class OpenMeshNode implements AutoCloseable {
         closed = true;
         if (graceful && started) {
             sendBroadcast(new WireMessage.Leave(selfId));
+            transport.awaitOutbound(300);
         }
         transport.close();
         timer.shutdownNow();
