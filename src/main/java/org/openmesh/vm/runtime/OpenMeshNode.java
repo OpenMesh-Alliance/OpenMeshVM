@@ -618,7 +618,8 @@ public final class OpenMeshNode implements AutoCloseable {
                         "mailbox push for " + push.actor + " to " + push.targetNode
                                 + " timed out; " + push.messages.size()
                                 + " late messages could not be delivered");
-                push.done.completeExceptionally(new IllegalStateException(
+                finishMove(push.context);
+                push.context.done.completeExceptionally(new IllegalStateException(
                         "mailbox push timed out for " + push.actor));
             } else {
                 sendPush(push);
@@ -1004,7 +1005,7 @@ public final class OpenMeshNode implements AutoCloseable {
         Placement placement = new Placement(transfer.actor(), selfId, transfer.epoch(),
                 transfer.durable(), transfer.type());
         directory.apply(placement);
-        broadcast(placementMessage(placement));
+        // The source announces the placement after the late mailbox is acknowledged.
         if (transfer.durable()) {
             String replica = chooseReplica(transfer.actor());
             cell.replicaNode(replica);
@@ -1031,20 +1032,25 @@ public final class OpenMeshNode implements AutoCloseable {
         moves.remove(ack.actor(), context);
         cancel(context.timeout);
         List<Message> remaining = context.cell.closeAndDrain();
-        cells.remove(ack.actor(), context.cell);
-        context.cell.dispose();
-        Placement placement = new Placement(ack.actor(), context.targetNode, context.newEpoch,
-                context.cell.durable(), context.cell.type());
-        directory.apply(placement);
-        broadcast(placementMessage(placement));
         if (remaining.isEmpty()) {
+            finishMove(context);
             context.done.complete(null);
             return;
         }
         PendingPush push = new PendingPush(ack.actor(), context.targetNode, context.newEpoch,
-                remaining, context.done, System.nanoTime() + callTimeout.toNanos());
+                remaining, context, System.nanoTime() + callTimeout.toNanos());
         pendingPushes.put(ack.actor(), push);
         sendPush(push);
+    }
+
+    /** Drops the source cell and announces the new owner after the late mailbox is handled. */
+    private void finishMove(MoveContext context) {
+        cells.remove(context.cell.id(), context.cell);
+        Placement placement = new Placement(context.cell.id(), context.targetNode,
+                context.newEpoch, context.cell.durable(), context.cell.type());
+        context.cell.dispose();
+        directory.apply(placement);
+        broadcast(placementMessage(placement));
     }
 
     private void sendPush(PendingPush push) {
@@ -1083,7 +1089,8 @@ public final class OpenMeshNode implements AutoCloseable {
             return;
         }
         if (pendingPushes.remove(ack.actor(), push)) {
-            push.done.complete(null);
+            finishMove(push.context);
+            push.context.done.complete(null);
         }
     }
 
@@ -1499,8 +1506,7 @@ public final class OpenMeshNode implements AutoCloseable {
     }
 
     private record PendingPush(ActorId actor, String targetNode, long epoch,
-                               List<Message> messages, CompletableFuture<Void> done,
-                               long deadline) {
+                               List<Message> messages, MoveContext context, long deadline) {
     }
 
     private static final class FlushWaiter {
