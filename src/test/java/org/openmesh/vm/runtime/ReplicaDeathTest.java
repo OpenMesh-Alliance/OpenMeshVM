@@ -32,6 +32,8 @@ class ReplicaDeathTest {
             b.crash();
             TestSupport.await(TestSupport.WAIT, () -> !a.isAlive("b"),
                     "node a to detect the dead replica");
+            TestSupport.await(TestSupport.WAIT, () -> !a.isReplicated(actor),
+                    "replica repair to clear the dead replica");
             assertFalse(a.isReplicated(actor));
 
             long started = System.nanoTime();

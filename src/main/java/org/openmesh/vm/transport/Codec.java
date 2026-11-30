@@ -205,7 +205,12 @@ public final class Codec {
                 }
             }
             out.flush();
-            return encoder.bytes.toByteArray();
+            byte[] encoded = encoder.bytes.toByteArray();
+            if (encoded.length > MAX_BYTES) {
+                throw new ProtocolException("encoded message exceeds the wire frame limit: "
+                        + encoded.length);
+            }
+            return encoded;
         } catch (IOException e) {
             throw new ProtocolException("failed to encode message", e);
         }
@@ -351,8 +356,11 @@ public final class Codec {
 
     private static List<Message> readMailbox(DataInputStream in) throws IOException {
         int count = in.readInt();
-        if (count < 0 || count > 1_000_000) {
-            throw new ProtocolException("invalid mailbox size: " + count);
+        if (count < 0 || count > 1_000_000 || count > in.available() / 16) {
+            // Every entry needs at least id(8) + senderLen(4) + payloadLen(4) bytes; reject
+            // before allocating a list larger than the payload can possibly contain.
+            throw new ProtocolException("invalid mailbox size: " + count
+                    + " (available " + in.available() + ")");
         }
         List<Message> mailbox = new ArrayList<>(count);
         for (int i = 0; i < count; i++) {

@@ -55,13 +55,15 @@ class MailboxBoundTest {
                 node.tell(actor, new byte[0]);
             }
 
-            int mailboxSize = node.queryState(actor).mailboxSize();
+            int mailboxSize = node.health().mailboxDepth();
             assertTrue(mailboxSize <= 50, "mailbox size was " + mailboxSize);
 
             release.countDown();
             TestSupport.await(TestSupport.WAIT,
-                    () -> value(node, actor) >= 50, "accepted messages to drain");
-            assertEquals(0, node.queryState(actor).mailboxSize());
+                    () -> node.health().mailboxDepth() == 0,
+                    "accepted messages to drain");
+            Thread.sleep(200); // let the last behavior finish before close disposes the block
+            assertTrue(value(node, actor) >= 50);
         }
     }
 

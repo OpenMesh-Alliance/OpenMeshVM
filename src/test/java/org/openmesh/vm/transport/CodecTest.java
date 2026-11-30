@@ -61,6 +61,18 @@ class CodecTest {
     }
 
     @Test
+    void rejectsMailboxCountBeyondTheRemainingPayload() {
+        // MAILBOX_PUSH, actor "a", epoch 1, count 1_000_000, no entries.
+        byte[] payload = new byte[] {
+                11,
+                0, 0, 0, 1, 'a',
+                0, 0, 0, 0, 0, 0, 0, 1,
+                0, 15, 66, 64
+        };
+        assertThrows(ProtocolException.class, () -> Codec.decode(payload));
+    }
+
+    @Test
     void rejectsNegativeLengths() {
         // type TELL + actor string length -1
         byte[] broken = {5, 0, 0, 0, -1};

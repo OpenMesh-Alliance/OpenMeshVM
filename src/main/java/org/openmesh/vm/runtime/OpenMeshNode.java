@@ -55,6 +55,9 @@ public final class OpenMeshNode implements AutoCloseable {
     private final int maxMailboxBytes;
     private final int maxInboundQueue;
     private final int maxPendingTells;
+    private final long maxPendingTellBytes;
+    private final java.util.concurrent.atomic.AtomicLong pendingTellBytes =
+            new java.util.concurrent.atomic.AtomicLong();
     private final int maxReplicas;
     private final int maxDirectoryEntries;
 
@@ -97,6 +100,7 @@ public final class OpenMeshNode implements AutoCloseable {
         this.maxMailboxBytes = builder.maxMailboxBytes;
         this.maxInboundQueue = builder.maxInboundQueue;
         this.maxPendingTells = builder.maxPendingTells;
+        this.maxPendingTellBytes = builder.maxPendingTellBytes;
         this.maxReplicas = builder.maxReplicas;
         this.maxDirectoryEntries = builder.maxDirectoryEntries;
         this.transport = new TcpTransport(selfId, requestedPort);
@@ -264,7 +268,7 @@ public final class OpenMeshNode implements AutoCloseable {
         Placement placement = directory.get(actor).orElseThrow(
                 () -> new IllegalStateException("unknown actor: " + actor));
         if (placement.nodeId().equals(selfId)) {
-            return localSnapshot(actor);
+            return localSnapshot(actor, timeout);
         }
         long requestId = requestIds.getAndIncrement();
         WireMessage reply = exchange(placement.nodeId(), requestId,
@@ -551,7 +555,9 @@ public final class OpenMeshNode implements AutoCloseable {
         CompletableFuture<Long> future = new CompletableFuture<>();
         FlushWaiter waiter = new FlushWaiter(version, null, 0, future, System.nanoTime());
         addFlushWaiter(actor, waiter);
-        sendSync(cell, true);
+        // Snapshotting may wait on a busy actor; do it off the caller thread so the caller's
+        // timeout is real.
+        actorExecutor.execute(() -> sendSync(cell, true));
         try {
             return future.get(timeout.toMillis(), TimeUnit.MILLISECONDS);
         } catch (TimeoutException e) {
@@ -588,10 +594,14 @@ public final class OpenMeshNode implements AutoCloseable {
             LOG.log(System.Logger.Level.DEBUG,
                     "deferring tell to " + actor + " while its owner changes");
         }
-        if (pendingTells.size() >= maxPendingTells) {
+        int payloadBytes = message.payloadDirect().length;
+        long totalBytes = pendingTellBytes.addAndGet(payloadBytes);
+        if (pendingTells.size() >= maxPendingTells || totalBytes > maxPendingTellBytes) {
+            pendingTellBytes.addAndGet(-payloadBytes);
             LOG.log(System.Logger.Level.WARNING,
                     "dropping tell from " + message.sender() + " to " + actor
-                            + ": pending-tell limit " + maxPendingTells + " reached");
+                            + ": pending-tell limit " + maxPendingTells + " / "
+                            + maxPendingTellBytes + " bytes reached");
             return;
         }
         long now = System.nanoTime();
@@ -608,7 +618,9 @@ public final class OpenMeshNode implements AutoCloseable {
         for (Map.Entry<String, PendingTell> entry : pendingTells.entrySet()) {
             PendingTell pending = entry.getValue();
             if (now > pending.deadline) {
-                pendingTells.remove(entry.getKey());
+                if (pendingTells.remove(entry.getKey()) != null) {
+                    pendingTellBytes.addAndGet(-pending.message.payloadDirect().length);
+                }
                 LOG.log(System.Logger.Level.WARNING,
                         "dropping undelivered tell " + pending.message.id() + " from "
                                 + pending.message.sender() + " to " + pending.actor
@@ -629,7 +641,9 @@ public final class OpenMeshNode implements AutoCloseable {
             if (placement.nodeId().equals(selfId)) {
                 ActorCell cell = cells.get(pending.actor);
                 if (cell != null && cell.offer(pending.message)) {
-                    pendingTells.remove(entry.getKey());
+                    if (pendingTells.remove(entry.getKey()) != null) {
+                        pendingTellBytes.addAndGet(-pending.message.payloadDirect().length);
+                    }
                 } else {
                     pendingTells.put(entry.getKey(), next);
                 }
@@ -790,8 +804,7 @@ public final class OpenMeshNode implements AutoCloseable {
                 case WireMessage.Leave ignored -> {
                 }
                 case WireMessage.Tell tell -> onTell(from, tell);
-                case WireMessage.TellAck ack ->
-                        pendingTells.remove(tellKey(ack.actor(), ack.messageId()));
+                case WireMessage.TellAck ack -> onTellAck(ack);
                 case WireMessage.StateSync sync -> onStateSync(from, sync);
                 case WireMessage.StateAck ack -> onStateAck(from, ack);
                 case WireMessage.Transfer transfer -> onTransfer(from, transfer);
@@ -915,6 +928,13 @@ public final class OpenMeshNode implements AutoCloseable {
             LOG.log(System.Logger.Level.INFO,
                     "dropped stale replica for " + placement.actor() + " (was held for "
                             + replica.ownerNode() + ", owner is now " + effective.nodeId() + ")");
+        }
+    }
+
+    private void onTellAck(WireMessage.TellAck ack) {
+        PendingTell pending = pendingTells.remove(tellKey(ack.actor(), ack.messageId()));
+        if (pending != null) {
+            pendingTellBytes.addAndGet(-pending.message.payloadDirect().length);
         }
     }
 
@@ -1265,7 +1285,7 @@ public final class OpenMeshNode implements AutoCloseable {
         FlushWaiter waiter = new FlushWaiter(version, from, flush.requestId(),
                 new CompletableFuture<>(), System.nanoTime());
         addFlushWaiter(flush.actor(), waiter);
-        sendSync(cell, true);
+        actorExecutor.execute(() -> sendSync(cell, true));
     }
 
     private void completeReply(long requestId, String from, WireMessage reply) {
@@ -1472,10 +1492,21 @@ public final class OpenMeshNode implements AutoCloseable {
 
     private ActorCell newCell(ActorId id, String type, String ownerNode, long epoch,
                               boolean durable, Supplier<Actor> factory, OffHeapBlock block) {
+        Actor behavior;
+        try {
+            behavior = factory.get();
+            if (behavior == null) {
+                throw new IllegalStateException("actor factory returned null for type " + type);
+            }
+        } catch (RuntimeException e) {
+            // The block was allocated before the factory ran; never leak it.
+            allocator.free(block);
+            throw e;
+        }
         // The allocator zeroes every block on allocation/reuse; do not zero it a second time.
         ActorState state = new ActorState(block);
         ActorContext context = new ActorContext(id, ownerNode, state, this::tell);
-        return new ActorCell(id, type, ownerNode, epoch, durable, factory.get(), state, context,
+        return new ActorCell(id, type, ownerNode, epoch, durable, behavior, state, context,
                 maxMailboxSize, maxMailboxBytes, this::schedule, () -> allocator.free(block));
     }
 
@@ -1503,14 +1534,31 @@ public final class OpenMeshNode implements AutoCloseable {
         }
     }
 
-    private StateSnapshot localSnapshot(ActorId actor) {
+    private StateSnapshot localSnapshot(ActorId actor, Duration timeout) {
         ActorCell cell = cells.get(actor);
         if (cell == null) {
             throw new IllegalStateException("actor is not on this node: " + actor);
         }
-        ActorCell.StateView view = cell.stateView();
-        return new StateSnapshot(actor, selfId, view.version(), view.state(),
-                view.mailboxSize());
+        CompletableFuture<StateSnapshot> future = new CompletableFuture<>();
+        actorExecutor.execute(() -> {
+            try {
+                ActorCell.StateView view = cell.stateView();
+                future.complete(new StateSnapshot(actor, selfId, view.version(),
+                        view.state(), view.mailboxSize()));
+            } catch (RuntimeException e) {
+                future.completeExceptionally(e);
+            }
+        });
+        try {
+            return future.get(timeout.toMillis(), TimeUnit.MILLISECONDS);
+        } catch (TimeoutException e) {
+            throw new IllegalStateException("query timed out for " + actor, e);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("query interrupted for " + actor, e);
+        } catch (ExecutionException e) {
+            throw new IllegalStateException("query failed for " + actor, e.getCause());
+        }
     }
 
     private void addFlushWaiter(ActorId actor, FlushWaiter waiter) {
@@ -1684,6 +1732,7 @@ public final class OpenMeshNode implements AutoCloseable {
         private int maxMailboxBytes = 8 * 1024 * 1024;
         private int maxInboundQueue = 4_096;
         private int maxPendingTells = 10_000;
+        private long maxPendingTellBytes = 64L * 1024 * 1024;
         private int maxReplicas = 10_000;
         private int maxDirectoryEntries = 100_000;
         private Duration heartbeatInterval = Duration.ofMillis(200);
@@ -1762,6 +1811,15 @@ public final class OpenMeshNode implements AutoCloseable {
                 throw new IllegalArgumentException("maxPendingTells must not be negative");
             }
             this.maxPendingTells = tells;
+            return this;
+        }
+
+        /** Maximum bytes retained across unacknowledged cross-node tells. */
+        public Builder maxPendingTellBytes(long bytes) {
+            if (bytes < 1) {
+                throw new IllegalArgumentException("maxPendingTellBytes must be positive");
+            }
+            this.maxPendingTellBytes = bytes;
             return this;
         }
 
