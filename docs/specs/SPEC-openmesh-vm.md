@@ -150,16 +150,18 @@ Unknown message types are logged and ignored (forward compatibility).
 
 ## 5. Commands
 
-Run from `OpenMesh-Alliance/OpenMeshVM`:
+Run from the repository root (`OpenMeshVM/`):
 
 ```
 Build:   .\mvnw.cmd -q -DskipTests package
 Test:    .\mvnw.cmd test
 Single:  .\mvnw.cmd test -Dtest=OffHeapAllocatorTest
 IT only: .\mvnw.cmd test -Dtest=ProcessFailoverIT
-Demo:    .\mvnw.cmd -q compile exec:java?  (not used; no exec plugin — run java -cp target/classes)
 Node:    java -cp target/classes org.openmesh.vm.cli.NodeMain --id a --port 7001 --peers b@127.0.0.1:7002
 ```
+
+`NodeMain` flags: `--id`, `--port`, `--peers id@host:port,...`,
+`--failure-timeout-ms <n>` (default 1500), `--call-timeout-ms <n>` (default 5000).
 
 Node CLI (stdin, one command per line; stdout, ASCII lines):
 
@@ -172,7 +174,7 @@ FLUSH <actorId>
 WHERE <actorId>
 STATUS
 SLEEP <millis>
-STOP
+STOP | QUIT
 ```
 
 Responses: `OK ...`, `STATE <actorId> <value> <owner> <version>`, `WHERE <actorId> <node> <epoch>`, `FLUSH <version>`, `STATUS node=... actors=... replicas=... dead=... lag=...`, `ERR <message>`, and `READY <nodeId> <port>` once started.
@@ -180,27 +182,27 @@ Responses: `OK ...`, `STATE <actorId> <value> <owner> <version>`, `WHERE <actorI
 ## 6. Project Structure
 
 ```
-OpenMesh-Alliance/
+OpenMeshVM/                 (repository root)
 ├── README.md
+├── pom.xml, mvnw, mvnw.cmd, .mvn/
 ├── docs/
 │   ├── intent/openmesh-vm.md
 │   └── specs/SPEC-openmesh-vm.md
-└── OpenMeshVM/
-    ├── pom.xml, mvnw, mvnw.cmd, .mvn/
-    ├── README.md
-    ├── tasks/plan.md, tasks/todo.md
-    └── src/
-        ├── main/java/org/openmesh/vm/
-        │   ├── api/        Actor, ActorContext, ActorState, ActorId, Message
-        │   ├── memory/     OffHeapAllocator, OffHeapBlock
-        │   ├── runtime/    OpenMeshNode (routing, replication, failure detection), ActorCell, Directory, Placement
-        │   ├── transport/  Transport, TcpTransport, WireMessage, Codec
-        │   ├── demo/       CounterActor
-        │   └── cli/        NodeMain
-        └── test/java/org/openmesh/vm/
-            ├── memory/     allocator + state tests
-            ├── runtime/    local actor, migration, failover tests
-            └── it/         process-level kill test
+├── tasks/plan.md, tasks/todo.md
+├── issues/                 production-readiness findings
+├── .github/workflows/ci.yml
+└── src/
+    ├── main/java/org/openmesh/vm/
+    │   ├── api/        Actor, ActorContext, ActorState, ActorId, Message
+    │   ├── memory/     OffHeapAllocator, OffHeapBlock
+    │   ├── runtime/    OpenMeshNode (routing, replication, failure detection), ActorCell, Directory, Placement
+    │   ├── transport/  Transport, TcpTransport, WireMessage, Codec
+    │   ├── demo/       CounterActor
+    │   └── cli/        NodeMain
+    └── test/java/org/openmesh/vm/
+        ├── memory/     allocator + state tests
+        ├── runtime/    local actor, migration, failover tests
+        └── it/         process-level kill test
 ```
 
 ## 7. Code Style
@@ -250,7 +252,7 @@ Conventions:
 | A3 | Messages route between two nodes | `ClusterRoutingTest` |
 | A4 | Migration preserves state byte-for-byte | `MigrationTest` |
 | A5 | Failover promotes replica with last flushed state | `FailoverTest` |
-| A6 | No replica means state is lost | `FailoverTest.noReplica` |
+| A6 | No replica means state is lost | `FailoverTest.actorWithoutReplicaIsGoneAfterNodeDeath` |
 | A7 | Real `kill -9` of a JVM triggers promotion | `ProcessFailoverIT` |
 | A8 | Node CLI drives all of the above | `ProcessFailoverIT` |
 

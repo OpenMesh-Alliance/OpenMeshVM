@@ -13,7 +13,8 @@ import java.util.List;
  * and {@code sun.misc.Unsafe}; a slab of direct buffers plus an explicit free list is enough for
  * v0 and keeps every byte under this class's control.</p>
  *
- * <p>Not thread-safe. Each runtime node owns one allocator and accesses it under its own lock.</p>
+ * <p>Allocator operations are synchronized and safe to call from multiple threads. The returned
+ * {@link OffHeapBlock}s are not thread-safe; their owning actor serializes access.</p>
  */
 public final class OffHeapAllocator implements AutoCloseable {
 
