@@ -184,7 +184,7 @@ public final class OpenMeshNode implements AutoCloseable {
 
     public void tell(ActorId actor, byte[] payload) {
         ensureStarted();
-        Message message = new Message(messageIds.incrementAndGet(), payload);
+        Message message = new Message(messageIds.incrementAndGet(), selfId, payload);
         routeTell(actor, message);
     }
 
@@ -603,7 +603,7 @@ public final class OpenMeshNode implements AutoCloseable {
         }
         // Only acknowledge after the message is durably in the cell's mailbox. If the cell is
         // closed (moving away), the sender retries against the new placement.
-        if (cell.offer(new Message(tell.messageId(), tell.payload()))) {
+        if (cell.offer(new Message(tell.messageId(), from, tell.payload()))) {
             send(from, new WireMessage.TellAck(tell.actor(), tell.messageId()));
         }
     }

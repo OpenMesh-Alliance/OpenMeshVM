@@ -6,21 +6,29 @@ import java.util.Objects;
 /**
  * An opaque message delivered to an actor.
  *
- * <p>The payload is owned by the runtime; {@link #payload()} returns a defensive copy so actor
- * code cannot mutate the copy stored in a replicated mailbox.</p>
+ * <p>The sender is part of the message identity: two nodes may legitimately use the same numeric
+ * id, so deduplication must never key on the id alone. The payload is owned by the runtime;
+ * {@link #payload()} returns a defensive copy so actor code cannot mutate the copy stored in a
+ * replicated mailbox.</p>
  */
 public final class Message {
 
     private final long id;
+    private final String sender;
     private final byte[] payload;
 
-    public Message(long id, byte[] payload) {
+    public Message(long id, String sender, byte[] payload) {
         this.id = id;
+        this.sender = Objects.requireNonNull(sender, "sender");
         this.payload = Objects.requireNonNull(payload, "payload").clone();
     }
 
     public long id() {
         return id;
+    }
+
+    public String sender() {
+        return sender;
     }
 
     public byte[] payload() {
@@ -39,16 +47,17 @@ public final class Message {
         if (!(other instanceof Message message)) {
             return false;
         }
-        return id == message.id && Arrays.equals(payload, message.payload);
+        return id == message.id && sender.equals(message.sender)
+                && Arrays.equals(payload, message.payload);
     }
 
     @Override
     public int hashCode() {
-        return 31 * Long.hashCode(id) + Arrays.hashCode(payload);
+        return 31 * (31 * Long.hashCode(id) + sender.hashCode()) + Arrays.hashCode(payload);
     }
 
     @Override
     public String toString() {
-        return "Message[id=" + id + ", bytes=" + payload.length + "]";
+        return "Message[id=" + id + ", sender=" + sender + ", bytes=" + payload.length + "]";
     }
 }

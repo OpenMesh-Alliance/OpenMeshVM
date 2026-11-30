@@ -49,7 +49,7 @@ final class ActorCell {
     private final Object mailboxLock = new Object();
     private final Object stateLock = new Object();
     private final ArrayDeque<Message> mailbox = new ArrayDeque<>();
-    private final LinkedHashSet<Long> recentMessageIds = new LinkedHashSet<>();
+    private final LinkedHashSet<String> recentMessageIds = new LinkedHashSet<>();
 
     private long epoch;
     private long version;
@@ -182,10 +182,11 @@ final class ActorCell {
             if (closed) {
                 return false;
             }
-            if (recentMessageIds.contains(message.id())) {
+            String dedupKey = message.sender() + "#" + message.id();
+            if (recentMessageIds.contains(dedupKey)) {
                 return true;
             }
-            recentMessageIds.add(message.id());
+            recentMessageIds.add(dedupKey);
             if (recentMessageIds.size() > DEDUP_WINDOW) {
                 var iterator = recentMessageIds.iterator();
                 iterator.next();

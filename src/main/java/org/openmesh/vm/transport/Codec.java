@@ -298,6 +298,7 @@ public final class Codec {
         out.writeInt(mailbox.size());
         for (Message message : mailbox) {
             out.writeLong(message.id());
+            writeString(out, message.sender());
             writeBytes(out, message.payload());
         }
     }
@@ -309,7 +310,7 @@ public final class Codec {
         }
         List<Message> mailbox = new ArrayList<>(count);
         for (int i = 0; i < count; i++) {
-            mailbox.add(new Message(in.readLong(), readBytes(in)));
+            mailbox.add(new Message(in.readLong(), readString(in), readBytes(in)));
         }
         return mailbox;
     }

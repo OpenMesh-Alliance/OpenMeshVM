@@ -14,7 +14,8 @@ class CodecTest {
 
     private static final ActorId ACTOR = ActorId.of("counter-1");
     private static final List<Message> MAILBOX =
-            List.of(new Message(7L, new byte[] {1, 2, 3}), new Message(8L, new byte[0]));
+            List.of(new Message(7L, "a", new byte[] {1, 2, 3}),
+                    new Message(8L, "b", new byte[0]));
 
     @Test
     void roundTripsEveryMessageType() {
