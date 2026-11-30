@@ -519,6 +519,14 @@ public final class OpenMeshNode implements AutoCloseable {
         if (sync.ownerNode().equals(selfId)) {
             return;
         }
+        if (sync.state().length > allocator.blockSize() || sync.version() < 0) {
+            LOG.log(System.Logger.Level.WARNING,
+                    "rejecting replica snapshot for " + sync.actor() + ": state "
+                            + sync.state().length + " exceeds capacity "
+                            + allocator.blockSize() + " or invalid version "
+                            + sync.version());
+            return;
+        }
         Placement candidate = new Placement(sync.actor(), sync.ownerNode(), sync.epoch(),
                 sync.durable(), sync.type());
         directory.apply(candidate);
@@ -574,17 +582,33 @@ public final class OpenMeshNode implements AutoCloseable {
                     "cannot install " + transfer.actor() + ": unknown type " + transfer.type());
             return;
         }
-        ActorCell previous = cells.remove(transfer.actor());
+        if (transfer.state().length > allocator.blockSize()) {
+            LOG.log(System.Logger.Level.WARNING,
+                    "rejecting transfer of " + transfer.actor() + ": state "
+                            + transfer.state().length + " exceeds capacity "
+                            + allocator.blockSize());
+            return;
+        }
+        ActorCell cell = null;
+        try {
+            cell = newCell(transfer.actor(), transfer.type(), selfId, transfer.epoch(),
+                    transfer.durable(), factory);
+            cell.restoreState(transfer.state());
+            cell.restoreVersion(transfer.version());
+        } catch (RuntimeException e) {
+            if (cell != null) {
+                cell.dispose();
+            }
+            LOG.log(System.Logger.Level.WARNING,
+                    "cannot install transferred actor " + transfer.actor() + ": " + e, e);
+            return;
+        }
+        ActorCell previous = cells.put(transfer.actor(), cell);
         if (previous != null) {
             previous.closeAndDrain();
             previous.dispose();
         }
         replicas.remove(transfer.actor());
-        ActorCell cell = newCell(transfer.actor(), transfer.type(), selfId, transfer.epoch(),
-                transfer.durable(), factory);
-        cell.restoreState(transfer.state());
-        cell.restoreVersion(transfer.version());
-        cells.put(transfer.actor(), cell);
         Placement placement = new Placement(transfer.actor(), selfId, transfer.epoch(),
                 transfer.durable(), transfer.type());
         directory.apply(placement);
@@ -686,46 +710,61 @@ public final class OpenMeshNode implements AutoCloseable {
             if (!data.ownerNode().equals(deadNode)) {
                 continue;
             }
-            if (cells.containsKey(data.actor())) {
+            if (data.state().length > allocator.blockSize()) {
+                LOG.log(System.Logger.Level.WARNING,
+                        "cannot promote " + data.actor() + ": replica state "
+                                + data.state().length + " exceeds capacity "
+                                + allocator.blockSize());
                 replicas.remove(data.actor());
                 continue;
             }
-            Supplier<Actor> factory = actorTypes.get(data.type());
-            if (factory == null) {
-                LOG.log(System.Logger.Level.ERROR,
-                        "cannot promote " + data.actor() + ": unknown type " + data.type());
-                replicas.remove(data.actor());
-                continue;
-            }
-            ActorCell cell;
             try {
-                cell = newCell(data.actor(), data.type(), selfId, data.epoch() + 1,
-                        data.durable(), factory);
-            } catch (IllegalStateException e) {
-                LOG.log(System.Logger.Level.DEBUG,
-                        "cannot allocate state for " + data.actor() + " (shutting down?): "
-                                + e.getMessage());
+                promoteOne(data);
+            } catch (RuntimeException e) {
+                // One bad replica must not abort the loop or the periodic task that called us.
+                if (closed) {
+                    LOG.log(System.Logger.Level.DEBUG,
+                            "promotion skipped during shutdown: " + e.getMessage());
+                } else {
+                    LOG.log(System.Logger.Level.ERROR,
+                            "promotion of " + data.actor() + " failed: " + e, e);
+                }
                 replicas.remove(data.actor());
-                continue;
             }
-            cell.restoreState(data.state());
-            cell.restoreVersion(data.version());
-            cells.put(data.actor(), cell);
-            Placement placement = new Placement(data.actor(), selfId, data.epoch() + 1,
-                    data.durable(), data.type());
-            directory.apply(placement);
-            broadcast(placementMessage(placement));
-            String replica = data.durable() ? chooseReplica(data.actor()) : null;
-            cell.replicaNode(replica);
-            data.mailbox().forEach(cell::offer);
-            if (replica != null) {
-                sendSync(cell);
-            }
-            replicas.remove(data.actor());
-            LOG.log(System.Logger.Level.INFO,
-                    "promoted " + data.actor() + " from " + deadNode + " at version "
-                            + data.version());
         }
+    }
+
+    private void promoteOne(ReplicaData data) {
+        if (cells.containsKey(data.actor())) {
+            replicas.remove(data.actor());
+            return;
+        }
+        Supplier<Actor> factory = actorTypes.get(data.type());
+        if (factory == null) {
+            LOG.log(System.Logger.Level.ERROR,
+                    "cannot promote " + data.actor() + ": unknown type " + data.type());
+            replicas.remove(data.actor());
+            return;
+        }
+        ActorCell cell = newCell(data.actor(), data.type(), selfId, data.epoch() + 1,
+                data.durable(), factory);
+        cell.restoreState(data.state());
+        cell.restoreVersion(data.version());
+        cells.put(data.actor(), cell);
+        Placement placement = new Placement(data.actor(), selfId, data.epoch() + 1,
+                data.durable(), data.type());
+        directory.apply(placement);
+        broadcast(placementMessage(placement));
+        String replica = data.durable() ? chooseReplica(data.actor()) : null;
+        cell.replicaNode(replica);
+        data.mailbox().forEach(cell::offer);
+        if (replica != null) {
+            sendSync(cell);
+        }
+        replicas.remove(data.actor());
+        LOG.log(System.Logger.Level.INFO,
+                "promoted " + data.actor() + " from " + data.ownerNode() + " at version "
+                        + data.version());
     }
 
     private void removePlacementsWithoutReplica(String deadNode) {
