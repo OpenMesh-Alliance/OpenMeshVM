@@ -12,7 +12,10 @@ import java.net.Socket;
 import java.net.SocketTimeoutException;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 import org.openmesh.vm.transport.Transport.Envelope;
@@ -29,12 +32,14 @@ public final class TcpTransport implements Transport {
     private static final System.Logger LOG = System.getLogger(TcpTransport.class.getName());
     private static final int HANDSHAKE_TIMEOUT_MS = 5_000;
     private static final int CONNECT_TIMEOUT_MS = 2_000;
+    private static final int MAX_OUTBOUND_FRAMES = 4_096;
 
     private final String selfId;
     private final int requestedPort;
     private final Map<String, InetSocketAddress> peers = new ConcurrentHashMap<>();
     private final Map<String, Session> sessions = new ConcurrentHashMap<>();
     private final Map<String, Object> connectLocks = new ConcurrentHashMap<>();
+    private final Map<String, OutboundQueue> outbound = new ConcurrentHashMap<>();
     private final AtomicBoolean running = new AtomicBoolean();
 
     private volatile ServerSocket server;
@@ -100,19 +105,12 @@ public final class TcpTransport implements Transport {
         if (!running.get()) {
             throw new IllegalStateException("transport is not running");
         }
-        Session session = ensureSession(nodeId);
-        try {
-            session.write(message);
-        } catch (IOException firstFailure) {
-            closeSession(nodeId, session);
-            Session retry = ensureSession(nodeId);
-            try {
-                retry.write(message);
-            } catch (IOException secondFailure) {
-                closeSession(nodeId, retry);
-                throw new IllegalStateException("cannot send to node " + nodeId, secondFailure);
-            }
+        if (!peers.containsKey(nodeId)) {
+            throw new IllegalArgumentException("unknown node: " + nodeId);
         }
+        // Never connect or write on the caller's thread. Each peer has one serial writer, so
+        // frames stay ordered while heartbeats/actors are not held hostage by a slow socket.
+        outbound.computeIfAbsent(nodeId, OutboundQueue::new).enqueue(message);
     }
 
     @Override
@@ -145,6 +143,10 @@ public final class TcpTransport implements Transport {
                 // closing anyway
             }
         }
+        for (OutboundQueue queue : outbound.values()) {
+            queue.stop();
+        }
+        outbound.clear();
         for (Map.Entry<String, Session> entry : sessions.entrySet()) {
             closeSession(entry.getKey(), entry.getValue());
         }
@@ -327,6 +329,60 @@ public final class TcpTransport implements Transport {
     }
 
     private record Handshake(String peerId, Session session, boolean owner) {
+    }
+
+    private final class OutboundQueue {
+
+        private final String peerId;
+        private final BlockingQueue<WireMessage> queue =
+                new LinkedBlockingQueue<>(MAX_OUTBOUND_FRAMES);
+        private final Thread worker;
+
+        private OutboundQueue(String peerId) {
+            this.peerId = peerId;
+            this.worker = Thread.ofVirtual()
+                    .name("openmesh-tcp-" + selfId + "-out-" + peerId)
+                    .start(this::run);
+        }
+
+        private void enqueue(WireMessage message) {
+            if (!queue.offer(message)) {
+                LOG.log(System.Logger.Level.WARNING,
+                        "outbound queue for " + peerId + " is full; dropping "
+                                + message.getClass().getSimpleName());
+            }
+        }
+
+        private void run() {
+            while (running.get()) {
+                WireMessage message;
+                try {
+                    message = queue.poll(200, TimeUnit.MILLISECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return;
+                }
+                if (message == null) {
+                    continue;
+                }
+                Session session = null;
+                try {
+                    session = ensureSession(peerId);
+                    session.write(message);
+                } catch (IOException | RuntimeException e) {
+                    if (session != null) {
+                        closeSession(peerId, session);
+                    }
+                    LOG.log(System.Logger.Level.DEBUG,
+                            "send to " + peerId + " failed: " + e.getMessage());
+                }
+            }
+        }
+
+        private void stop() {
+            worker.interrupt();
+            queue.clear();
+        }
     }
 
     private static final class Session {

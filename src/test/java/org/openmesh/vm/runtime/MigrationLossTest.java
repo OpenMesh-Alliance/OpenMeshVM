@@ -52,7 +52,7 @@ class MigrationLossTest {
                 .actorType("blocking", BlockingActor::new)
                 .heartbeatInterval(Duration.ofMillis(100))
                 .failureTimeout(Duration.ofMillis(800))
-                .callTimeout(Duration.ofSeconds(5))
+                .callTimeout(Duration.ofSeconds(2))
                 .build()) {
             node.start();
             ActorId actor = node.createActor("blocker", "blocking", false);
