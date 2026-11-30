@@ -50,6 +50,8 @@ public final class OpenMeshNode implements AutoCloseable {
     private final Duration replicationInterval;
     private final Duration callTimeout;
     private final int maxMailboxSize;
+    private final int maxReplicas;
+    private final int maxDirectoryEntries;
 
     private final OffHeapAllocator allocator;
     private final TcpTransport transport;
@@ -83,6 +85,8 @@ public final class OpenMeshNode implements AutoCloseable {
         this.replicationInterval = builder.replicationInterval;
         this.callTimeout = builder.callTimeout;
         this.maxMailboxSize = builder.maxMailboxSize;
+        this.maxReplicas = builder.maxReplicas;
+        this.maxDirectoryEntries = builder.maxDirectoryEntries;
         this.transport = new TcpTransport(selfId, requestedPort);
         builder.peers.forEach((id, address) -> {
             peerIds.add(id);
@@ -294,6 +298,14 @@ public final class OpenMeshNode implements AutoCloseable {
 
     int localCellCount() {
         return cells.size();
+    }
+
+    int replicaCount() {
+        return replicas.size();
+    }
+
+    int directorySize() {
+        return directory.size();
     }
 
     public Set<String> peerIds() {
@@ -597,6 +609,13 @@ public final class OpenMeshNode implements AutoCloseable {
 
     private void onPlacement(WireMessage.Placement message) {
         Placement placement = toPlacement(message);
+        if (directory.get(placement.actor()).isEmpty()
+                && directory.size() >= maxDirectoryEntries) {
+            LOG.log(System.Logger.Level.WARNING,
+                    "dropping placement for " + placement.actor()
+                            + ": directory limit reached");
+            return;
+        }
         directory.apply(placement);
         Placement effective = directory.get(placement.actor()).orElse(null);
         if (effective == null) {
@@ -638,6 +657,19 @@ public final class OpenMeshNode implements AutoCloseable {
                             + sync.state().length + " exceeds capacity "
                             + allocator.blockSize() + " or invalid version "
                             + sync.version());
+            return;
+        }
+        if (!replicas.containsKey(sync.actor()) && replicas.size() >= maxReplicas) {
+            LOG.log(System.Logger.Level.WARNING,
+                    "rejecting replica for " + sync.actor() + ": replica limit reached ("
+                            + maxReplicas + ")");
+            return;
+        }
+        if (directory.get(sync.actor()).isEmpty()
+                && directory.size() >= maxDirectoryEntries) {
+            LOG.log(System.Logger.Level.WARNING,
+                    "rejecting replica for " + sync.actor()
+                            + ": directory limit reached");
             return;
         }
         Placement candidate = new Placement(sync.actor(), sync.ownerNode(), sync.epoch(),
@@ -1152,6 +1184,8 @@ public final class OpenMeshNode implements AutoCloseable {
         private final Map<String, Supplier<Actor>> actorTypes = new ConcurrentHashMap<>();
         private int stateCapacity = 1024;
         private int maxMailboxSize = 10_000;
+        private int maxReplicas = 10_000;
+        private int maxDirectoryEntries = 100_000;
         private Duration heartbeatInterval = Duration.ofMillis(200);
         private Duration failureTimeout = Duration.ofMillis(1500);
         private Duration replicationInterval = Duration.ofMillis(50);
@@ -1191,6 +1225,22 @@ public final class OpenMeshNode implements AutoCloseable {
                 throw new IllegalArgumentException("maxMailboxSize must be positive");
             }
             this.maxMailboxSize = messages;
+            return this;
+        }
+
+        public Builder maxReplicas(int replicas) {
+            if (replicas < 0) {
+                throw new IllegalArgumentException("maxReplicas must not be negative");
+            }
+            this.maxReplicas = replicas;
+            return this;
+        }
+
+        public Builder maxDirectoryEntries(int entries) {
+            if (entries < 0) {
+                throw new IllegalArgumentException("maxDirectoryEntries must not be negative");
+            }
+            this.maxDirectoryEntries = entries;
             return this;
         }
 
