@@ -3,7 +3,7 @@ id: PERF-007
 title: "Batch directory bootstrap instead of one placement frame per entry"
 category: debt
 severity: medium
-status: open
+status: fixed
 labels: [bootstrap, directory, transport]
 files:
   - "src/main/java/org/openmesh/vm/runtime/OpenMeshNode.java:843"
@@ -40,4 +40,6 @@ One frame per entry, silent drops.
 
 ## Fix
 
-<!-- Filled in the same commit as the fix. -->
+A first contact now takes one directory snapshot and sends it in chunks of 512 placements, 25 ms apart. If the outbound queue is still above 2,048 frames, the next chunk is deferred; a per-peer guard prevents duplicate bootstrap runs. Placements are never silently dropped by the queue bound.
+
+Test: `DirectoryBootstrapTest.aLargeDirectoryIsBootstrapPacedWithoutDroppingPlacements` (5,000 entries, above the 4,096-frame queue). Verification: `.\mvnw.cmd test` (89 tests, 0 failures).

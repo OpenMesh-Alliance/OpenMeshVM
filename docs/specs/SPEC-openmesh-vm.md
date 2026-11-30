@@ -59,6 +59,7 @@ The first user is the author. The product target is a platform third parties bui
 
 - `move(actorId, targetNode)` is an explicit command, initiated on any node and routed to the owner.
 - Protocol: freeze the actor, snapshot state and mailbox, send `TRANSFER`, wait for `TRANSFER_ACK`, flush messages that arrived during the freeze with `MAILBOX_PUSH`, drop the local actor, announce the new placement with `epoch + 1`.
+- `MAILBOX_PUSH` is retried with exponential backoff until `MAILBOX_PUSH_ACK` or the call deadline, so a lost ack does not re-encode the whole late mailbox on every tick.
 - Migration MUST preserve the state byte-for-byte, including the used length. The actor resumes on the target and continues processing.
 - During a freeze, incoming messages are still enqueued (not rejected) and are pushed to the target after the transfer — unless the configured mailbox bound is reached. At the bound the message is rejected and logged at `WARN`; this is the same backpressure contract as a running actor.
 - Migration fails cleanly if the target is unknown, dead, or the actor is not found. The actor stays on the owner.
@@ -69,7 +70,7 @@ The first user is the author. The product target is a platform third parties bui
   - Every cross-node `TELL` carries a message id and its sender; the receiver acknowledges after enqueueing.
   - The sender retries unacknowledged messages with exponential backoff (starting at 200 ms, doubling, capped at 1 s) until the default 5 s deadline, re-resolving the owner each time.
   - The receiver deduplicates best effort by `(sender, messageId)`. Duplicates are allowed by the contract.
-- The mailbox is replicated asynchronously with the owner's state. A message acknowledged by an owner that dies before its mailbox reaches a replica can be lost. `flush` forces a state snapshot and includes the currently unsynced mailbox, but it does not drain or process pending messages.
+- Continuous replication is state-only. The mailbox reaches a replica on the initial sync, on `flush`, and on migration. A message acknowledged by an owner that dies before the next `flush` can be lost. `flush` sends state plus the current mailbox but does not drain or process pending messages.
 - Local `tell` enqueues directly. If the owner cell is closing during a move, the message is kept pending and retried against the new owner instead of being dropped.
 - Messages sent to an unknown actor are dropped after resolution fails; callers can use `query`/`flush` to observe state.
 
@@ -86,6 +87,7 @@ The first user is the author. The product target is a platform third parties bui
 - Static membership for v0: every node is started with its own id/port and the full peer list.
 - Node ids are stable strings. Ports may be ephemeral (useful for tests), but peers need the real port, so process-level tests pick free ports up front.
 - Placement directory is replicated by broadcast; conflicts are resolved by `(epoch, nodeId)` with the higher epoch winning.
+- On first contact a node bootstraps the peer from a directory snapshot in paced chunks. It defers while the outbound queue is under pressure instead of dropping placements beyond the queue bound.
 
 ## 3. Architecture
 
@@ -96,7 +98,7 @@ The first user is the author. The product target is a platform third parties bui
 │  Directory (actorId → Placement{node, epoch, durable, type})           │
 │  ActorCell (behavior, OffHeap state, mailbox, version, lock)           │
 │  Scheduler (per-actor serialized execution on a shared executor)       │
-│  Replicator (dirty actors → STATE_SYNC every tick)                     │
+│  Replicator (dirty actors → state-only STATE_SYNC every tick)                     │
 │  FailureDetector (heartbeats, timeouts, promotion)                     │
 │  PendingTells (retry until TELL_ACK, re-resolve owner)                 │
 └───────────────┬────────────────────────────────────────────────────────┘

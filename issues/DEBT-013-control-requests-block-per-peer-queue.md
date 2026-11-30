@@ -3,7 +3,7 @@ id: DEBT-013
 title: "Do not let queries/moves on a busy actor block all traffic from a peer"
 category: debt
 severity: medium
-status: open
+status: fixed
 labels: [queueing, latency, head-of-line]
 files:
   - "src/main/java/org/openmesh/vm/runtime/OpenMeshNode.java:750"
@@ -42,4 +42,6 @@ One slow actor stalls all traffic from that peer.
 
 ## Fix
 
-<!-- Filled in the same commit as the fix. -->
+`QUERY`, `MOVE`, and `FLUSH` are dispatched to a separate, bounded per-peer control queue instead of the data queue. A control request blocked on an actor lock no longer holds up tells or other frames, and the control queue keeps the same `maxInboundQueue` bound so it cannot grow without limit.
+
+Test: `ControlQueueIsolationTest.aQueryOnABusyActorDoesNotBlockOtherTrafficFromThePeer` blocks one actor with a query and verifies a tell to a healthy actor is processed. Verification: `.\mvnw.cmd test` (89 tests, 0 failures).

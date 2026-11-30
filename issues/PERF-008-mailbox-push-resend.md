@@ -3,7 +3,7 @@ id: PERF-008
 title: "Back off and track progress for late-mailbox pushes"
 category: debt
 severity: medium
-status: open
+status: fixed
 labels: [migration, retry, amplification]
 files:
   - "src/main/java/org/openmesh/vm/runtime/OpenMeshNode.java:638"
@@ -40,4 +40,6 @@ Full resend every 200 ms.
 
 ## Fix
 
-<!-- Filled in the same commit as the fix. -->
+Each pending push tracks its next attempt. Retries start at `retryInterval` and double up to 1 s, while the original call deadline still bounds the total. The mailbox is encoded only when a retry is due.
+
+Test: `MailboxPushBackoffTest.aLostAckDoesNotResendTheWholeMailboxEveryTick` configures a 20 ms retry interval, drops the ack, and asserts at most 12 full resends in 1.2 s (the old loop did roughly 60). Verification: `.\mvnw.cmd test` (89 tests, 0 failures).

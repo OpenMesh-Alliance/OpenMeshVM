@@ -119,7 +119,7 @@ public final class BadCounter implements Actor {
 OpenMeshNode
 ├── Directory        actorId -> Placement{node, epoch, durable, type}
 ├── ActorCell        behavior + off-heap state + mailbox + version
-├── Replicator       dirty durable actors -> STATE_SYNC (every 50 ms)
+├── Replicator       dirty durable actors -> state-only STATE_SYNC (every 50 ms)
 ├── FailureDetector  heartbeats, 1.5 s timeout, replica promotion
 └── TcpTransport     length-prefixed frames, HELLO handshake
 
@@ -127,7 +127,7 @@ Durable actor on A:
   create ──► PLACEMENT(a, epoch 1) ──► all nodes
          └─► STATE_SYNC(v0) ─────────► replica B
   tell   ──► mailbox on A ──► process ──► version++
-         └─► async STATE_SYNC(vN, state + mailbox) ──► B
+         └─► async STATE_SYNC(vN, state only) ──► B
   kill A ──► B sees disconnect / heartbeat timeout
          └─► promote replica: restore state + mailbox, PLACEMENT(b, epoch 2)
 ```

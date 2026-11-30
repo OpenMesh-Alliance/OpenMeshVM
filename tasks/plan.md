@@ -97,6 +97,7 @@ Build the v0 runtime described by `docs/specs/SPEC-openmesh-vm.md`: off-heap act
 - 2026-11-30: `.\mvnw.cmd -DskipTests package` → `target/openmesh-vm-0.1.0-SNAPSHOT.jar` (90,456 bytes).
 - 2026-11-30: `ProcessFailoverIT` spawned two JVMs (e.g. pids 23936 / 23200), migrated `counter-2` to node b, killed node a with `destroyForcibly()`, and node b reported `STATE counter-1 3 b 2` (the flushed value) followed by `STATE counter-1 7 b 3` after another message.
 - 2026-11-30: `ActorMessagingTest` guards against the two-actor send deadlock found in review by separating mailbox and state locks.
+- 2026-11-30: production-readiness rounds 1-4 fixed 66 findings. Latest verification: `.\mvnw.cmd test` -> 89 tests, 0 failures; directory bootstrap at 5,000 entries, mailbox-push backoff, flush-waiter cap, exact `STATE_SYNC` sizing, and control-queue isolation each have a regression test.
 
 ## Risks and Mitigations
 
