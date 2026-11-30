@@ -89,6 +89,8 @@ public final class Codec {
                         out.writeBoolean(sync.durable());
                         writeString(out, sync.type());
                         out.writeLong(sync.version());
+                        out.writeBoolean(sync.mailboxIncluded());
+                        out.writeLong(sync.mailboxVersion());
                         writeBytes(out, sync.state());
                         writeMailbox(out, sync.mailbox());
                     }
@@ -196,6 +198,8 @@ public final class Codec {
                         in.readLong(),
                         in.readBoolean(),
                         readString(in),
+                        in.readLong(),
+                        in.readBoolean(),
                         in.readLong(),
                         readBytes(in),
                         readMailbox(in));

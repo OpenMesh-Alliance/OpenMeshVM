@@ -49,6 +49,7 @@ public final class OpenMeshNode implements AutoCloseable {
     private final Duration failureTimeout;
     private final Duration replicationInterval;
     private final Duration callTimeout;
+    private final int maxMailboxSize;
 
     private final OffHeapAllocator allocator;
     private final TcpTransport transport;
@@ -81,6 +82,7 @@ public final class OpenMeshNode implements AutoCloseable {
         this.failureTimeout = builder.failureTimeout;
         this.replicationInterval = builder.replicationInterval;
         this.callTimeout = builder.callTimeout;
+        this.maxMailboxSize = builder.maxMailboxSize;
         this.transport = new TcpTransport(selfId, requestedPort);
         builder.peers.forEach((id, address) -> {
             peerIds.add(id);
@@ -414,6 +416,11 @@ public final class OpenMeshNode implements AutoCloseable {
             if (cell != null && cell.offer(message)) {
                 return;
             }
+            if (cell != null && cell.isFull()) {
+                LOG.log(System.Logger.Level.DEBUG,
+                        "dropping local tell to " + actor + ": mailbox is full");
+                return;
+            }
             // The cell may be closing for a move, or the placement may be stale. Keep the
             // message pending so the retry loop can deliver it once the new owner is known.
             LOG.log(System.Logger.Level.DEBUG,
@@ -468,7 +475,8 @@ public final class OpenMeshNode implements AutoCloseable {
 
     private void replicatorTick() {
         for (ActorCell cell : cells.values()) {
-            if (cell.durable() && cell.replicaNode() != null && cell.isDirty()) {
+            if (cell.durable() && cell.replicaNode() != null
+                    && (cell.isDirty() || cell.hasUnsyncedMailbox())) {
                 cell.clearDirty();
                 sendSync(cell);
             }
@@ -483,8 +491,14 @@ public final class OpenMeshNode implements AutoCloseable {
         Placement placement = directory.get(cell.id()).orElse(null);
         long epoch = placement == null ? cell.epoch() : placement.epoch();
         ActorCell.Snapshot snapshot = cell.snapshot();
-        send(replica, new WireMessage.StateSync(cell.id(), selfId, epoch, cell.durable(),
-                cell.type(), snapshot.version(), snapshot.state(), snapshot.mailbox()));
+        boolean includeMailbox = cell.hasUnsyncedMailbox();
+        boolean sent = send(replica, new WireMessage.StateSync(cell.id(), selfId, epoch,
+                cell.durable(), cell.type(), snapshot.version(), includeMailbox,
+                snapshot.mailboxVersion(), snapshot.state(),
+                includeMailbox ? snapshot.mailbox() : List.of()));
+        if (sent && includeMailbox) {
+            cell.markMailboxSynced(snapshot.mailboxVersion());
+        }
     }
 
     private void heartbeatTick() {
@@ -629,10 +643,13 @@ public final class OpenMeshNode implements AutoCloseable {
                 && effective.epoch() == sync.epoch();
         if (ours) {
             ReplicaData current = replicas.get(sync.actor());
+            List<Message> mailbox = sync.mailboxIncluded()
+                    ? sync.mailbox()
+                    : (current == null ? List.of() : current.mailbox());
             if (current == null || sync.version() >= current.version()) {
                 replicas.put(sync.actor(), new ReplicaData(sync.actor(), sync.ownerNode(),
                         sync.epoch(), sync.durable(), sync.type(), sync.version(), sync.state(),
-                        sync.mailbox()));
+                        mailbox));
             }
         }
         send(from, new WireMessage.StateAck(sync.actor(), sync.version()));
@@ -951,7 +968,7 @@ public final class OpenMeshNode implements AutoCloseable {
         state.clear();
         ActorContext context = new ActorContext(id, ownerNode, state, this::tell);
         return new ActorCell(id, type, ownerNode, epoch, durable, factory.get(), state, context,
-                this::schedule, () -> allocator.free(block));
+                maxMailboxSize, this::schedule, () -> allocator.free(block));
     }
 
     private void schedule(ActorCell cell) {
@@ -1120,6 +1137,7 @@ public final class OpenMeshNode implements AutoCloseable {
         private final Map<String, PeerAddress> peers = new java.util.LinkedHashMap<>();
         private final Map<String, Supplier<Actor>> actorTypes = new ConcurrentHashMap<>();
         private int stateCapacity = 1024;
+        private int maxMailboxSize = 10_000;
         private Duration heartbeatInterval = Duration.ofMillis(200);
         private Duration failureTimeout = Duration.ofMillis(1500);
         private Duration replicationInterval = Duration.ofMillis(50);
@@ -1151,6 +1169,14 @@ public final class OpenMeshNode implements AutoCloseable {
                 throw new IllegalArgumentException("stateCapacity must be at least 64");
             }
             this.stateCapacity = bytes;
+            return this;
+        }
+
+        public Builder maxMailboxSize(int messages) {
+            if (messages < 1) {
+                throw new IllegalArgumentException("maxMailboxSize must be positive");
+            }
+            this.maxMailboxSize = messages;
             return this;
         }
 

@@ -32,7 +32,7 @@ final class ActorCell {
     private static final System.Logger LOG = System.getLogger(ActorCell.class.getName());
     private static final int DEDUP_WINDOW = 256;
 
-    record Snapshot(long version, byte[] state, List<Message> mailbox) {
+    record Snapshot(long version, long mailboxVersion, byte[] state, List<Message> mailbox) {
     }
 
     private final ActorId id;
@@ -44,6 +44,7 @@ final class ActorCell {
     private final ActorContext context;
     private final Consumer<ActorCell> scheduler;
     private final Runnable disposeAction;
+    private final int maxMailboxSize;
     private final AtomicBoolean disposed = new AtomicBoolean();
 
     private final Object mailboxLock = new Object();
@@ -56,6 +57,9 @@ final class ActorCell {
     private long lastAckedVersion;
     private String replicaNode;
     private boolean dirty;
+    private volatile long mailboxVersion;
+    private volatile long lastSyncedMailboxVersion;
+    private volatile long lastFullWarningNanos;
 
     private boolean scheduled;
     private boolean processing;
@@ -63,7 +67,7 @@ final class ActorCell {
     private boolean closed;
 
     ActorCell(ActorId id, String type, String ownerNode, long epoch, boolean durable,
-              Actor behavior, ActorState state, ActorContext context,
+              Actor behavior, ActorState state, ActorContext context, int maxMailboxSize,
               Consumer<ActorCell> scheduler, Runnable disposeAction) {
         this.id = Objects.requireNonNull(id, "id");
         this.type = Objects.requireNonNull(type, "type");
@@ -73,6 +77,7 @@ final class ActorCell {
         this.behavior = Objects.requireNonNull(behavior, "behavior");
         this.state = Objects.requireNonNull(state, "state");
         this.context = Objects.requireNonNull(context, "context");
+        this.maxMailboxSize = maxMailboxSize;
         this.scheduler = Objects.requireNonNull(scheduler, "scheduler");
         this.disposeAction = Objects.requireNonNull(disposeAction, "disposeAction");
     }
@@ -160,9 +165,29 @@ final class ActorCell {
         }
     }
 
+    long mailboxVersion() {
+        return mailboxVersion;
+    }
+
+    boolean hasUnsyncedMailbox() {
+        return mailboxVersion != lastSyncedMailboxVersion;
+    }
+
+    void markMailboxSynced(long version) {
+        if (version > lastSyncedMailboxVersion) {
+            lastSyncedMailboxVersion = version;
+        }
+    }
+
     boolean isClosed() {
         synchronized (mailboxLock) {
             return closed;
+        }
+    }
+
+    boolean isFull() {
+        synchronized (mailboxLock) {
+            return mailbox.size() >= maxMailboxSize;
         }
     }
 
@@ -186,6 +211,16 @@ final class ActorCell {
             if (recentMessageIds.contains(dedupKey)) {
                 return true;
             }
+            if (mailbox.size() >= maxMailboxSize) {
+                long now = System.nanoTime();
+                if (now - lastFullWarningNanos > 1_000_000_000L) {
+                    lastFullWarningNanos = now;
+                    LOG.log(System.Logger.Level.WARNING,
+                            "mailbox full for " + id + " (" + maxMailboxSize
+                                    + "); rejecting messages");
+                }
+                return false;
+            }
             recentMessageIds.add(dedupKey);
             if (recentMessageIds.size() > DEDUP_WINDOW) {
                 var iterator = recentMessageIds.iterator();
@@ -193,6 +228,7 @@ final class ActorCell {
                 iterator.remove();
             }
             mailbox.addLast(message);
+            mailboxVersion++;
             schedule = !scheduled && !frozen;
             if (schedule) {
                 scheduled = true;
@@ -261,11 +297,14 @@ final class ActorCell {
             snapshotState = state.toByteArray();
         }
         List<Message> snapshotMailbox;
+        long snapshotMailboxVersion;
         synchronized (mailboxLock) {
             snapshotMailbox = new ArrayList<>(mailbox);
+            snapshotMailboxVersion = mailboxVersion;
             mailbox.clear();
         }
-        return new Snapshot(snapshotVersion, snapshotState, snapshotMailbox);
+        return new Snapshot(snapshotVersion, snapshotMailboxVersion, snapshotState,
+                snapshotMailbox);
     }
 
     /**
@@ -284,6 +323,7 @@ final class ActorCell {
             for (int i = messages.size() - 1; i >= 0; i--) {
                 mailbox.addFirst(messages.get(i));
             }
+            mailboxVersion++;
             schedule = !scheduled && !frozen;
             if (schedule) {
                 scheduled = true;
@@ -339,10 +379,13 @@ final class ActorCell {
             snapshotState = state.toByteArray();
         }
         List<Message> snapshotMailbox;
+        long snapshotMailboxVersion;
         synchronized (mailboxLock) {
             snapshotMailbox = new ArrayList<>(mailbox);
+            snapshotMailboxVersion = mailboxVersion;
         }
-        return new Snapshot(snapshotVersion, snapshotState, snapshotMailbox);
+        return new Snapshot(snapshotVersion, snapshotMailboxVersion, snapshotState,
+                snapshotMailbox);
     }
 
     ActorState state() {

@@ -27,7 +27,8 @@ public sealed interface WireMessage {
     }
 
     record StateSync(ActorId actor, String ownerNode, long epoch, boolean durable, String type,
-                     long version, byte[] state, List<Message> mailbox) implements WireMessage {
+                     long version, boolean mailboxIncluded, long mailboxVersion, byte[] state,
+                     List<Message> mailbox) implements WireMessage {
     }
 
     record StateAck(ActorId actor, long version) implements WireMessage {

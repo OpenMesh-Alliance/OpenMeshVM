@@ -23,7 +23,7 @@ class StaleReplicaTest {
 
             try (TestPeer peer = TestPeer.connect("a", node.port())) {
                 peer.send(new WireMessage.StateSync(actor, "a", 1, true, CounterActor.TYPE,
-                        2, state, List.of()));
+                        2, true, 1, state, List.of()));
                 TestSupport.await(Duration.ofSeconds(5),
                         () -> node.replicaData(actor).isPresent(), "replica to arrive");
 

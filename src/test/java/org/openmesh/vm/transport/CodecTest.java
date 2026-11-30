@@ -26,7 +26,7 @@ class CodecTest {
                 new WireMessage.Placement(ACTOR, "b", 3L, true, "counter"),
                 new WireMessage.Tell(ACTOR, 42L, new byte[] {9, 8, 7}),
                 new WireMessage.TellAck(ACTOR, 42L),
-                new WireMessage.StateSync(ACTOR, "a", 3L, true, "counter", 11L,
+                new WireMessage.StateSync(ACTOR, "a", 3L, true, "counter", 11L, true, 4L,
                         new byte[] {4, 5}, MAILBOX),
                 new WireMessage.StateAck(ACTOR, 11L),
                 new WireMessage.Transfer(ACTOR, 12L, true, "counter", 11L, new byte[] {4, 5}, MAILBOX),
