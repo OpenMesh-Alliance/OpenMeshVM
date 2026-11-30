@@ -1,0 +1,64 @@
+package org.openmesh.vm.transport;
+
+import java.util.List;
+import org.openmesh.vm.api.ActorId;
+import org.openmesh.vm.api.Message;
+
+/** Every frame that travels between nodes. The codec assigns one byte per variant. */
+public sealed interface WireMessage {
+
+    record Hello(String nodeId) implements WireMessage {
+    }
+
+    record Heartbeat(String nodeId, long incarnation) implements WireMessage {
+    }
+
+    record Leave(String nodeId) implements WireMessage {
+    }
+
+    record Placement(ActorId actor, String nodeId, long epoch, boolean durable, String type)
+            implements WireMessage {
+    }
+
+    record Tell(ActorId actor, long messageId, byte[] payload) implements WireMessage {
+    }
+
+    record TellAck(ActorId actor, long messageId) implements WireMessage {
+    }
+
+    record StateSync(ActorId actor, String ownerNode, long epoch, boolean durable, String type,
+                     long version, byte[] state, List<Message> mailbox) implements WireMessage {
+    }
+
+    record StateAck(ActorId actor, long version) implements WireMessage {
+    }
+
+    record Transfer(ActorId actor, long epoch, boolean durable, String type, long version,
+                    byte[] state, List<Message> mailbox) implements WireMessage {
+    }
+
+    record TransferAck(ActorId actor, long epoch) implements WireMessage {
+    }
+
+    record MailboxPush(ActorId actor, List<Message> mailbox) implements WireMessage {
+    }
+
+    record Move(ActorId actor, String targetNode, long requestId) implements WireMessage {
+    }
+
+    record MoveReply(long requestId, boolean ok, String error) implements WireMessage {
+    }
+
+    record Query(ActorId actor, long requestId) implements WireMessage {
+    }
+
+    record QueryReply(long requestId, boolean found, ActorId actor, String ownerNode, long version,
+                      byte[] state, int mailboxSize) implements WireMessage {
+    }
+
+    record Flush(ActorId actor, long requestId) implements WireMessage {
+    }
+
+    record FlushReply(long requestId, boolean ok, long version, String error) implements WireMessage {
+    }
+}

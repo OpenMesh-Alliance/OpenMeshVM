@@ -1,0 +1,98 @@
+package org.openmesh.vm.transport;
+
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+
+import java.lang.reflect.RecordComponent;
+import java.util.List;
+import org.junit.jupiter.api.Test;
+import org.openmesh.vm.api.ActorId;
+import org.openmesh.vm.api.Message;
+
+class CodecTest {
+
+    private static final ActorId ACTOR = ActorId.of("counter-1");
+    private static final List<Message> MAILBOX =
+            List.of(new Message(7L, new byte[] {1, 2, 3}), new Message(8L, new byte[0]));
+
+    @Test
+    void roundTripsEveryMessageType() {
+        List<WireMessage> messages = List.of(
+                new WireMessage.Hello("a"),
+                new WireMessage.Heartbeat("a", 4L),
+                new WireMessage.Leave("a"),
+                new WireMessage.Placement(ACTOR, "b", 3L, true, "counter"),
+                new WireMessage.Tell(ACTOR, 42L, new byte[] {9, 8, 7}),
+                new WireMessage.TellAck(ACTOR, 42L),
+                new WireMessage.StateSync(ACTOR, "a", 3L, true, "counter", 11L,
+                        new byte[] {4, 5}, MAILBOX),
+                new WireMessage.StateAck(ACTOR, 11L),
+                new WireMessage.Transfer(ACTOR, 12L, true, "counter", 11L, new byte[] {4, 5}, MAILBOX),
+                new WireMessage.TransferAck(ACTOR, 12L),
+                new WireMessage.MailboxPush(ACTOR, MAILBOX),
+                new WireMessage.Move(ACTOR, "b", 55L),
+                new WireMessage.MoveReply(55L, false, "not owner"),
+                new WireMessage.Query(ACTOR, 56L),
+                new WireMessage.QueryReply(56L, true, ACTOR, "b", 11L, new byte[] {4, 5}, 2),
+                new WireMessage.Flush(ACTOR, 57L),
+                new WireMessage.FlushReply(57L, true, 11L, ""));
+        for (WireMessage message : messages) {
+            WireMessage decoded = Codec.decode(Codec.encode(message));
+            assertDeeplyEquals(message, decoded, message.getClass().getSimpleName());
+        }
+    }
+
+    @Test
+    void rejectsUnknownTypeByte() {
+        assertThrows(ProtocolException.class, () -> Codec.decode(new byte[] {99}));
+    }
+
+    @Test
+    void rejectsTrailingBytes() {
+        byte[] encoded = Codec.encode(new WireMessage.Hello("a"));
+        byte[] withTail = new byte[encoded.length + 1];
+        System.arraycopy(encoded, 0, withTail, 0, encoded.length);
+        assertThrows(ProtocolException.class, () -> Codec.decode(withTail));
+    }
+
+    @Test
+    void rejectsNegativeLengths() {
+        // type TELL + actor string length -1
+        byte[] broken = {5, 0, 0, 0, -1};
+        assertThrows(ProtocolException.class, () -> Codec.decode(broken));
+    }
+
+    private static void assertDeeplyEquals(Object expected, Object actual, String path) {
+        if (expected instanceof byte[] expectedBytes) {
+            assertArrayEquals(expectedBytes, (byte[]) actual, path);
+            return;
+        }
+        if (expected instanceof Message expectedMessage) {
+            assertEquals(expectedMessage, actual, path);
+            return;
+        }
+        if (expected instanceof List<?> expectedList) {
+            List<?> actualList = (List<?>) actual;
+            assertEquals(expectedList.size(), actualList.size(), path + ".size");
+            for (int i = 0; i < expectedList.size(); i++) {
+                assertDeeplyEquals(expectedList.get(i), actualList.get(i), path + "[" + i + "]");
+            }
+            return;
+        }
+        if (expected != null && expected.getClass().isRecord()) {
+            assertEquals(expected.getClass(), actual.getClass(), path + ".type");
+            for (RecordComponent component : expected.getClass().getRecordComponents()) {
+                try {
+                    Object expectedValue = component.getAccessor().invoke(expected);
+                    Object actualValue = component.getAccessor().invoke(actual);
+                    assertDeeplyEquals(expectedValue, actualValue, path + "." + component.getName());
+                } catch (ReflectiveOperationException e) {
+                    throw new AssertionError("cannot read record component", e);
+                }
+            }
+            return;
+        }
+        assertEquals(expected, actual, path);
+    }
+}

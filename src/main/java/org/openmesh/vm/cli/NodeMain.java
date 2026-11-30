@@ -1,0 +1,160 @@
+package org.openmesh.vm.cli;
+
+import java.io.BufferedReader;
+import java.io.InputStreamReader;
+import java.nio.charset.StandardCharsets;
+import java.time.Duration;
+import org.openmesh.vm.api.ActorId;
+import org.openmesh.vm.demo.CounterActor;
+import org.openmesh.vm.runtime.OpenMeshNode;
+import org.openmesh.vm.runtime.StateSnapshot;
+
+/**
+ * Tiny line-oriented node for demos and the process-level failover test.
+ *
+ * <p>Commands are read from stdin, one per line. Responses are ASCII lines on stdout. This is
+ * not an admin protocol; a real control plane will replace it.</p>
+ */
+public final class NodeMain {
+
+    private NodeMain() {
+    }
+
+    public static void main(String[] args) throws Exception {
+        Options options = Options.parse(args);
+        OpenMeshNode.Builder builder = OpenMeshNode.builder(options.nodeId, options.port)
+                .actorType(CounterActor.TYPE, CounterActor::new)
+                .heartbeatInterval(Duration.ofMillis(100))
+                .failureTimeout(Duration.ofMillis(options.failureTimeoutMs))
+                .replicationInterval(Duration.ofMillis(20))
+                .callTimeout(Duration.ofMillis(options.callTimeoutMs));
+        for (Peer peer : options.peers) {
+            builder.peer(peer.id, peer.host, peer.port);
+        }
+        OpenMeshNode node = builder.build();
+        node.start();
+        System.out.println("READY " + node.nodeId() + " " + node.port());
+        System.out.flush();
+
+        try (BufferedReader reader = new BufferedReader(
+                new InputStreamReader(System.in, StandardCharsets.UTF_8))) {
+            String line;
+            while ((line = reader.readLine()) != null) {
+                if (!handle(node, line.trim())) {
+                    break;
+                }
+            }
+        } finally {
+            node.close();
+        }
+    }
+
+    private static boolean handle(OpenMeshNode node, String line) {
+        if (line.isEmpty()) {
+            return true;
+        }
+        String[] parts = line.split("\\s+");
+        try {
+            switch (parts[0].toUpperCase()) {
+                case "CREATE" -> {
+                    ActorId actor = ActorId.of(parts[1]);
+                    String mode = parts[2].toLowerCase();
+                    if (!mode.equals("durable") && !mode.equals("volatile")) {
+                        throw new IllegalArgumentException("mode must be durable or volatile");
+                    }
+                    boolean durable = mode.equals("durable");
+                    node.createActor(actor.value(), CounterActor.TYPE, durable);
+                    reply("OK " + actor + " " + (durable ? "durable" : "volatile"));
+                }
+                case "TELL" -> {
+                    ActorId actor = ActorId.of(parts[1]);
+                    node.tell(actor, CounterActor.delta(Long.parseLong(parts[2])));
+                    reply("OK tell " + actor);
+                }
+                case "STATE" -> {
+                    ActorId actor = ActorId.of(parts[1]);
+                    StateSnapshot snapshot = node.queryState(actor);
+                    reply("STATE " + actor + " " + CounterActor.value(snapshot.state()) + " "
+                            + snapshot.ownerNode() + " " + snapshot.version());
+                }
+                case "MOVE" -> {
+                    node.move(ActorId.of(parts[1]), parts[2]);
+                    reply("OK move " + parts[1] + " " + parts[2]);
+                }
+                case "FLUSH" -> {
+                    long version = node.flush(ActorId.of(parts[1]));
+                    reply("FLUSH " + version);
+                }
+                case "WHERE" -> {
+                    ActorId actor = ActorId.of(parts[1]);
+                    String where = node.placement(actor)
+                            .map(placement -> placement.nodeId() + " " + placement.epoch())
+                            .orElse("none 0");
+                    reply("WHERE " + actor + " " + where);
+                }
+                case "SLEEP" -> Thread.sleep(Long.parseLong(parts[1]));
+                case "STOP", "QUIT" -> {
+                    return false;
+                }
+                default -> reply("ERR unknown command: " + parts[0]);
+            }
+        } catch (RuntimeException | InterruptedException e) {
+            reply("ERR " + e.getClass().getSimpleName() + ": "
+                    + String.valueOf(e.getMessage()).replace('\n', ' '));
+            if (e instanceof InterruptedException) {
+                Thread.currentThread().interrupt();
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static void reply(String line) {
+        System.out.println(line);
+        System.out.flush();
+    }
+
+    private record Peer(String id, String host, int port) {
+    }
+
+    private record Options(String nodeId, int port, int failureTimeoutMs, int callTimeoutMs,
+                           java.util.List<Peer> peers) {
+
+        private static Options parse(String[] args) {
+            String id = null;
+            int port = -1;
+            int failureTimeout = 1500;
+            int callTimeout = 5000;
+            java.util.List<Peer> peers = new java.util.ArrayList<>();
+            for (int i = 0; i < args.length; i++) {
+                String arg = args[i];
+                switch (arg) {
+                    case "--id" -> id = args[++i];
+                    case "--port" -> port = Integer.parseInt(args[++i]);
+                    case "--failure-timeout-ms" -> failureTimeout = Integer.parseInt(args[++i]);
+                    case "--call-timeout-ms" -> callTimeout = Integer.parseInt(args[++i]);
+                    case "--peers" -> {
+                        for (String entry : args[++i].split(",")) {
+                            if (entry.isBlank()) {
+                                continue;
+                            }
+                            int at = entry.indexOf('@');
+                            int colon = entry.lastIndexOf(':');
+                            if (at <= 0 || colon <= at) {
+                                throw new IllegalArgumentException("bad peer: " + entry);
+                            }
+                            peers.add(new Peer(entry.substring(0, at), entry.substring(at + 1, colon),
+                                    Integer.parseInt(entry.substring(colon + 1))));
+                        }
+                    }
+                    default -> throw new IllegalArgumentException("unknown argument: " + arg);
+                }
+            }
+            if (id == null || port < 0) {
+                throw new IllegalArgumentException(
+                        "usage: NodeMain --id <node> --port <port> [--peers a@host:port,...]");
+            }
+            return new Options(id, port, failureTimeout, callTimeout, peers);
+        }
+    }
+}

@@ -1,0 +1,281 @@
+# Spec: OpenMeshVM v0
+
+Status: approved by the active session objective (2026-11-30). Any change to this spec must be made here first.
+
+Related intent: [`docs/intent/openmesh-vm.md`](../intent/openmesh-vm.md)
+
+## 1. Objective
+
+OpenMeshVM is a Java runtime for distributed actors. It must make three things true:
+
+1. An actor's mutable state lives in **off-heap memory** owned by the runtime, never in a Java object graph. State is a contiguous byte region with an explicit layout; it can be exported as `byte[]` and imported losslessly.
+2. Actors are **location transparent**. A caller addresses an actor by id; the runtime routes the message to whichever node currently owns it.
+3. An actor can be **moved** to another node, and a **durable** actor survives the abrupt death of its owner node by being promoted on a replica node, with the last acknowledged replicated state.
+
+The first user is the author. The product target is a platform third parties build on, so the public API and wire format must be documented, versioned, and free of accidental heap-state leaks.
+
+### Non-goals for v0
+
+- Disk persistence, event sourcing, snapshots on stable storage.
+- Exactly-once delivery, transactions, distributed locks.
+- Split-brain prevention / quorum consensus (v0 uses best-effort failure detection).
+- Hot code reload, actor code upgrade.
+- Multi-tenancy, authentication, authorization, TLS.
+- Cross-language actors.
+- Rebalancing beyond an explicit `move` command.
+- Automatic replica re-placement when nodes join.
+
+## 2. Semantics
+
+### 2.1 Actor model
+
+- An actor is identified by a cluster-unique `ActorId` (string, e.g. `counter-1`).
+- An actor has **behavior** (stateless Java object implementing `Actor`) and **state** (off-heap bytes).
+- Behaviors MUST NOT keep mutable state in Java fields. All mutable state is read and written through `ActorState` inside `onMessage`.
+- Each actor processes one message at a time. Messages for the same actor are processed in enqueue order.
+- An uncaught exception from `onMessage` is logged and the message is dropped; the actor stays alive. (Supervision trees are a later project.)
+
+### 2.2 State
+
+- Every actor owns a fixed-capacity off-heap block (`state.capacity()`, default 1024 bytes).
+- The block is allocated by the project's own slab allocator from direct `ByteBuffer` slabs. No `java.lang.foreign.Arena`, no `Unsafe`, no third-party allocator.
+- State is opaque to the runtime. Codecs are the actor author's responsibility; `ActorState` exposes primitives and byte-array access with bounds checks.
+- Serialization for transport is an exact copy of the block's used region (`0..size()`), with `size` tracked explicitly.
+
+### 2.3 Durability and replication
+
+- Durability is **opt-in per actor** at creation time.
+- A durable actor gets one replica on another live node, chosen deterministically by rendezvous hashing over the actor id.
+- Replication is **asynchronous** and coalesced:
+  - After a batch of processed messages the owner marks the actor dirty.
+  - A replicator tick (default 50 ms) snapshots `(version, state bytes, pending mailbox)` under the actor lock and sends `STATE_SYNC` to the replica.
+  - The replica stores the snapshot only if its version is newer and replies `STATE_ACK(version)`.
+  - A sync also carries the owner, epoch, durability, and type, so a replica can repair a missed placement broadcast.
+  - If a sync is in flight, further changes are folded into the next sync.
+- `flush(actorId)` forces a sync and completes when the replica has acknowledged the current version.
+- On the abrupt death of the owner, the replica promotes itself: it restores the last acknowledged state and pending mailbox, increments the placement epoch, and announces the new placement.
+- Durability is **best effort**. State written after the last acknowledged snapshot is lost on failover. This is a deliberate v0 trade-off.
+
+### 2.4 Migration
+
+- `move(actorId, targetNode)` is an explicit command, initiated on any node and routed to the owner.
+- Protocol: freeze the actor, snapshot state and mailbox, send `TRANSFER`, wait for `TRANSFER_ACK`, flush messages that arrived during the freeze with `MAILBOX_PUSH`, drop the local actor, announce the new placement with `epoch + 1`.
+- Migration MUST preserve the state byte-for-byte, including the used length. The actor resumes on the target and continues processing.
+- During a freeze, incoming messages are still enqueued (not rejected) and are pushed to the target after the transfer.
+- Migration fails cleanly if the target is unknown, dead, or the actor is not found. The actor stays on the owner.
+
+### 2.5 Delivery
+
+- `tell` is fire-and-forget from the caller's perspective. The runtime guarantees **at-least-once** delivery to the actor's mailbox across node failures by sender-side retry:
+  - Every cross-node `TELL` carries a message id; the receiver acknowledges after enqueueing.
+  - The sender retries unacknowledged messages (default every 200 ms, timeout 5 s), re-resolving the owner each time.
+  - The receiver deduplicates best effort by message id. Duplicates are allowed by the contract.
+- Local `tell` enqueues directly and does not retry.
+- Messages sent to an unknown actor are dropped after resolution fails; callers can use `query`/`flush` to observe state.
+
+### 2.6 Failure detection
+
+- Nodes exchange heartbeats every 200 ms (configurable).
+- A peer that has not been heard from for `failureTimeout` (default 1500 ms) is marked dead once.
+- On death, every locally held replica whose owner is the dead node is promoted.
+- v0 has no quorum: a partitioned but alive owner can continue writing, and promotion can create two owners. This is documented, not solved.
+- A node that is stopped gracefully announces `LEAVE`; peers treat it as dead immediately.
+
+### 2.7 Cluster membership
+
+- Static membership for v0: every node is started with its own id/port and the full peer list.
+- Node ids are stable strings. Ports may be ephemeral (useful for tests), but peers need the real port, so process-level tests pick free ports up front.
+- Placement directory is replicated by broadcast; conflicts are resolved by `(epoch, nodeId)` with the higher epoch winning.
+
+## 3. Architecture
+
+```
+┌───────────────────────────── OpenMeshNode ─────────────────────────────┐
+│  public API: create / tell / move / query / flush / registerActorType  │
+│                                                                        │
+│  Directory (actorId → Placement{node, epoch, durable, type})           │
+│  ActorCell (behavior, OffHeap state, mailbox, version, lock)           │
+│  Scheduler (per-actor serialized execution on a shared executor)       │
+│  Replicator (dirty actors → STATE_SYNC every tick)                     │
+│  FailureDetector (heartbeats, timeouts, promotion)                     │
+│  PendingTells (retry until TELL_ACK, re-resolve owner)                 │
+└───────────────┬────────────────────────────────────────────────────────┘
+                │  WireMessage codec (length-prefixed frames)
+        ┌───────┴────────┐
+   TcpTransport      (tests) direct localhost sockets
+```
+
+### 3.1 Wire protocol
+
+One frame = `int length` + payload. The first frame on every connection is `HELLO(nodeId)`. Payload starts with a message type byte. All strings are `int length + UTF-8`; byte arrays are `int length + bytes`.
+
+Message types:
+
+| Type | Fields | Direction |
+|---|---|---|
+| `HELLO` | nodeId | connect |
+| `HEARTBEAT` | nodeId, incarnation | broadcast |
+| `LEAVE` | nodeId | broadcast |
+| `PLACEMENT` | actorId, nodeId, epoch, durable, type | broadcast |
+| `TELL` | actorId, messageId, payload | sender → owner |
+| `TELL_ACK` | actorId, messageId | owner → sender |
+| `STATE_SYNC` | actorId, ownerNode, epoch, durable, type, version, stateBytes, mailbox | owner → replica |
+| `STATE_ACK` | actorId, version | replica → owner |
+| `TRANSFER` | actorId, epoch, durable, type, version, stateBytes, mailbox | owner → target |
+| `TRANSFER_ACK` | actorId, epoch | target → owner |
+| `MAILBOX_PUSH` | actorId, mailbox | owner → target |
+| `MOVE` | actorId, targetNode, requestId | any → owner |
+| `MOVE_REPLY` | requestId, ok, error | owner → requester |
+| `QUERY` | actorId, requestId | any → owner |
+| `QUERY_REPLY` | requestId, found, actorId, ownerNode, version, stateBytes, mailboxSize | owner → requester |
+| `FLUSH` | actorId, requestId | any → owner |
+| `FLUSH_REPLY` | requestId, ok, version, error | owner → requester |
+
+Unknown message types are logged and ignored (forward compatibility).
+
+### 3.2 Threading
+
+- Transport: virtual threads for accept/read; a lock per outbound connection for writes.
+- Actors: a shared `ExecutorService` of virtual threads; per-actor `scheduled` flag guarantees serial execution and ordering.
+- All state reads for replication/query/move happen under the actor's lock.
+- Timers (heartbeat, replicator, tell retry) run on a single scheduled executor; they never mutate actor state without the actor lock.
+
+## 4. Tech Stack
+
+- Java 21 (LTS) language level; built with JDK 25 locally via `--release 21`.
+- Maven 3.9+, wrapped in the repo (`mvnw.cmd` / `mvnw`).
+- Runtime dependencies: **none**.
+- Test dependencies: JUnit 5 (Jupiter), Maven Surefire.
+- Logging: `java.util.logging` or a tiny internal logger; no SLF4J.
+
+## 5. Commands
+
+Run from `OpenMesh-Alliance/OpenMeshVM`:
+
+```
+Build:   .\mvnw.cmd -q -DskipTests package
+Test:    .\mvnw.cmd test
+Single:  .\mvnw.cmd test -Dtest=OffHeapAllocatorTest
+IT only: .\mvnw.cmd test -Dtest=ProcessFailoverIT
+Demo:    .\mvnw.cmd -q compile exec:java?  (not used; no exec plugin — run java -cp target/classes)
+Node:    java -cp target/classes org.openmesh.vm.cli.NodeMain --id a --port 7001 --peers b@127.0.0.1:7002
+```
+
+Node CLI (stdin, one command per line; stdout, ASCII lines):
+
+```
+CREATE <actorId> durable|volatile
+TELL <actorId> <long>
+STATE <actorId>
+MOVE <actorId> <nodeId>
+FLUSH <actorId>
+WHERE <actorId>
+SLEEP <millis>
+STOP
+```
+
+Responses: `OK ...`, `STATE <actorId> <value> <owner> <version>`, `ERR <message>`, and `READY <nodeId> <port>` once started.
+
+## 6. Project Structure
+
+```
+OpenMesh-Alliance/
+├── README.md
+├── docs/
+│   ├── intent/openmesh-vm.md
+│   └── specs/SPEC-openmesh-vm.md
+└── OpenMeshVM/
+    ├── pom.xml, mvnw, mvnw.cmd, .mvn/
+    ├── README.md
+    ├── tasks/plan.md, tasks/todo.md
+    └── src/
+        ├── main/java/org/openmesh/vm/
+        │   ├── api/        Actor, ActorContext, ActorState, ActorId, Message
+        │   ├── memory/     OffHeapAllocator, OffHeapBlock
+        │   ├── runtime/    OpenMeshNode (routing, replication, failure detection), ActorCell, Directory, Placement
+        │   ├── transport/  Transport, TcpTransport, WireMessage, Codec
+        │   ├── demo/       CounterActor
+        │   └── cli/        NodeMain
+        └── test/java/org/openmesh/vm/
+            ├── memory/     allocator + state tests
+            ├── runtime/    local actor, migration, failover tests
+            └── it/         process-level kill test
+```
+
+## 7. Code Style
+
+```java
+public final class OffHeapAllocator implements AutoCloseable {
+    private final ArrayDeque<OffHeapBlock> free = new ArrayDeque<>();
+
+    public OffHeapBlock allocate() {
+        OffHeapBlock block = free.pollFirst();
+        if (block == null) {
+            block = carveFromNewSlab();
+        }
+        return block.reset();
+    }
+}
+```
+
+Conventions:
+
+- `final` classes by default; records for immutable values; sealed interfaces for message types.
+- No public mutable fields. No setters in the API package.
+- Explicit names over abbreviations: `replicaNode`, not `rn`.
+- Fail fast at the boundary with `IllegalArgumentException` / `IllegalStateException`; never swallow `InterruptedException`.
+- Comments explain *why*, not *what*. Public API gets Javadoc.
+- Runnables in tests are named; no `Thread.sleep` in unit tests except for integration timing with generous margins.
+
+## 8. Testing Strategy
+
+- JUnit 5, `src/test/java`, Surefire. No mocking library; use real sockets and real nodes on ephemeral ports.
+- Unit tests: allocator (off-heap, reuse, bounds, free), state codec (round-trip), wire codec (round-trip all message types, unknown type).
+- Integration tests (in-JVM, real TCP on localhost):
+  - local create/tell/query;
+  - two nodes, route across nodes;
+  - explicit migration preserves state byte-for-byte and continues processing;
+  - flush + abrupt stop of owner → replica promotes, state equals flushed state, pending mailbox processed;
+  - durable actor without replica → after owner death, actor does not exist.
+- Process-level test (`ProcessFailoverIT`): spawn two JVMs from `target/classes`, create durable actor on A, tell, flush, `destroyForcibly()` A (Windows equivalent of `kill -9`), wait for B to promote, assert state and continued processing on B. Also assert migration across processes.
+- Every test names the behavior it protects. No test depends on wall-clock ordering beyond explicit polling with a deadline.
+
+### Acceptance matrix
+
+| ID | Criterion | Test |
+|---|---|---|
+| A1 | State lives off-heap and round-trips exactly | `OffHeapAllocatorTest`, `ActorStateTest` |
+| A2 | Local actor processes messages in order | `LocalActorTest` |
+| A3 | Messages route between two nodes | `ClusterRoutingTest` |
+| A4 | Migration preserves state byte-for-byte | `MigrationTest` |
+| A5 | Failover promotes replica with last flushed state | `FailoverTest` |
+| A6 | No replica means state is lost | `FailoverTest.noReplica` |
+| A7 | Real `kill -9` of a JVM triggers promotion | `ProcessFailoverIT` |
+| A8 | Node CLI drives all of the above | `ProcessFailoverIT` |
+
+## 9. Boundaries
+
+- **Always:** run `.\mvnw.cmd test` before claiming completion; update this spec before changing semantics; keep the main tree dependency-free; keep actor state off-heap.
+- **Ask first:** adding any runtime dependency, changing the wire format incompatibly, adding persistence, introducing consensus.
+- **Never:** store mutable actor state in Java fields, use `Arena`/`Unsafe`, commit secrets, delete or skip a failing test to get green.
+
+## 10. Success Criteria
+
+v0 is done when `.\mvnw.cmd test` is green and the following are demonstrated with output:
+
+1. Two nodes exchange messages over TCP.
+2. An actor moves A → B; `STATE` before and after is identical, and further messages update it on B.
+3. A durable actor on A is flushed, A is killed with `destroyForcibly()`, and B serves the actor with the flushed value, then accepts new messages.
+4. A durable actor with no peer is gone after its node is killed.
+
+## 11. Known v0 Limitations
+
+- No quorum: partitions can produce two owners (split brain).
+- Replication lag loses the newest state on failover.
+- Fixed state capacity; no growth or compaction.
+- One replica per actor; no replica rebalancing when nodes join.
+- Best-effort dedup; duplicates are possible after failover.
+- Actor behavior classes must be registered on every node before promotion.
+- Move does not transfer in-flight transport messages; they are retried by the sender.
+- A move that times out after the target already installed the actor can leave two copies. There is no rollback protocol in v0.
+- Creating the same actor id concurrently on two nodes is not prevented; the directory converges on one owner but both cells exist.

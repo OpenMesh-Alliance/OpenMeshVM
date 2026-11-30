@@ -1,0 +1,996 @@
+package org.openmesh.vm.runtime;
+
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Supplier;
+import org.openmesh.vm.api.Actor;
+import org.openmesh.vm.api.ActorContext;
+import org.openmesh.vm.api.ActorId;
+import org.openmesh.vm.api.ActorState;
+import org.openmesh.vm.api.Message;
+import org.openmesh.vm.memory.OffHeapAllocator;
+import org.openmesh.vm.memory.OffHeapBlock;
+import org.openmesh.vm.transport.TcpTransport;
+import org.openmesh.vm.transport.Transport;
+import org.openmesh.vm.transport.WireMessage;
+
+/**
+ * One node of an OpenMeshVM cluster.
+ *
+ * <p>The node owns off-heap memory, actor execution, the placement directory, replication, and
+ * failure detection. The public API is deliberately small: create, tell, query, flush, move.</p>
+ */
+public final class OpenMeshNode implements AutoCloseable {
+
+    private static final System.Logger LOG = System.getLogger(OpenMeshNode.class.getName());
+
+    private final String selfId;
+    private final int requestedPort;
+    private final Set<String> peerIds = new LinkedHashSet<>();
+    private final Map<String, Supplier<Actor>> actorTypes = new ConcurrentHashMap<>();
+    private final Duration heartbeatInterval;
+    private final Duration failureTimeout;
+    private final Duration replicationInterval;
+    private final Duration callTimeout;
+
+    private final OffHeapAllocator allocator;
+    private final TcpTransport transport;
+    private final ExecutorService actorExecutor = Executors.newVirtualThreadPerTaskExecutor();
+    private final ScheduledExecutorService timer;
+    private final Directory directory = new Directory();
+    private final Map<ActorId, ActorCell> cells = new ConcurrentHashMap<>();
+    private final Map<ActorId, ReplicaData> replicas = new ConcurrentHashMap<>();
+    private final Map<Long, CompletableFuture<WireMessage>> pendingReplies = new ConcurrentHashMap<>();
+    private final Map<String, PendingTell> pendingTells = new ConcurrentHashMap<>();
+    private final Map<ActorId, MoveContext> moves = new ConcurrentHashMap<>();
+    private final Map<ActorId, List<FlushWaiter>> flushWaiters = new ConcurrentHashMap<>();
+    private final Set<String> alive = ConcurrentHashMap.newKeySet();
+    private final Set<String> dead = ConcurrentHashMap.newKeySet();
+    private final Map<String, Long> lastSeen = new ConcurrentHashMap<>();
+    private final AtomicLong messageIds = new AtomicLong(ThreadLocalRandom.current().nextLong(1 << 20));
+    private final AtomicLong requestIds = new AtomicLong(1);
+    private final long incarnation = ThreadLocalRandom.current().nextLong();
+
+    private volatile boolean started;
+    private volatile boolean closed;
+
+    private OpenMeshNode(Builder builder) {
+        this.selfId = builder.nodeId;
+        this.requestedPort = builder.port;
+        this.heartbeatInterval = builder.heartbeatInterval;
+        this.failureTimeout = builder.failureTimeout;
+        this.replicationInterval = builder.replicationInterval;
+        this.callTimeout = builder.callTimeout;
+        this.transport = new TcpTransport(selfId, requestedPort);
+        builder.peers.forEach((id, address) -> {
+            peerIds.add(id);
+            transport.addPeer(id, address.host(), address.port());
+        });
+        this.allocator = new OffHeapAllocator(
+                Math.max(64, builder.stateCapacity),
+                Math.max(64 * 1024, builder.stateCapacity * 4));
+        this.actorTypes.putAll(builder.actorTypes);
+        this.timer = Executors.newSingleThreadScheduledExecutor(runnable -> {
+            Thread thread = new Thread(runnable, "openmesh-" + selfId + "-timer");
+            thread.setDaemon(true);
+            return thread;
+        });
+    }
+
+    public static Builder builder(String nodeId, int port) {
+        return new Builder(nodeId, port);
+    }
+
+    public String nodeId() {
+        return selfId;
+    }
+
+    public int port() {
+        return transport.port();
+    }
+
+    public void registerActorType(String type, Supplier<Actor> factory) {
+        if (started) {
+            throw new IllegalStateException("register actor types before start()");
+        }
+        actorTypes.put(Objects.requireNonNull(type, "type"), Objects.requireNonNull(factory, "factory"));
+    }
+
+    public void start() {
+        if (started) {
+            throw new IllegalStateException("node already started");
+        }
+        transport.setMessageHandler(this::onMessage);
+        transport.setDisconnectHandler(this::onPeerDisconnected);
+        transport.start();
+        long now = System.nanoTime();
+        for (String peer : peerIds) {
+            alive.add(peer);
+            lastSeen.put(peer, now);
+        }
+        started = true;
+        timer.scheduleAtFixedRate(this::heartbeatTick,
+                heartbeatInterval.toMillis(), heartbeatInterval.toMillis(), TimeUnit.MILLISECONDS);
+        timer.scheduleAtFixedRate(this::replicatorTick,
+                replicationInterval.toMillis(), replicationInterval.toMillis(), TimeUnit.MILLISECONDS);
+        timer.scheduleAtFixedRate(this::retryTells,
+                100, 100, TimeUnit.MILLISECONDS);
+    }
+
+    public ActorId createActor(String actorId, String type, boolean durable) {
+        ensureStarted();
+        ActorId id = ActorId.of(actorId);
+        Supplier<Actor> factory = actorTypes.get(type);
+        if (factory == null) {
+            throw new IllegalArgumentException("unknown actor type: " + type);
+        }
+        if (directory.get(id).isPresent() || cells.containsKey(id)) {
+            throw new IllegalStateException("actor already exists: " + id);
+        }
+        OffHeapBlock block = allocator.allocate();
+        ActorCell cell = newCell(id, type, selfId, 1, durable, factory, block);
+        if (cells.putIfAbsent(id, cell) != null) {
+            allocator.free(block);
+            throw new IllegalStateException("actor already exists: " + id);
+        }
+        replicas.remove(id);
+        Placement placement = new Placement(id, selfId, 1, durable, type);
+        directory.apply(placement);
+        broadcast(placementMessage(placement));
+        if (durable) {
+            String replica = chooseReplica(id);
+            cell.replicaNode(replica);
+            if (replica != null) {
+                sendSync(cell);
+            }
+        }
+        return id;
+    }
+
+    public void tell(ActorId actor, byte[] payload) {
+        ensureStarted();
+        Message message = new Message(messageIds.incrementAndGet(), payload);
+        routeTell(actor, message);
+    }
+
+    public StateSnapshot queryState(ActorId actor) {
+        return queryState(actor, callTimeout);
+    }
+
+    public StateSnapshot queryState(ActorId actor, Duration timeout) {
+        ensureStarted();
+        Placement placement = directory.get(actor).orElseThrow(
+                () -> new IllegalStateException("unknown actor: " + actor));
+        if (placement.nodeId().equals(selfId)) {
+            return localSnapshot(actor);
+        }
+        long requestId = requestIds.getAndIncrement();
+        CompletableFuture<WireMessage> future = new CompletableFuture<>();
+        pendingReplies.put(requestId, future);
+        try {
+            if (!send(placement.nodeId(), new WireMessage.Query(actor, requestId))) {
+                throw new IllegalStateException("cannot reach owner of " + actor);
+            }
+            WireMessage reply = awaitReply(future, timeout, "query " + actor);
+            if (!(reply instanceof WireMessage.QueryReply queryReply) || !queryReply.found()) {
+                throw new IllegalStateException("actor not found: " + actor);
+            }
+            return new StateSnapshot(actor, queryReply.ownerNode(), queryReply.version(),
+                    queryReply.state(), queryReply.mailboxSize());
+        } finally {
+            pendingReplies.remove(requestId);
+        }
+    }
+
+    public long flush(ActorId actor) {
+        return flush(actor, callTimeout);
+    }
+
+    /** Forces replication and returns the acknowledged version. */
+    public long flush(ActorId actor, Duration timeout) {
+        ensureStarted();
+        Placement placement = directory.get(actor).orElseThrow(
+                () -> new IllegalStateException("unknown actor: " + actor));
+        if (placement.nodeId().equals(selfId)) {
+            return flushLocal(actor, timeout);
+        }
+        long requestId = requestIds.getAndIncrement();
+        CompletableFuture<WireMessage> future = new CompletableFuture<>();
+        pendingReplies.put(requestId, future);
+        try {
+            if (!send(placement.nodeId(), new WireMessage.Flush(actor, requestId))) {
+                throw new IllegalStateException("cannot reach owner of " + actor);
+            }
+            WireMessage reply = awaitReply(future, timeout, "flush " + actor);
+            if (!(reply instanceof WireMessage.FlushReply flushReply) || !flushReply.ok()) {
+                throw new IllegalStateException("flush failed for " + actor);
+            }
+            return flushReply.version();
+        } finally {
+            pendingReplies.remove(requestId);
+        }
+    }
+
+    public void move(ActorId actor, String targetNode) {
+        move(actor, targetNode, callTimeout);
+    }
+
+    public void move(ActorId actor, String targetNode, Duration timeout) {
+        ensureStarted();
+        if (!targetNode.equals(selfId) && !peerIds.contains(targetNode)) {
+            throw new IllegalArgumentException("unknown target node: " + targetNode);
+        }
+        Placement placement = directory.get(actor).orElseThrow(
+                () -> new IllegalStateException("unknown actor: " + actor));
+        if (placement.nodeId().equals(selfId)) {
+            if (targetNode.equals(selfId)) {
+                throw new IllegalArgumentException("actor is already on " + targetNode);
+            }
+            awaitDone(initiateMove(actor, targetNode), timeout, "move " + actor);
+            return;
+        }
+        long requestId = requestIds.getAndIncrement();
+        CompletableFuture<WireMessage> future = new CompletableFuture<>();
+        pendingReplies.put(requestId, future);
+        try {
+            if (!send(placement.nodeId(), new WireMessage.Move(actor, targetNode, requestId))) {
+                throw new IllegalStateException("cannot reach owner of " + actor);
+            }
+            WireMessage reply = awaitReply(future, timeout, "move " + actor);
+            if (!(reply instanceof WireMessage.MoveReply moveReply) || !moveReply.ok()) {
+                throw new IllegalStateException("move failed: "
+                        + (reply instanceof WireMessage.MoveReply mr ? mr.error() : reply));
+            }
+        } finally {
+            pendingReplies.remove(requestId);
+        }
+    }
+
+    public Optional<Placement> placement(ActorId actor) {
+        return directory.get(actor);
+    }
+
+    /** Test/diagnostic view of a locally held replica. */
+    Optional<ReplicaData> replicaData(ActorId actor) {
+        return Optional.ofNullable(replicas.get(actor));
+    }
+
+    int localCellCount() {
+        return cells.size();
+    }
+
+    public Set<String> peerIds() {
+        return Set.copyOf(peerIds);
+    }
+
+    public boolean isAlive(String nodeId) {
+        return alive.contains(nodeId);
+    }
+
+    @Override
+    public void close() {
+        shutdown(true);
+    }
+
+    /** Simulates an abrupt process death: no LEAVE, no graceful cleanup of running actors. */
+    void crash() {
+        shutdown(false);
+    }
+
+    private void shutdown(boolean graceful) {
+        if (closed) {
+            return;
+        }
+        closed = true;
+        if (graceful && started) {
+            sendBroadcast(new WireMessage.Leave(selfId));
+        }
+        transport.close();
+        timer.shutdownNow();
+        actorExecutor.shutdownNow();
+        for (ActorCell cell : cells.values()) {
+            cell.dispose();
+        }
+        allocator.close();
+    }
+
+    private CompletableFuture<Void> initiateMove(ActorId actor, String targetNode) {
+        ActorCell cell = cells.get(actor);
+        if (cell == null) {
+            return CompletableFuture.failedFuture(
+                    new IllegalStateException("actor is not on this node: " + actor));
+        }
+        if (targetNode.equals(selfId)) {
+            return CompletableFuture.failedFuture(
+                    new IllegalArgumentException("actor is already on " + targetNode));
+        }
+        long newEpoch = cell.epoch() + 1;
+        ActorCell.Snapshot snapshot = cell.freezeAndDrain();
+        MoveContext context = new MoveContext(cell, targetNode, newEpoch);
+        moves.put(actor, context);
+        timer.schedule(() -> failMove(actor, "move timed out"),
+                callTimeout.toMillis(), TimeUnit.MILLISECONDS);
+        boolean sent = send(targetNode, new WireMessage.Transfer(actor, newEpoch, cell.durable(),
+                cell.type(), snapshot.version(), snapshot.state(), snapshot.mailbox()));
+        if (!sent) {
+            moves.remove(actor);
+            cell.unfreezeAndSchedule();
+            return CompletableFuture.failedFuture(
+                    new IllegalStateException("cannot reach target node " + targetNode));
+        }
+        return context.done;
+    }
+
+    private void failMove(ActorId actor, String reason) {
+        MoveContext context = moves.remove(actor);
+        if (context == null) {
+            return;
+        }
+        context.cell.unfreezeAndSchedule();
+        context.done.completeExceptionally(new IllegalStateException(reason));
+    }
+
+    private long flushLocal(ActorId actor, Duration timeout) {
+        ActorCell cell = cells.get(actor);
+        if (cell == null) {
+            throw new IllegalStateException("actor is not on this node: " + actor);
+        }
+        long version = cell.version();
+        if (!cell.durable() || cell.replicaNode() == null) {
+            return version;
+        }
+        if (cell.lastAckedVersion() >= version) {
+            return version;
+        }
+        CompletableFuture<Long> future = new CompletableFuture<>();
+        FlushWaiter waiter = new FlushWaiter(version, null, 0, future, System.nanoTime());
+        addFlushWaiter(actor, waiter);
+        sendSync(cell);
+        try {
+            return future.get(timeout.toMillis(), TimeUnit.MILLISECONDS);
+        } catch (TimeoutException e) {
+            removeFlushWaiter(actor, waiter);
+            throw new IllegalStateException("flush timed out for " + actor, e);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("interrupted during flush", e);
+        } catch (ExecutionException e) {
+            throw new IllegalStateException("flush failed for " + actor, e.getCause());
+        }
+    }
+
+    private void routeTell(ActorId actor, Message message) {
+        Placement placement = directory.get(actor).orElse(null);
+        if (placement == null) {
+            LOG.log(System.Logger.Level.DEBUG, "dropping message to unknown actor " + actor);
+            return;
+        }
+        if (placement.nodeId().equals(selfId)) {
+            ActorCell cell = cells.get(actor);
+            if (cell != null) {
+                cell.offer(message);
+                return;
+            }
+            LOG.log(System.Logger.Level.DEBUG,
+                    "placement says self but actor " + actor + " is missing");
+            return;
+        }
+        PendingTell pending = new PendingTell(actor, message,
+                System.nanoTime() + callTimeout.toNanos());
+        pendingTells.put(tellKey(actor, message.id()), pending);
+        send(placement.nodeId(), new WireMessage.Tell(actor, message.id(), message.payload()));
+    }
+
+    private void retryTells() {
+        long now = System.nanoTime();
+        for (Map.Entry<String, PendingTell> entry : pendingTells.entrySet()) {
+            PendingTell pending = entry.getValue();
+            if (now > pending.deadline) {
+                pendingTells.remove(entry.getKey());
+                continue;
+            }
+            Placement placement = directory.get(pending.actor).orElse(null);
+            if (placement == null) {
+                continue;
+            }
+            if (placement.nodeId().equals(selfId)) {
+                ActorCell cell = cells.get(pending.actor);
+                if (cell != null && cell.offer(pending.message)) {
+                    pendingTells.remove(entry.getKey());
+                }
+            } else if (!dead.contains(placement.nodeId())) {
+                send(placement.nodeId(),
+                        new WireMessage.Tell(pending.actor, pending.message.id(),
+                                pending.message.payload()));
+            }
+        }
+    }
+
+    private void replicatorTick() {
+        for (ActorCell cell : cells.values()) {
+            if (cell.durable() && cell.replicaNode() != null && cell.isDirty()) {
+                cell.clearDirty();
+                sendSync(cell);
+            }
+        }
+    }
+
+    private void sendSync(ActorCell cell) {
+        String replica = cell.replicaNode();
+        if (replica == null) {
+            return;
+        }
+        Placement placement = directory.get(cell.id()).orElse(null);
+        long epoch = placement == null ? cell.epoch() : placement.epoch();
+        ActorCell.Snapshot snapshot = cell.snapshot();
+        send(replica, new WireMessage.StateSync(cell.id(), selfId, epoch, cell.durable(),
+                cell.type(), snapshot.version(), snapshot.state(), snapshot.mailbox()));
+    }
+
+    private void heartbeatTick() {
+        broadcast(new WireMessage.Heartbeat(selfId, incarnation));
+        long now = System.nanoTime();
+        long timeout = failureTimeout.toNanos();
+        for (String peer : peerIds) {
+            Long seen = lastSeen.get(peer);
+            if (seen != null && alive.contains(peer) && now - seen > timeout) {
+                markDead(peer);
+            }
+        }
+    }
+
+    private void onMessage(Transport.Envelope envelope) {
+        if (closed) {
+            return;
+        }
+        String from = envelope.from();
+        WireMessage message = envelope.message();
+        try {
+            switch (message) {
+                case WireMessage.Heartbeat heartbeat -> onHeartbeat(heartbeat);
+                case WireMessage.Leave leave -> markDead(leave.nodeId());
+                case WireMessage.Placement placement -> directory.apply(toPlacement(placement));
+                case WireMessage.Tell tell -> onTell(from, tell);
+                case WireMessage.TellAck ack ->
+                        pendingTells.remove(tellKey(ack.actor(), ack.messageId()));
+                case WireMessage.StateSync sync -> onStateSync(from, sync);
+                case WireMessage.StateAck ack -> onStateAck(ack);
+                case WireMessage.Transfer transfer -> onTransfer(from, transfer);
+                case WireMessage.TransferAck ack -> onTransferAck(ack);
+                case WireMessage.MailboxPush push -> {
+                    ActorCell cell = cells.get(push.actor());
+                    if (cell != null) {
+                        push.mailbox().forEach(cell::offer);
+                    }
+                }
+                case WireMessage.Move move -> onMoveRequest(from, move);
+                case WireMessage.MoveReply reply -> completeReply(reply.requestId(), reply);
+                case WireMessage.Query query -> onQueryRequest(from, query);
+                case WireMessage.QueryReply reply -> completeReply(reply.requestId(), reply);
+                case WireMessage.Flush flush -> onFlushRequest(from, flush);
+                case WireMessage.FlushReply reply -> completeReply(reply.requestId(), reply);
+                case WireMessage.Hello hello -> LOG.log(System.Logger.Level.DEBUG,
+                        "unexpected HELLO after handshake from " + hello.nodeId());
+            }
+        } catch (RuntimeException e) {
+            LOG.log(System.Logger.Level.ERROR, "failed to handle " + message + ": " + e, e);
+        }
+    }
+
+    private void onHeartbeat(WireMessage.Heartbeat heartbeat) {
+        String peer = heartbeat.nodeId();
+        if (dead.contains(peer)) {
+            return;
+        }
+        alive.add(peer);
+        lastSeen.put(peer, System.nanoTime());
+    }
+
+    private void onTell(String from, WireMessage.Tell tell) {
+        ActorCell cell = cells.get(tell.actor());
+        if (cell == null) {
+            return;
+        }
+        // Only acknowledge after the message is durably in the cell's mailbox. If the cell is
+        // closed (moving away), the sender retries against the new placement.
+        if (cell.offer(new Message(tell.messageId(), tell.payload()))) {
+            send(from, new WireMessage.TellAck(tell.actor(), tell.messageId()));
+        }
+    }
+
+    private void onStateSync(String from, WireMessage.StateSync sync) {
+        if (sync.ownerNode().equals(selfId)) {
+            return;
+        }
+        Placement candidate = new Placement(sync.actor(), sync.ownerNode(), sync.epoch(),
+                sync.durable(), sync.type());
+        directory.apply(candidate);
+        Placement effective = directory.get(sync.actor()).orElse(null);
+        boolean ours = effective != null
+                && effective.nodeId().equals(sync.ownerNode())
+                && effective.epoch() == sync.epoch();
+        if (ours) {
+            ReplicaData current = replicas.get(sync.actor());
+            if (current == null || sync.version() >= current.version()) {
+                replicas.put(sync.actor(), new ReplicaData(sync.actor(), sync.ownerNode(),
+                        sync.epoch(), sync.durable(), sync.type(), sync.version(), sync.state(),
+                        sync.mailbox()));
+            }
+        }
+        send(from, new WireMessage.StateAck(sync.actor(), sync.version()));
+    }
+
+    private void onStateAck(WireMessage.StateAck ack) {
+        ActorCell cell = cells.get(ack.actor());
+        if (cell == null) {
+            return;
+        }
+        cell.markAcked(ack.version());
+        List<FlushWaiter> waiters = flushWaiters.get(ack.actor());
+        if (waiters == null) {
+            return;
+        }
+        synchronized (waiters) {
+            var iterator = waiters.iterator();
+            while (iterator.hasNext()) {
+                FlushWaiter waiter = iterator.next();
+                if (waiter.version <= ack.version()) {
+                    iterator.remove();
+                    if (waiter.replyTo != null) {
+                        send(waiter.replyTo, new WireMessage.FlushReply(waiter.requestId, true,
+                                ack.version(), ""));
+                    } else {
+                        waiter.future.complete(ack.version());
+                    }
+                }
+            }
+            if (waiters.isEmpty()) {
+                flushWaiters.remove(ack.actor());
+            }
+        }
+    }
+
+    private void onTransfer(String from, WireMessage.Transfer transfer) {
+        Supplier<Actor> factory = actorTypes.get(transfer.type());
+        if (factory == null) {
+            LOG.log(System.Logger.Level.ERROR,
+                    "cannot install " + transfer.actor() + ": unknown type " + transfer.type());
+            return;
+        }
+        ActorCell previous = cells.remove(transfer.actor());
+        if (previous != null) {
+            previous.closeAndDrain();
+            previous.dispose();
+        }
+        replicas.remove(transfer.actor());
+        ActorCell cell = newCell(transfer.actor(), transfer.type(), selfId, transfer.epoch(),
+                transfer.durable(), factory);
+        cell.restoreState(transfer.state());
+        cell.restoreVersion(transfer.version());
+        cells.put(transfer.actor(), cell);
+        Placement placement = new Placement(transfer.actor(), selfId, transfer.epoch(),
+                transfer.durable(), transfer.type());
+        directory.apply(placement);
+        broadcast(placementMessage(placement));
+        if (transfer.durable()) {
+            String replica = chooseReplica(transfer.actor());
+            cell.replicaNode(replica);
+        }
+        transfer.mailbox().forEach(cell::offer);
+        if (cell.replicaNode() != null) {
+            sendSync(cell);
+        }
+        send(from, new WireMessage.TransferAck(transfer.actor(), transfer.epoch()));
+    }
+
+    private void onTransferAck(WireMessage.TransferAck ack) {
+        MoveContext context = moves.remove(ack.actor());
+        if (context == null) {
+            return;
+        }
+        List<Message> remaining = context.cell.closeAndDrain();
+        if (!remaining.isEmpty()) {
+            send(context.targetNode, new WireMessage.MailboxPush(ack.actor(), remaining));
+        }
+        cells.remove(ack.actor(), context.cell);
+        context.cell.dispose();
+        Placement placement = new Placement(ack.actor(), context.targetNode, context.newEpoch,
+                context.cell.durable(), context.cell.type());
+        directory.apply(placement);
+        broadcast(placementMessage(placement));
+        context.done.complete(null);
+    }
+
+    private void onMoveRequest(String from, WireMessage.Move move) {
+        ActorCell cell = cells.get(move.actor());
+        if (cell == null) {
+            send(from, new WireMessage.MoveReply(move.requestId(), false, "not owner"));
+            return;
+        }
+        initiateMove(move.actor(), move.targetNode()).whenComplete((ignored, failure) ->
+                send(from, new WireMessage.MoveReply(move.requestId(), failure == null,
+                        failure == null ? "" : String.valueOf(failure.getMessage()))));
+    }
+
+    private void onQueryRequest(String from, WireMessage.Query query) {
+        ActorCell cell = cells.get(query.actor());
+        if (cell == null) {
+            send(from, new WireMessage.QueryReply(query.requestId(), false, query.actor(), "",
+                    0, new byte[0], 0));
+            return;
+        }
+        ActorCell.Snapshot snapshot = cell.snapshot();
+        send(from, new WireMessage.QueryReply(query.requestId(), true, query.actor(), selfId,
+                snapshot.version(), snapshot.state(), snapshot.mailbox().size()));
+    }
+
+    private void onFlushRequest(String from, WireMessage.Flush flush) {
+        ActorCell cell = cells.get(flush.actor());
+        if (cell == null) {
+            send(from, new WireMessage.FlushReply(flush.requestId(), false, 0,
+                    "not owner"));
+            return;
+        }
+        long version = cell.version();
+        if (!cell.durable() || cell.replicaNode() == null
+                || cell.lastAckedVersion() >= version) {
+            send(from, new WireMessage.FlushReply(flush.requestId(), true, version, ""));
+            return;
+        }
+        FlushWaiter waiter = new FlushWaiter(version, from, flush.requestId(),
+                new CompletableFuture<>(), System.nanoTime());
+        addFlushWaiter(flush.actor(), waiter);
+        sendSync(cell);
+    }
+
+    private void completeReply(long requestId, WireMessage reply) {
+        CompletableFuture<WireMessage> future = pendingReplies.remove(requestId);
+        if (future != null) {
+            future.complete(reply);
+        }
+    }
+
+    private void onPeerDisconnected(String peer) {
+        markDead(peer);
+    }
+
+    private void markDead(String peer) {
+        if (closed || peer == null || peer.equals(selfId) || !dead.add(peer)) {
+            return;
+        }
+        alive.remove(peer);
+        LOG.log(System.Logger.Level.INFO, "node " + peer + " is dead");
+        promoteReplicas(peer);
+        removePlacementsWithoutReplica(peer);
+    }
+
+    private void promoteReplicas(String deadNode) {
+        for (ReplicaData data : List.copyOf(replicas.values())) {
+            if (!data.ownerNode().equals(deadNode)) {
+                continue;
+            }
+            if (cells.containsKey(data.actor())) {
+                replicas.remove(data.actor());
+                continue;
+            }
+            Supplier<Actor> factory = actorTypes.get(data.type());
+            if (factory == null) {
+                LOG.log(System.Logger.Level.ERROR,
+                        "cannot promote " + data.actor() + ": unknown type " + data.type());
+                replicas.remove(data.actor());
+                continue;
+            }
+            ActorCell cell;
+            try {
+                cell = newCell(data.actor(), data.type(), selfId, data.epoch() + 1,
+                        data.durable(), factory);
+            } catch (IllegalStateException e) {
+                LOG.log(System.Logger.Level.DEBUG,
+                        "cannot allocate state for " + data.actor() + " (shutting down?): "
+                                + e.getMessage());
+                replicas.remove(data.actor());
+                continue;
+            }
+            cell.restoreState(data.state());
+            cell.restoreVersion(data.version());
+            cells.put(data.actor(), cell);
+            Placement placement = new Placement(data.actor(), selfId, data.epoch() + 1,
+                    data.durable(), data.type());
+            directory.apply(placement);
+            broadcast(placementMessage(placement));
+            String replica = data.durable() ? chooseReplica(data.actor()) : null;
+            cell.replicaNode(replica);
+            data.mailbox().forEach(cell::offer);
+            if (replica != null) {
+                sendSync(cell);
+            }
+            replicas.remove(data.actor());
+            LOG.log(System.Logger.Level.INFO,
+                    "promoted " + data.actor() + " from " + deadNode + " at version "
+                            + data.version());
+        }
+    }
+
+    private void removePlacementsWithoutReplica(String deadNode) {
+        for (Placement placement : directory.snapshot()) {
+            if (placement.nodeId().equals(deadNode) && !replicas.containsKey(placement.actor())) {
+                directory.remove(placement.actor());
+            }
+        }
+    }
+
+    private String chooseReplica(ActorId actor) {
+        String best = null;
+        long bestScore = Long.MIN_VALUE;
+        for (String peer : peerIds) {
+            if (peer.equals(selfId) || dead.contains(peer) || !alive.contains(peer)) {
+                continue;
+            }
+            long score = rendezvousScore(actor.value(), peer);
+            if (score > bestScore) {
+                bestScore = score;
+                best = peer;
+            }
+        }
+        return best;
+    }
+
+    private static long rendezvousScore(String actor, String node) {
+        int hash = 31 * actor.hashCode() + node.hashCode();
+        hash *= 0x9E3779B1;
+        hash ^= hash >>> 16;
+        return Integer.toUnsignedLong(hash);
+    }
+
+    private ActorCell newCell(ActorId id, String type, String ownerNode, long epoch,
+                              boolean durable, Supplier<Actor> factory) {
+        return newCell(id, type, ownerNode, epoch, durable, factory, allocator.allocate());
+    }
+
+    private ActorCell newCell(ActorId id, String type, String ownerNode, long epoch,
+                              boolean durable, Supplier<Actor> factory, OffHeapBlock block) {
+        ActorState state = new ActorState(block);
+        state.clear();
+        ActorContext context = new ActorContext(id, ownerNode, state, this::tell);
+        return new ActorCell(id, type, ownerNode, epoch, durable, factory.get(), state, context,
+                this::schedule, () -> allocator.free(block));
+    }
+
+    private void schedule(ActorCell cell) {
+        try {
+            actorExecutor.execute(cell::process);
+        } catch (RejectedExecutionException e) {
+            LOG.log(System.Logger.Level.DEBUG, "executor rejected actor " + cell.id());
+        }
+    }
+
+    private StateSnapshot localSnapshot(ActorId actor) {
+        ActorCell cell = cells.get(actor);
+        if (cell == null) {
+            throw new IllegalStateException("actor is not on this node: " + actor);
+        }
+        ActorCell.Snapshot snapshot = cell.snapshot();
+        return new StateSnapshot(actor, selfId, snapshot.version(), snapshot.state(),
+                snapshot.mailbox().size());
+    }
+
+    private void addFlushWaiter(ActorId actor, FlushWaiter waiter) {
+        List<FlushWaiter> waiters = flushWaiters.computeIfAbsent(actor,
+                ignored -> new ArrayList<>());
+        synchronized (waiters) {
+            waiters.add(waiter);
+        }
+        timer.schedule(() -> {
+            boolean removed;
+            synchronized (waiters) {
+                removed = waiters.remove(waiter);
+                if (waiters.isEmpty()) {
+                    flushWaiters.remove(actor);
+                }
+            }
+            if (removed) {
+                if (waiter.replyTo != null) {
+                    send(waiter.replyTo, new WireMessage.FlushReply(waiter.requestId, false, 0,
+                            "replication timed out"));
+                } else {
+                    waiter.future.completeExceptionally(
+                            new TimeoutException("replication timed out for " + actor));
+                }
+            }
+        }, callTimeout.toMillis(), TimeUnit.MILLISECONDS);
+    }
+
+    private void removeFlushWaiter(ActorId actor, FlushWaiter waiter) {
+        List<FlushWaiter> waiters = flushWaiters.get(actor);
+        if (waiters == null) {
+            return;
+        }
+        synchronized (waiters) {
+            waiters.remove(waiter);
+            if (waiters.isEmpty()) {
+                flushWaiters.remove(actor);
+            }
+        }
+    }
+
+    private boolean send(String nodeId, WireMessage message) {
+        try {
+            transport.send(nodeId, message);
+            return true;
+        } catch (RuntimeException e) {
+            LOG.log(System.Logger.Level.DEBUG,
+                    "send to " + nodeId + " failed: " + e.getMessage());
+            return false;
+        }
+    }
+
+    private void broadcast(WireMessage message) {
+        for (String peer : peerIds) {
+            if (!peer.equals(selfId) && !dead.contains(peer)) {
+                send(peer, message);
+            }
+        }
+    }
+
+    private void sendBroadcast(WireMessage message) {
+        for (String peer : peerIds) {
+            if (!peer.equals(selfId)) {
+                send(peer, message);
+            }
+        }
+    }
+
+    private static Placement toPlacement(WireMessage.Placement placement) {
+        return new Placement(placement.actor(), placement.nodeId(), placement.epoch(),
+                placement.durable(), placement.type());
+    }
+
+    private static WireMessage.Placement placementMessage(Placement placement) {
+        return new WireMessage.Placement(placement.actor(), placement.nodeId(),
+                placement.epoch(), placement.durable(), placement.type());
+    }
+
+    private static String tellKey(ActorId actor, long messageId) {
+        return actor.value() + "#" + messageId;
+    }
+
+    private void ensureStarted() {
+        if (!started || closed) {
+            throw new IllegalStateException("node is not running");
+        }
+    }
+
+    private static WireMessage awaitReply(CompletableFuture<? extends WireMessage> future,
+                                     Duration timeout, String operation) {
+        try {
+            return future.get(timeout.toMillis(), TimeUnit.MILLISECONDS);
+        } catch (TimeoutException e) {
+            throw new IllegalStateException(operation + " timed out", e);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException(operation + " interrupted", e);
+        } catch (ExecutionException e) {
+            throw new IllegalStateException(operation + " failed", e.getCause());
+        }
+    }
+
+    private static void awaitDone(CompletableFuture<Void> future, Duration timeout, String operation) {
+        try {
+            future.get(timeout.toMillis(), TimeUnit.MILLISECONDS);
+        } catch (TimeoutException e) {
+            throw new IllegalStateException(operation + " timed out", e);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException(operation + " interrupted", e);
+        } catch (ExecutionException e) {
+            throw new IllegalStateException(operation + " failed", e.getCause());
+        }
+    }
+
+    private record PendingTell(ActorId actor, Message message, long deadline) {
+    }
+
+    private static final class MoveContext {
+        private final ActorCell cell;
+        private final String targetNode;
+        private final long newEpoch;
+        private final CompletableFuture<Void> done = new CompletableFuture<>();
+
+        private MoveContext(ActorCell cell, String targetNode, long newEpoch) {
+            this.cell = cell;
+            this.targetNode = targetNode;
+            this.newEpoch = newEpoch;
+        }
+    }
+
+    private record FlushWaiter(long version, String replyTo, long requestId,
+                               CompletableFuture<Long> future, long createdAt) {
+    }
+
+    public static final class Builder {
+
+        private final String nodeId;
+        private final int port;
+        private final Map<String, PeerAddress> peers = new java.util.LinkedHashMap<>();
+        private final Map<String, Supplier<Actor>> actorTypes = new ConcurrentHashMap<>();
+        private int stateCapacity = 1024;
+        private Duration heartbeatInterval = Duration.ofMillis(200);
+        private Duration failureTimeout = Duration.ofMillis(1500);
+        private Duration replicationInterval = Duration.ofMillis(50);
+        private Duration callTimeout = Duration.ofSeconds(10);
+
+        private Builder(String nodeId, int port) {
+            if (nodeId == null || nodeId.isBlank()) {
+                throw new IllegalArgumentException("nodeId must not be blank");
+            }
+            if (port < 0 || port > 65535) {
+                throw new IllegalArgumentException("invalid port: " + port);
+            }
+            this.nodeId = nodeId;
+            this.port = port;
+        }
+
+        public Builder peer(String id, String host, int port) {
+            peers.put(id, new PeerAddress(host, port));
+            return this;
+        }
+
+        public Builder actorType(String type, Supplier<Actor> factory) {
+            actorTypes.put(type, factory);
+            return this;
+        }
+
+        public Builder stateCapacity(int bytes) {
+            if (bytes < 64) {
+                throw new IllegalArgumentException("stateCapacity must be at least 64");
+            }
+            this.stateCapacity = bytes;
+            return this;
+        }
+
+        public Builder heartbeatInterval(Duration interval) {
+            this.heartbeatInterval = interval;
+            return this;
+        }
+
+        public Builder failureTimeout(Duration timeout) {
+            this.failureTimeout = timeout;
+            return this;
+        }
+
+        public Builder replicationInterval(Duration interval) {
+            this.replicationInterval = interval;
+            return this;
+        }
+
+        public Builder callTimeout(Duration timeout) {
+            this.callTimeout = timeout;
+            return this;
+        }
+
+        public OpenMeshNode build() {
+            return new OpenMeshNode(this);
+        }
+    }
+
+    private record PeerAddress(String host, int port) {
+    }
+}
+

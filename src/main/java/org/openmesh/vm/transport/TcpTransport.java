@@ -1,0 +1,364 @@
+package org.openmesh.vm.transport;
+
+import java.io.BufferedInputStream;
+import java.io.BufferedOutputStream;
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
+import java.io.EOFException;
+import java.io.IOException;
+import java.net.InetSocketAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.net.SocketTimeoutException;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Consumer;
+import org.openmesh.vm.transport.Transport.Envelope;
+
+/**
+ * Length-prefixed TCP transport with a HELLO handshake on every connection.
+ *
+ * <p>Connections are symmetric: both sides send HELLO first, so an accepted socket and an
+ * outgoing socket learn the same peer identity. The first frame is never delivered to the
+ * message handler.</p>
+ */
+public final class TcpTransport implements Transport {
+
+    private static final System.Logger LOG = System.getLogger(TcpTransport.class.getName());
+    private static final int HANDSHAKE_TIMEOUT_MS = 5_000;
+    private static final int CONNECT_TIMEOUT_MS = 2_000;
+
+    private final String selfId;
+    private final int requestedPort;
+    private final Map<String, InetSocketAddress> peers = new ConcurrentHashMap<>();
+    private final Map<String, Session> sessions = new ConcurrentHashMap<>();
+    private final Map<String, Object> connectLocks = new ConcurrentHashMap<>();
+    private final AtomicBoolean running = new AtomicBoolean();
+
+    private volatile ServerSocket server;
+    private volatile Consumer<Envelope> messageHandler = envelope -> {
+    };
+    private volatile Consumer<String> disconnectHandler = nodeId -> {
+    };
+
+    public TcpTransport(String selfId, int port) {
+        if (selfId == null || selfId.isBlank()) {
+            throw new IllegalArgumentException("selfId must not be blank");
+        }
+        this.selfId = selfId;
+        this.requestedPort = port;
+    }
+
+    public TcpTransport addPeer(String nodeId, String host, int port) {
+        peers.put(nodeId, new InetSocketAddress(host, port));
+        return this;
+    }
+
+    @Override
+    public void start() {
+        if (!running.compareAndSet(false, true)) {
+            throw new IllegalStateException("transport already started");
+        }
+        try {
+            server = new ServerSocket();
+            server.setReuseAddress(true);
+            server.bind(new InetSocketAddress(requestedPort));
+        } catch (IOException e) {
+            running.set(false);
+            throw new IllegalStateException("cannot bind port " + requestedPort, e);
+        }
+        Thread.ofVirtual()
+                .name("openmesh-tcp-" + selfId + "-accept")
+                .start(this::acceptLoop);
+    }
+
+    @Override
+    public int port() {
+        ServerSocket current = server;
+        if (current == null) {
+            throw new IllegalStateException("transport is not started");
+        }
+        return current.getLocalPort();
+    }
+
+    @Override
+    public void setMessageHandler(Consumer<Envelope> handler) {
+        this.messageHandler = handler == null ? envelope -> {
+        } : handler;
+    }
+
+    @Override
+    public void setDisconnectHandler(Consumer<String> handler) {
+        this.disconnectHandler = handler == null ? nodeId -> {
+        } : handler;
+    }
+
+    @Override
+    public void send(String nodeId, WireMessage message) {
+        if (!running.get()) {
+            throw new IllegalStateException("transport is not running");
+        }
+        Session session = ensureSession(nodeId);
+        try {
+            session.write(message);
+        } catch (IOException firstFailure) {
+            closeSession(nodeId, session);
+            Session retry = ensureSession(nodeId);
+            try {
+                retry.write(message);
+            } catch (IOException secondFailure) {
+                closeSession(nodeId, retry);
+                throw new IllegalStateException("cannot send to node " + nodeId, secondFailure);
+            }
+        }
+    }
+
+    @Override
+    public void broadcast(WireMessage message) {
+        for (String peer : peers.keySet()) {
+            try {
+                send(peer, message);
+            } catch (RuntimeException e) {
+                LOG.log(System.Logger.Level.DEBUG,
+                        "broadcast to " + peer + " failed: " + e.getMessage());
+            }
+        }
+    }
+
+    @Override
+    public Set<String> connectedPeers() {
+        return Set.copyOf(sessions.keySet());
+    }
+
+    @Override
+    public void close() {
+        if (!running.compareAndSet(true, false)) {
+            return;
+        }
+        ServerSocket current = server;
+        if (current != null) {
+            try {
+                current.close();
+            } catch (IOException ignored) {
+                // closing anyway
+            }
+        }
+        for (Map.Entry<String, Session> entry : sessions.entrySet()) {
+            closeSession(entry.getKey(), entry.getValue());
+        }
+        sessions.clear();
+    }
+
+    private void acceptLoop() {
+        while (running.get()) {
+            try {
+                Socket socket = server.accept();
+                Thread.ofVirtual()
+                        .name("openmesh-tcp-" + selfId + "-in")
+                        .start(() -> serveAccepted(socket));
+            } catch (IOException e) {
+                if (running.get()) {
+                    LOG.log(System.Logger.Level.WARNING, "accept failed: " + e.getMessage());
+                }
+            }
+        }
+    }
+
+    private void serveAccepted(Socket socket) {
+        try {
+            Handshake handshake = handshake(socket, null, null);
+            if (handshake.owner()) {
+                startReader(handshake.peerId(), handshake.session());
+            }
+        } catch (IOException e) {
+            closeQuietly(socket);
+        }
+    }
+
+    private Session ensureSession(String nodeId) {
+        Session existing = sessions.get(nodeId);
+        if (existing != null && !existing.closed()) {
+            return existing;
+        }
+        Object lock = connectLocks.computeIfAbsent(nodeId, ignored -> new Object());
+        synchronized (lock) {
+            Session current = sessions.get(nodeId);
+            if (current != null && !current.closed()) {
+                return current;
+            }
+            InetSocketAddress address = peers.get(nodeId);
+            if (address == null) {
+                throw new IllegalArgumentException("unknown node: " + nodeId);
+            }
+            try {
+                Socket socket = new Socket();
+                socket.setTcpNoDelay(true);
+                socket.connect(address, CONNECT_TIMEOUT_MS);
+                Handshake handshake = handshake(socket, nodeId, selfId);
+                if (handshake.owner()) {
+                    startReader(handshake.peerId(), handshake.session());
+                }
+                return handshake.session();
+            } catch (IOException e) {
+                throw new IllegalStateException("cannot connect to node " + nodeId, e);
+            }
+        }
+    }
+
+    private Handshake handshake(Socket socket, String expectedPeer, String initiatorHint)
+            throws IOException {
+        socket.setTcpNoDelay(true);
+        socket.setSoTimeout(HANDSHAKE_TIMEOUT_MS);
+        DataInputStream in = new DataInputStream(new BufferedInputStream(socket.getInputStream()));
+        DataOutputStream out = new DataOutputStream(new BufferedOutputStream(socket.getOutputStream()));
+        Session session = new Session(socket, in, out);
+        session.write(new WireMessage.Hello(selfId));
+
+        WireMessage first;
+        try {
+            first = readFrame(in);
+        } catch (SocketTimeoutException e) {
+            closeQuietly(socket);
+            throw new IOException("handshake timed out", e);
+        } catch (EOFException e) {
+            closeQuietly(socket);
+            throw new IOException("peer closed during handshake", e);
+        }
+        if (!(first instanceof WireMessage.Hello hello)) {
+            closeQuietly(socket);
+            throw new ProtocolException("expected HELLO, got " + first);
+        }
+        if (expectedPeer != null && !expectedPeer.equals(hello.nodeId())) {
+            closeQuietly(socket);
+            throw new ProtocolException(
+                    "expected peer " + expectedPeer + ", got " + hello.nodeId());
+        }
+        socket.setSoTimeout(0);
+        String initiator = initiatorHint == null ? hello.nodeId() : initiatorHint;
+        session.initiator(initiator);
+        Session effective = register(hello.nodeId(), session, initiator);
+        return new Handshake(hello.nodeId(), effective, effective == session);
+    }
+
+    /**
+     * Two nodes may connect to each other at the same time. Both sides must agree which socket
+     * survives, otherwise each side closes the other's connection. The socket initiated by the
+     * lexicographically smaller node id wins; the losing socket is closed on both sides.
+     */
+    private Session register(String peerId, Session candidate, String initiator) {
+        Session previous = sessions.get(peerId);
+        if (previous != null && previous.closed()) {
+            sessions.remove(peerId, previous);
+            previous = null;
+        }
+        String preferred = selfId.compareTo(peerId) < 0 ? selfId : peerId;
+        if (previous != null && previous != candidate
+                && preferred.equals(previous.initiator())
+                && !preferred.equals(candidate.initiator())) {
+            candidate.close();
+            return previous;
+        }
+        sessions.put(peerId, candidate);
+        if (previous != null && previous != candidate) {
+            previous.close();
+        }
+        return candidate;
+    }
+
+    private void startReader(String peerId, Session session) {
+        Thread.ofVirtual()
+                .name("openmesh-tcp-" + selfId + "-reader-" + peerId)
+                .start(() -> readLoop(peerId, session));
+    }
+
+    private void readLoop(String peerId, Session session) {
+        try {
+            while (running.get() && !session.closed()) {
+                WireMessage message = readFrame(session.in());
+                messageHandler.accept(new Envelope(peerId, message));
+            }
+        } catch (EOFException | SocketTimeoutException e) {
+            // normal disconnect
+        } catch (IOException | ProtocolException e) {
+            if (running.get()) {
+                LOG.log(System.Logger.Level.DEBUG,
+                        "connection to " + peerId + " ended: " + e.getMessage());
+            }
+        } finally {
+            boolean removed = sessions.remove(peerId, session);
+            session.close();
+            if (removed && running.get()) {
+                disconnectHandler.accept(peerId);
+            }
+        }
+    }
+
+    private void closeSession(String nodeId, Session session) {
+        sessions.remove(nodeId, session);
+        session.close();
+    }
+
+    static WireMessage readFrame(DataInputStream in) throws IOException {
+        int length = in.readInt();
+        if (length <= 0 || length > Codec.MAX_BYTES) {
+            throw new ProtocolException("invalid frame length: " + length);
+        }
+        byte[] payload = new byte[length];
+        in.readFully(payload);
+        return Codec.decode(payload);
+    }
+
+    private static void closeQuietly(Socket socket) {
+        try {
+            socket.close();
+        } catch (IOException ignored) {
+            // closing anyway
+        }
+    }
+
+    private record Handshake(String peerId, Session session, boolean owner) {
+    }
+
+    private static final class Session {
+
+        private final Socket socket;
+        private final DataInputStream in;
+        private final DataOutputStream out;
+        private volatile String initiator = "";
+
+        private Session(Socket socket, DataInputStream in, DataOutputStream out) {
+            this.socket = socket;
+            this.in = in;
+            this.out = out;
+        }
+
+        private void initiator(String nodeId) {
+            this.initiator = nodeId;
+        }
+
+        private String initiator() {
+            return initiator;
+        }
+
+        private DataInputStream in() {
+            return in;
+        }
+
+        private synchronized void write(WireMessage message) throws IOException {
+            byte[] payload = Codec.encode(message);
+            out.writeInt(payload.length);
+            out.write(payload);
+            out.flush();
+        }
+
+        private boolean closed() {
+            return socket.isClosed();
+        }
+
+        private void close() {
+            closeQuietly(socket);
+        }
+    }
+}

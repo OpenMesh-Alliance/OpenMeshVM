@@ -1,0 +1,330 @@
+package org.openmesh.vm.runtime;
+
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Objects;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Consumer;
+import org.openmesh.vm.api.Actor;
+import org.openmesh.vm.api.ActorContext;
+import org.openmesh.vm.api.ActorId;
+import org.openmesh.vm.api.ActorState;
+import org.openmesh.vm.api.Message;
+
+/**
+ * One live actor: behavior, off-heap state, mailbox, and the flags that keep it single-threaded.
+ *
+ * <p>Two locks keep the design deadlock-free and still consistent:</p>
+ * <ul>
+ *   <li>{@code mailboxLock} guards mailbox, dedup window, scheduling flags, and the
+ *       {@code processing} flag. Enqueueing never waits for actor code.</li>
+ *   <li>{@code stateLock} guards the off-heap state, version, and replication bookkeeping. It is
+ *       held while behavior runs, so a snapshot can never observe a half-written state.</li>
+ * </ul>
+ *
+ * <p>Locks are never nested: actor A sending to actor B only touches B's mailbox lock, even while
+ * A holds its own state lock. That removes the classic "actors sending to each other" deadlock.</p>
+ */
+final class ActorCell {
+
+    private static final System.Logger LOG = System.getLogger(ActorCell.class.getName());
+    private static final int DEDUP_WINDOW = 256;
+
+    record Snapshot(long version, byte[] state, List<Message> mailbox) {
+    }
+
+    private final ActorId id;
+    private final String type;
+    private final String ownerNode;
+    private final boolean durable;
+    private final Actor behavior;
+    private final ActorState state;
+    private final ActorContext context;
+    private final Consumer<ActorCell> scheduler;
+    private final Runnable disposeAction;
+    private final AtomicBoolean disposed = new AtomicBoolean();
+
+    private final Object mailboxLock = new Object();
+    private final Object stateLock = new Object();
+    private final ArrayDeque<Message> mailbox = new ArrayDeque<>();
+    private final LinkedHashSet<Long> recentMessageIds = new LinkedHashSet<>();
+
+    private long epoch;
+    private long version;
+    private long lastAckedVersion;
+    private String replicaNode;
+    private boolean dirty;
+
+    private boolean scheduled;
+    private boolean processing;
+    private boolean frozen;
+    private boolean closed;
+
+    ActorCell(ActorId id, String type, String ownerNode, long epoch, boolean durable,
+              Actor behavior, ActorState state, ActorContext context,
+              Consumer<ActorCell> scheduler, Runnable disposeAction) {
+        this.id = Objects.requireNonNull(id, "id");
+        this.type = Objects.requireNonNull(type, "type");
+        this.ownerNode = Objects.requireNonNull(ownerNode, "ownerNode");
+        this.epoch = epoch;
+        this.durable = durable;
+        this.behavior = Objects.requireNonNull(behavior, "behavior");
+        this.state = Objects.requireNonNull(state, "state");
+        this.context = Objects.requireNonNull(context, "context");
+        this.scheduler = Objects.requireNonNull(scheduler, "scheduler");
+        this.disposeAction = Objects.requireNonNull(disposeAction, "disposeAction");
+    }
+
+    /** Returns the off-heap block to the allocator exactly once. */
+    void dispose() {
+        if (disposed.compareAndSet(false, true)) {
+            disposeAction.run();
+        }
+    }
+
+    ActorId id() {
+        return id;
+    }
+
+    String type() {
+        return type;
+    }
+
+    String ownerNode() {
+        return ownerNode;
+    }
+
+    boolean durable() {
+        return durable;
+    }
+
+    long epoch() {
+        synchronized (stateLock) {
+            return epoch;
+        }
+    }
+
+    void epoch(long value) {
+        synchronized (stateLock) {
+            epoch = value;
+        }
+    }
+
+    long version() {
+        synchronized (stateLock) {
+            return version;
+        }
+    }
+
+    void restoreVersion(long value) {
+        synchronized (stateLock) {
+            version = value;
+        }
+    }
+
+    long lastAckedVersion() {
+        synchronized (stateLock) {
+            return lastAckedVersion;
+        }
+    }
+
+    void markAcked(long value) {
+        synchronized (stateLock) {
+            lastAckedVersion = Math.max(lastAckedVersion, value);
+        }
+    }
+
+    String replicaNode() {
+        synchronized (stateLock) {
+            return replicaNode;
+        }
+    }
+
+    void replicaNode(String node) {
+        synchronized (stateLock) {
+            replicaNode = node;
+        }
+    }
+
+    boolean isDirty() {
+        synchronized (stateLock) {
+            return dirty;
+        }
+    }
+
+    void clearDirty() {
+        synchronized (stateLock) {
+            dirty = false;
+        }
+    }
+
+    boolean isClosed() {
+        synchronized (mailboxLock) {
+            return closed;
+        }
+    }
+
+    boolean isFrozen() {
+        synchronized (mailboxLock) {
+            return frozen;
+        }
+    }
+
+    /**
+     * Enqueues a message. Returns false when the cell is closed (the sender must not acknowledge
+     * and should retry against the new placement). Duplicates are acknowledged but not enqueued.
+     */
+    boolean offer(Message message) {
+        boolean schedule;
+        synchronized (mailboxLock) {
+            if (closed) {
+                return false;
+            }
+            if (recentMessageIds.contains(message.id())) {
+                return true;
+            }
+            recentMessageIds.add(message.id());
+            if (recentMessageIds.size() > DEDUP_WINDOW) {
+                var iterator = recentMessageIds.iterator();
+                iterator.next();
+                iterator.remove();
+            }
+            mailbox.addLast(message);
+            schedule = !scheduled && !frozen;
+            if (schedule) {
+                scheduled = true;
+            }
+        }
+        if (schedule) {
+            scheduler.accept(this);
+        }
+        return true;
+    }
+
+    /** Runs until the mailbox is empty, the cell is frozen, or the cell is closed. */
+    void process() {
+        while (true) {
+            Message message;
+            synchronized (mailboxLock) {
+                if (closed || frozen || mailbox.isEmpty()) {
+                    scheduled = false;
+                    return;
+                }
+                message = mailbox.pollFirst();
+                processing = true;
+            }
+            try {
+                synchronized (stateLock) {
+                    try {
+                        behavior.onMessage(context, message);
+                    } catch (Exception e) {
+                        LOG.log(System.Logger.Level.ERROR,
+                                "actor " + id + " failed on message " + message.id() + ": " + e);
+                    }
+                    version++;
+                    dirty = true;
+                }
+            } finally {
+                synchronized (mailboxLock) {
+                    processing = false;
+                    mailboxLock.notifyAll();
+                }
+            }
+        }
+    }
+
+    /** Blocks new processing once the in-flight message (if any) has completed. */
+    void freeze() {
+        synchronized (mailboxLock) {
+            frozen = true;
+            while (processing) {
+                try {
+                    mailboxLock.wait(1_000);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new IllegalStateException("interrupted while freezing " + id, e);
+                }
+            }
+        }
+    }
+
+    /** Freezes the actor and atomically takes its state plus every message still queued. */
+    Snapshot freezeAndDrain() {
+        freeze();
+        long snapshotVersion;
+        byte[] snapshotState;
+        synchronized (stateLock) {
+            snapshotVersion = version;
+            snapshotState = state.toByteArray();
+        }
+        List<Message> snapshotMailbox;
+        synchronized (mailboxLock) {
+            snapshotMailbox = new ArrayList<>(mailbox);
+            mailbox.clear();
+        }
+        return new Snapshot(snapshotVersion, snapshotState, snapshotMailbox);
+    }
+
+    /** Returns to normal processing if a move failed before the target took over. */
+    void unfreezeAndSchedule() {
+        boolean schedule;
+        synchronized (mailboxLock) {
+            if (closed) {
+                return;
+            }
+            frozen = false;
+            schedule = !scheduled && !mailbox.isEmpty();
+            if (schedule) {
+                scheduled = true;
+            }
+        }
+        if (schedule) {
+            scheduler.accept(this);
+        }
+    }
+
+    /** Stops accepting messages and returns whatever arrived during the transfer. */
+    List<Message> closeAndDrain() {
+        synchronized (mailboxLock) {
+            closed = true;
+            frozen = true;
+            while (processing) {
+                try {
+                    mailboxLock.wait(1_000);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new IllegalStateException("interrupted while closing " + id, e);
+                }
+            }
+            List<Message> remaining = new ArrayList<>(mailbox);
+            mailbox.clear();
+            return remaining;
+        }
+    }
+
+    Snapshot snapshot() {
+        long snapshotVersion;
+        byte[] snapshotState;
+        synchronized (stateLock) {
+            snapshotVersion = version;
+            snapshotState = state.toByteArray();
+        }
+        List<Message> snapshotMailbox;
+        synchronized (mailboxLock) {
+            snapshotMailbox = new ArrayList<>(mailbox);
+        }
+        return new Snapshot(snapshotVersion, snapshotState, snapshotMailbox);
+    }
+
+    ActorState state() {
+        return state;
+    }
+
+    void restoreState(byte[] bytes) {
+        synchronized (stateLock) {
+            state.replaceWith(bytes);
+        }
+    }
+}

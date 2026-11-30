@@ -1,0 +1,311 @@
+package org.openmesh.vm.transport;
+
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
+import org.openmesh.vm.api.ActorId;
+import org.openmesh.vm.api.Message;
+
+/**
+ * Hand-written binary codec for {@link WireMessage}.
+ *
+ * <p>One message is one flat payload; framing (the length prefix) belongs to the transport. The
+ * format is intentionally explicit and versioned by an outer protocol version in the future.
+ * Unknown type bytes are rejected instead of silently skipped.</p>
+ */
+public final class Codec {
+
+    public static final int MAX_BYTES = 16 * 1024 * 1024;
+
+    private static final int HELLO = 1;
+    private static final int HEARTBEAT = 2;
+    private static final int LEAVE = 3;
+    private static final int PLACEMENT = 4;
+    private static final int TELL = 5;
+    private static final int TELL_ACK = 6;
+    private static final int STATE_SYNC = 7;
+    private static final int STATE_ACK = 8;
+    private static final int TRANSFER = 9;
+    private static final int TRANSFER_ACK = 10;
+    private static final int MAILBOX_PUSH = 11;
+    private static final int MOVE = 12;
+    private static final int MOVE_REPLY = 13;
+    private static final int QUERY = 14;
+    private static final int QUERY_REPLY = 15;
+    private static final int FLUSH = 16;
+    private static final int FLUSH_REPLY = 17;
+
+    private Codec() {
+    }
+
+    public static byte[] encode(WireMessage message) {
+        try {
+            ByteArrayOutputStream bytes = new ByteArrayOutputStream(256);
+            try (DataOutputStream out = new DataOutputStream(bytes)) {
+                switch (message) {
+                    case WireMessage.Hello hello -> {
+                        out.writeByte(HELLO);
+                        writeString(out, hello.nodeId());
+                    }
+                    case WireMessage.Heartbeat heartbeat -> {
+                        out.writeByte(HEARTBEAT);
+                        writeString(out, heartbeat.nodeId());
+                        out.writeLong(heartbeat.incarnation());
+                    }
+                    case WireMessage.Leave leave -> {
+                        out.writeByte(LEAVE);
+                        writeString(out, leave.nodeId());
+                    }
+                    case WireMessage.Placement placement -> {
+                        out.writeByte(PLACEMENT);
+                        writeString(out, placement.actor().value());
+                        writeString(out, placement.nodeId());
+                        out.writeLong(placement.epoch());
+                        out.writeBoolean(placement.durable());
+                        writeString(out, placement.type());
+                    }
+                    case WireMessage.Tell tell -> {
+                        out.writeByte(TELL);
+                        writeString(out, tell.actor().value());
+                        out.writeLong(tell.messageId());
+                        writeBytes(out, tell.payload());
+                    }
+                    case WireMessage.TellAck ack -> {
+                        out.writeByte(TELL_ACK);
+                        writeString(out, ack.actor().value());
+                        out.writeLong(ack.messageId());
+                    }
+                    case WireMessage.StateSync sync -> {
+                        out.writeByte(STATE_SYNC);
+                        writeString(out, sync.actor().value());
+                        writeString(out, sync.ownerNode());
+                        out.writeLong(sync.epoch());
+                        out.writeBoolean(sync.durable());
+                        writeString(out, sync.type());
+                        out.writeLong(sync.version());
+                        writeBytes(out, sync.state());
+                        writeMailbox(out, sync.mailbox());
+                    }
+                    case WireMessage.StateAck ack -> {
+                        out.writeByte(STATE_ACK);
+                        writeString(out, ack.actor().value());
+                        out.writeLong(ack.version());
+                    }
+                    case WireMessage.Transfer transfer -> {
+                        out.writeByte(TRANSFER);
+                        writeString(out, transfer.actor().value());
+                        out.writeLong(transfer.epoch());
+                        out.writeBoolean(transfer.durable());
+                        writeString(out, transfer.type());
+                        out.writeLong(transfer.version());
+                        writeBytes(out, transfer.state());
+                        writeMailbox(out, transfer.mailbox());
+                    }
+                    case WireMessage.TransferAck ack -> {
+                        out.writeByte(TRANSFER_ACK);
+                        writeString(out, ack.actor().value());
+                        out.writeLong(ack.epoch());
+                    }
+                    case WireMessage.MailboxPush push -> {
+                        out.writeByte(MAILBOX_PUSH);
+                        writeString(out, push.actor().value());
+                        writeMailbox(out, push.mailbox());
+                    }
+                    case WireMessage.Move move -> {
+                        out.writeByte(MOVE);
+                        writeString(out, move.actor().value());
+                        writeString(out, move.targetNode());
+                        out.writeLong(move.requestId());
+                    }
+                    case WireMessage.MoveReply reply -> {
+                        out.writeByte(MOVE_REPLY);
+                        out.writeLong(reply.requestId());
+                        out.writeBoolean(reply.ok());
+                        writeString(out, reply.error());
+                    }
+                    case WireMessage.Query query -> {
+                        out.writeByte(QUERY);
+                        writeString(out, query.actor().value());
+                        out.writeLong(query.requestId());
+                    }
+                    case WireMessage.QueryReply reply -> {
+                        out.writeByte(QUERY_REPLY);
+                        out.writeLong(reply.requestId());
+                        out.writeBoolean(reply.found());
+                        writeString(out, reply.actor().value());
+                        writeString(out, reply.ownerNode());
+                        out.writeLong(reply.version());
+                        writeBytes(out, reply.state());
+                        out.writeInt(reply.mailboxSize());
+                    }
+                    case WireMessage.Flush flush -> {
+                        out.writeByte(FLUSH);
+                        writeString(out, flush.actor().value());
+                        out.writeLong(flush.requestId());
+                    }
+                    case WireMessage.FlushReply reply -> {
+                        out.writeByte(FLUSH_REPLY);
+                        out.writeLong(reply.requestId());
+                        out.writeBoolean(reply.ok());
+                        out.writeLong(reply.version());
+                        writeString(out, reply.error());
+                    }
+                }
+            }
+            return bytes.toByteArray();
+        } catch (IOException e) {
+            throw new ProtocolException("failed to encode message", e);
+        }
+    }
+
+    public static WireMessage decode(byte[] payload) {
+        try (DataInputStream in = new DataInputStream(new ByteArrayInputStream(payload))) {
+            int type = in.readUnsignedByte();
+            WireMessage message = switch (type) {
+                case HELLO -> new WireMessage.Hello(readString(in));
+                case HEARTBEAT -> new WireMessage.Heartbeat(readString(in), in.readLong());
+                case LEAVE -> new WireMessage.Leave(readString(in));
+                case PLACEMENT -> new WireMessage.Placement(
+                        ActorId.of(readString(in)),
+                        readString(in),
+                        in.readLong(),
+                        in.readBoolean(),
+                        readString(in));
+                case TELL -> new WireMessage.Tell(
+                        ActorId.of(readString(in)),
+                        in.readLong(),
+                        readBytes(in));
+                case TELL_ACK -> new WireMessage.TellAck(
+                        ActorId.of(readString(in)),
+                        in.readLong());
+                case STATE_SYNC -> new WireMessage.StateSync(
+                        ActorId.of(readString(in)),
+                        readString(in),
+                        in.readLong(),
+                        in.readBoolean(),
+                        readString(in),
+                        in.readLong(),
+                        readBytes(in),
+                        readMailbox(in));
+                case STATE_ACK -> new WireMessage.StateAck(
+                        ActorId.of(readString(in)),
+                        in.readLong());
+                case TRANSFER -> new WireMessage.Transfer(
+                        ActorId.of(readString(in)),
+                        in.readLong(),
+                        in.readBoolean(),
+                        readString(in),
+                        in.readLong(),
+                        readBytes(in),
+                        readMailbox(in));
+                case TRANSFER_ACK -> new WireMessage.TransferAck(
+                        ActorId.of(readString(in)),
+                        in.readLong());
+                case MAILBOX_PUSH -> new WireMessage.MailboxPush(
+                        ActorId.of(readString(in)),
+                        readMailbox(in));
+                case MOVE -> new WireMessage.Move(
+                        ActorId.of(readString(in)),
+                        readString(in),
+                        in.readLong());
+                case MOVE_REPLY -> new WireMessage.MoveReply(
+                        in.readLong(),
+                        in.readBoolean(),
+                        readString(in));
+                case QUERY -> new WireMessage.Query(
+                        ActorId.of(readString(in)),
+                        in.readLong());
+                case QUERY_REPLY -> new WireMessage.QueryReply(
+                        in.readLong(),
+                        in.readBoolean(),
+                        ActorId.of(readString(in)),
+                        readString(in),
+                        in.readLong(),
+                        readBytes(in),
+                        in.readInt());
+                case FLUSH -> new WireMessage.Flush(
+                        ActorId.of(readString(in)),
+                        in.readLong());
+                case FLUSH_REPLY -> new WireMessage.FlushReply(
+                        in.readLong(),
+                        in.readBoolean(),
+                        in.readLong(),
+                        readString(in));
+                default -> throw new ProtocolException("unknown message type: " + type);
+            };
+            if (in.available() > 0) {
+                throw new ProtocolException("trailing bytes after message type " + type);
+            }
+            return message;
+        } catch (IOException e) {
+            throw new ProtocolException("failed to decode message", e);
+        } catch (IllegalArgumentException e) {
+            throw new ProtocolException("invalid actor id in message", e);
+        }
+    }
+
+    private static void writeString(DataOutputStream out, String value) throws IOException {
+        String safe = value == null ? "" : value;
+        byte[] bytes = safe.getBytes(StandardCharsets.UTF_8);
+        if (bytes.length > MAX_BYTES) {
+            throw new ProtocolException("string exceeds maximum length");
+        }
+        out.writeInt(bytes.length);
+        out.write(bytes);
+    }
+
+    private static String readString(DataInputStream in) throws IOException {
+        int length = in.readInt();
+        checkLength(length, in.available());
+        byte[] bytes = new byte[length];
+        in.readFully(bytes);
+        return new String(bytes, StandardCharsets.UTF_8);
+    }
+
+    private static void writeBytes(DataOutputStream out, byte[] value) throws IOException {
+        if (value.length > MAX_BYTES) {
+            throw new ProtocolException("byte array exceeds maximum length");
+        }
+        out.writeInt(value.length);
+        out.write(value);
+    }
+
+    private static byte[] readBytes(DataInputStream in) throws IOException {
+        int length = in.readInt();
+        checkLength(length, in.available());
+        byte[] bytes = new byte[length];
+        in.readFully(bytes);
+        return bytes;
+    }
+
+    private static void writeMailbox(DataOutputStream out, List<Message> mailbox) throws IOException {
+        out.writeInt(mailbox.size());
+        for (Message message : mailbox) {
+            out.writeLong(message.id());
+            writeBytes(out, message.payload());
+        }
+    }
+
+    private static List<Message> readMailbox(DataInputStream in) throws IOException {
+        int count = in.readInt();
+        if (count < 0 || count > 1_000_000) {
+            throw new ProtocolException("invalid mailbox size: " + count);
+        }
+        List<Message> mailbox = new ArrayList<>(count);
+        for (int i = 0; i < count; i++) {
+            mailbox.add(new Message(in.readLong(), readBytes(in)));
+        }
+        return mailbox;
+    }
+
+    private static void checkLength(int length, int available) {
+        if (length < 0 || length > MAX_BYTES || length > available) {
+            throw new ProtocolException("invalid length: " + length + " (available " + available + ")");
+        }
+    }
+}
