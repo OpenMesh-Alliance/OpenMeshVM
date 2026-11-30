@@ -48,6 +48,7 @@ public final class OpenMeshNode implements AutoCloseable {
     private final Duration heartbeatInterval;
     private final Duration failureTimeout;
     private final Duration replicationInterval;
+    private final Duration retryInterval;
     private final Duration callTimeout;
     private final int maxMailboxSize;
     private final int maxReplicas;
@@ -83,6 +84,7 @@ public final class OpenMeshNode implements AutoCloseable {
         this.heartbeatInterval = builder.heartbeatInterval;
         this.failureTimeout = builder.failureTimeout;
         this.replicationInterval = builder.replicationInterval;
+        this.retryInterval = builder.retryInterval;
         this.callTimeout = builder.callTimeout;
         this.maxMailboxSize = builder.maxMailboxSize;
         this.maxReplicas = builder.maxReplicas;
@@ -148,7 +150,7 @@ public final class OpenMeshNode implements AutoCloseable {
                     replicationInterval.toMillis(), replicationInterval.toMillis(),
                     TimeUnit.MILLISECONDS);
             timer.scheduleAtFixedRate(() -> safeTick("tell-retry", this::retryTells),
-                    100, 100, TimeUnit.MILLISECONDS);
+                    retryInterval.toMillis(), retryInterval.toMillis(), TimeUnit.MILLISECONDS);
             started = true;
         } catch (RuntimeException failure) {
             // A partially started node must not keep the port bound or accept API calls.
@@ -316,6 +318,14 @@ public final class OpenMeshNode implements AutoCloseable {
 
     int directorySize() {
         return directory.size();
+    }
+
+    Duration retryInterval() {
+        return retryInterval;
+    }
+
+    Duration callTimeout() {
+        return callTimeout;
     }
 
     public Set<String> peerIds() {
@@ -896,6 +906,10 @@ public final class OpenMeshNode implements AutoCloseable {
         // A closed socket is not a dead node. The heartbeat timeout decides that, so a
         // reconnect stays healthy instead of permanently removing a live peer.
         LOG.log(System.Logger.Level.DEBUG, "connection to " + peer + " closed");
+        if (!dead.contains(peer) && !closed) {
+            // Kick the outbound queue so it reconnects now instead of at the next tick.
+            send(peer, new WireMessage.Heartbeat(selfId, incarnation));
+        }
     }
 
     private void markDead(String peer) {
@@ -1201,7 +1215,8 @@ public final class OpenMeshNode implements AutoCloseable {
         private Duration heartbeatInterval = Duration.ofMillis(200);
         private Duration failureTimeout = Duration.ofMillis(1500);
         private Duration replicationInterval = Duration.ofMillis(50);
-        private Duration callTimeout = Duration.ofSeconds(10);
+        private Duration retryInterval = Duration.ofMillis(200);
+        private Duration callTimeout = Duration.ofSeconds(5);
 
         private Builder(String nodeId, int port) {
             if (nodeId == null || nodeId.isBlank()) {
@@ -1268,6 +1283,11 @@ public final class OpenMeshNode implements AutoCloseable {
 
         public Builder replicationInterval(Duration interval) {
             this.replicationInterval = requirePositive(interval, "replicationInterval");
+            return this;
+        }
+
+        public Builder retryInterval(Duration interval) {
+            this.retryInterval = requirePositive(interval, "retryInterval");
             return this;
         }
 
