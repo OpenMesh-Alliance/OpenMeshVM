@@ -153,10 +153,12 @@ public final class OffHeapBlock {
 
     private void checkRange(int offset, int length) {
         assertUsable();
-        if (offset < 0 || length < 0 || offset + length > buffer.capacity()) {
+        int capacity = buffer.capacity();
+        // Subtract instead of adding: offset + length can overflow int and pass the check.
+        if (offset < 0 || length < 0 || offset > capacity || length > capacity - offset) {
             throw new IndexOutOfBoundsException(
-                    "range [" + offset + ", " + (offset + length) + ") outside [0, "
-                            + buffer.capacity() + ")");
+                    "range [" + offset + ", " + ((long) offset + length) + ") outside [0, "
+                            + capacity + ")");
         }
     }
 

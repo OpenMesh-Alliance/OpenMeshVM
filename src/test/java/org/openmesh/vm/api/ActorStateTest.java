@@ -74,6 +74,14 @@ class ActorStateTest {
     }
 
     @Test
+    void rejectsRangesThatWouldOverflowInt() {
+        assertThrows(IndexOutOfBoundsException.class,
+                () -> state.readBytes(1, Integer.MAX_VALUE));
+        assertThrows(IndexOutOfBoundsException.class,
+                () -> state.readBytes(Integer.MAX_VALUE, 1));
+    }
+
+    @Test
     void clearZeroesEverything() {
         state.writeLong(0, 99);
         state.clear();
