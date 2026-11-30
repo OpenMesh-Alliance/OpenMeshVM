@@ -35,6 +35,9 @@ final class ActorCell {
     record Snapshot(long version, long mailboxVersion, byte[] state, List<Message> mailbox) {
     }
 
+    record StateView(long version, byte[] state, int mailboxSize) {
+    }
+
     private final ActorId id;
     private final String type;
     private final String ownerNode;
@@ -400,6 +403,17 @@ final class ActorCell {
         }
         return new Snapshot(snapshotVersion, snapshotMailboxVersion, snapshotState,
                 snapshotMailbox);
+    }
+
+    /** State-only view for queries; does not copy the mailbox. */
+    StateView stateView() {
+        long viewVersion;
+        byte[] viewState;
+        synchronized (stateLock) {
+            viewVersion = version;
+            viewState = state.toByteArray();
+        }
+        return new StateView(viewVersion, viewState, mailboxDepth);
     }
 
     ActorState state() {
