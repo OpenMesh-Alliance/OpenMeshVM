@@ -882,6 +882,17 @@ public final class OpenMeshNode implements AutoCloseable {
                             + allocator.blockSize());
             return;
         }
+        long currentEpoch = directory.get(transfer.actor()).map(Placement::epoch).orElse(0L);
+        ActorCell currentCell = cells.get(transfer.actor());
+        if (currentCell != null) {
+            currentEpoch = Math.max(currentEpoch, currentCell.epoch());
+        }
+        if (transfer.epoch() <= currentEpoch) {
+            LOG.log(System.Logger.Level.WARNING,
+                    "[" + selfId + "] rejecting stale transfer of " + transfer.actor()
+                            + " epoch " + transfer.epoch() + " (current " + currentEpoch + ")");
+            return;
+        }
         ActorCell cell = null;
         try {
             cell = newCell(transfer.actor(), transfer.type(), selfId, transfer.epoch(),
