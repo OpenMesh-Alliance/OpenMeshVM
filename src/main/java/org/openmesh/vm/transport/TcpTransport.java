@@ -283,7 +283,13 @@ public final class TcpTransport implements Transport {
             }
         } catch (EOFException | SocketTimeoutException e) {
             // normal disconnect
-        } catch (IOException | ProtocolException e) {
+        } catch (ProtocolException e) {
+            if (running.get()) {
+                LOG.log(System.Logger.Level.WARNING,
+                        "protocol error from " + peerId + "; closing the session: "
+                                + e.getMessage());
+            }
+        } catch (IOException e) {
             if (running.get()) {
                 LOG.log(System.Logger.Level.DEBUG,
                         "connection to " + peerId + " ended: " + e.getMessage());

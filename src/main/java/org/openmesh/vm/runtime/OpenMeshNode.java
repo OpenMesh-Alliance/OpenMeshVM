@@ -408,7 +408,9 @@ public final class OpenMeshNode implements AutoCloseable {
     private void routeTell(ActorId actor, Message message) {
         Placement placement = directory.get(actor).orElse(null);
         if (placement == null) {
-            LOG.log(System.Logger.Level.DEBUG, "dropping message to unknown actor " + actor);
+            LOG.log(System.Logger.Level.WARNING,
+                    "dropping message " + message.id() + " from " + message.sender()
+                            + " to unknown actor " + actor);
             return;
         }
         if (placement.nodeId().equals(selfId)) {
@@ -440,6 +442,10 @@ public final class OpenMeshNode implements AutoCloseable {
             PendingTell pending = entry.getValue();
             if (now > pending.deadline) {
                 pendingTells.remove(entry.getKey());
+                LOG.log(System.Logger.Level.WARNING,
+                        "dropping undelivered tell " + pending.message.id() + " from "
+                                + pending.message.sender() + " to " + pending.actor
+                                + ": retry deadline expired");
                 continue;
             }
             Placement placement = directory.get(pending.actor).orElse(null);
@@ -651,6 +657,11 @@ public final class OpenMeshNode implements AutoCloseable {
                         sync.epoch(), sync.durable(), sync.type(), sync.version(), sync.state(),
                         mailbox));
             }
+        } else if (effective != null) {
+            LOG.log(System.Logger.Level.WARNING,
+                    "discarding sync for " + sync.actor() + " from " + sync.ownerNode()
+                            + " epoch " + sync.epoch() + "; current owner is "
+                            + effective.nodeId() + " epoch " + effective.epoch());
         }
         send(from, new WireMessage.StateAck(sync.actor(), sync.version()));
     }
@@ -975,7 +986,8 @@ public final class OpenMeshNode implements AutoCloseable {
         try {
             actorExecutor.execute(cell::process);
         } catch (RejectedExecutionException e) {
-            LOG.log(System.Logger.Level.DEBUG, "executor rejected actor " + cell.id());
+            LOG.log(System.Logger.Level.WARNING,
+                    "executor rejected actor " + cell.id() + "; its messages will not run");
         }
     }
 
@@ -1033,8 +1045,10 @@ public final class OpenMeshNode implements AutoCloseable {
             transport.send(nodeId, message);
             return true;
         } catch (RuntimeException e) {
-            LOG.log(System.Logger.Level.DEBUG,
-                    "send to " + nodeId + " failed: " + e.getMessage());
+            System.Logger.Level level = message instanceof WireMessage.Heartbeat
+                    ? System.Logger.Level.DEBUG : System.Logger.Level.WARNING;
+            LOG.log(level, "send of " + message.getClass().getSimpleName() + " to " + nodeId
+                    + " failed: " + e.getMessage());
             return false;
         }
     }

@@ -258,7 +258,8 @@ final class ActorCell {
                         behavior.onMessage(context, message);
                     } catch (Exception e) {
                         LOG.log(System.Logger.Level.ERROR,
-                                "actor " + id + " failed on message " + message.id() + ": " + e);
+                                "actor " + id + " failed on message " + message.id()
+                                        + " from " + message.sender(), e);
                     }
                     version++;
                     dirty = true;
