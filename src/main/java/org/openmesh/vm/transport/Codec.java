@@ -41,13 +41,48 @@ public final class Codec {
     private static final int FLUSH_REPLY = 17;
     private static final int MAILBOX_PUSH_ACK = 18;
 
+    private static final ThreadLocal<Encoder> ENCODERS = ThreadLocal.withInitial(Encoder::new);
+    private static final ThreadLocal<Decoder> DECODERS = ThreadLocal.withInitial(Decoder::new);
+
     private Codec() {
+    }
+
+    private static final class Encoder {
+        private final ByteArrayOutputStream bytes = new ByteArrayOutputStream(256);
+        private final DataOutputStream out = new DataOutputStream(bytes);
+
+        private void reset() {
+            bytes.reset();
+        }
+    }
+
+    private static final class ResettableInput extends ByteArrayInputStream {
+        private ResettableInput() {
+            super(new byte[0]);
+        }
+
+        private void reset(byte[] data) {
+            this.buf = data;
+            this.pos = 0;
+            this.count = data.length;
+        }
+    }
+
+    private static final class Decoder {
+        private final ResettableInput bytes = new ResettableInput();
+        private final DataInputStream in = new DataInputStream(bytes);
+
+        private void reset(byte[] payload) {
+            bytes.reset(payload);
+        }
     }
 
     public static byte[] encode(WireMessage message) {
         try {
-            ByteArrayOutputStream bytes = new ByteArrayOutputStream(256);
-            try (DataOutputStream out = new DataOutputStream(bytes)) {
+            Encoder encoder = ENCODERS.get();
+            encoder.reset();
+            DataOutputStream out = encoder.out;
+            {
                 switch (message) {
                     case WireMessage.Hello hello -> {
                         out.writeByte(HELLO);
@@ -168,14 +203,18 @@ public final class Codec {
                             "cannot encode unknown message type " + unknown.type());
                 }
             }
-            return bytes.toByteArray();
+            out.flush();
+            return encoder.bytes.toByteArray();
         } catch (IOException e) {
             throw new ProtocolException("failed to encode message", e);
         }
     }
 
     public static WireMessage decode(byte[] payload) {
-        try (DataInputStream in = new DataInputStream(new ByteArrayInputStream(payload))) {
+        Decoder decoder = DECODERS.get();
+        decoder.reset(payload);
+        DataInputStream in = decoder.in;
+        try {
             int type = in.readUnsignedByte();
             WireMessage message = switch (type) {
                 case HELLO -> new WireMessage.Hello(readString(in));
@@ -305,7 +344,7 @@ public final class Codec {
         for (Message message : mailbox) {
             out.writeLong(message.id());
             writeString(out, message.sender());
-            writeBytes(out, message.payload());
+            writeBytes(out, message.payloadDirect());
         }
     }
 

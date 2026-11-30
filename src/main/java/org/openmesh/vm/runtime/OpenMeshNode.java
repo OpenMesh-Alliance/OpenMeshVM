@@ -15,6 +15,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
@@ -167,6 +168,12 @@ public final class OpenMeshNode implements AutoCloseable {
         } catch (Throwable failure) {
             LOG.log(System.Logger.Level.ERROR,
                     name + " tick failed but will run again: " + failure, failure);
+        }
+    }
+
+    private static void cancel(ScheduledFuture<?> future) {
+        if (future != null) {
+            future.cancel(false);
         }
     }
 
@@ -419,12 +426,13 @@ public final class OpenMeshNode implements AutoCloseable {
         ActorCell.Snapshot snapshot = cell.freezeAndDrain();
         MoveContext context = new MoveContext(cell, targetNode, newEpoch, snapshot);
         moves.put(actor, context);
-        timer.schedule(() -> failMove(actor, "move timed out"),
+        context.timeout = timer.schedule(() -> failMove(actor, "move timed out"),
                 callTimeout.toMillis(), TimeUnit.MILLISECONDS);
         boolean sent = send(targetNode, new WireMessage.Transfer(actor, newEpoch, cell.durable(),
                 cell.type(), snapshot.version(), snapshot.state(), snapshot.mailbox()));
         if (!sent) {
             if (moves.remove(actor) != null) {
+                cancel(context.timeout);
                 cell.restoreMailbox(snapshot.mailbox());
                 cell.unfreezeAndSchedule();
             }
@@ -439,6 +447,7 @@ public final class OpenMeshNode implements AutoCloseable {
         if (context == null) {
             return;
         }
+        cancel(context.timeout);
         context.cell.restoreMailbox(context.snapshot.mailbox());
         context.cell.unfreezeAndSchedule();
         context.done.completeExceptionally(new IllegalStateException(reason));
@@ -780,6 +789,7 @@ public final class OpenMeshNode implements AutoCloseable {
                 FlushWaiter waiter = iterator.next();
                 if (waiter.version <= ack.version()) {
                     iterator.remove();
+                    cancel(waiter.timeout);
                     if (waiter.replyTo != null) {
                         send(waiter.replyTo, new WireMessage.FlushReply(waiter.requestId, true,
                                 ack.version(), ""));
@@ -848,6 +858,7 @@ public final class OpenMeshNode implements AutoCloseable {
         if (context == null) {
             return;
         }
+        cancel(context.timeout);
         List<Message> remaining = context.cell.closeAndDrain();
         cells.remove(ack.actor(), context.cell);
         context.cell.dispose();
@@ -996,6 +1007,7 @@ public final class OpenMeshNode implements AutoCloseable {
         }
         synchronized (waiters) {
             for (FlushWaiter waiter : waiters) {
+                cancel(waiter.timeout);
                 if (waiter.replyTo != null) {
                     send(waiter.replyTo,
                             new WireMessage.FlushReply(waiter.requestId, false, 0, reason));
@@ -1119,8 +1131,8 @@ public final class OpenMeshNode implements AutoCloseable {
 
     private ActorCell newCell(ActorId id, String type, String ownerNode, long epoch,
                               boolean durable, Supplier<Actor> factory, OffHeapBlock block) {
+        // The allocator zeroes every block on allocation/reuse; do not zero it a second time.
         ActorState state = new ActorState(block);
-        state.clear();
         ActorContext context = new ActorContext(id, ownerNode, state, this::tell);
         return new ActorCell(id, type, ownerNode, epoch, durable, factory.get(), state, context,
                 maxMailboxSize, this::schedule, () -> allocator.free(block));
@@ -1151,7 +1163,7 @@ public final class OpenMeshNode implements AutoCloseable {
         synchronized (waiters) {
             waiters.add(waiter);
         }
-        timer.schedule(() -> {
+        waiter.timeout = timer.schedule(() -> {
             boolean removed;
             synchronized (waiters) {
                 removed = waiters.remove(waiter);
@@ -1182,6 +1194,7 @@ public final class OpenMeshNode implements AutoCloseable {
                 flushWaiters.remove(actor);
             }
         }
+        cancel(waiter.timeout);
     }
 
     private boolean send(String nodeId, WireMessage message) {
@@ -1269,6 +1282,7 @@ public final class OpenMeshNode implements AutoCloseable {
         private final long newEpoch;
         private final ActorCell.Snapshot snapshot;
         private final CompletableFuture<Void> done = new CompletableFuture<>();
+        private volatile ScheduledFuture<?> timeout;
 
         private MoveContext(ActorCell cell, String targetNode, long newEpoch,
                             ActorCell.Snapshot snapshot) {
@@ -1284,8 +1298,22 @@ public final class OpenMeshNode implements AutoCloseable {
                                long deadline) {
     }
 
-    private record FlushWaiter(long version, String replyTo, long requestId,
-                               CompletableFuture<Long> future, long createdAt) {
+    private static final class FlushWaiter {
+        private final long version;
+        private final String replyTo;
+        private final long requestId;
+        private final CompletableFuture<Long> future;
+        private final long createdAt;
+        private volatile ScheduledFuture<?> timeout;
+
+        private FlushWaiter(long version, String replyTo, long requestId,
+                            CompletableFuture<Long> future, long createdAt) {
+            this.version = version;
+            this.replyTo = replyTo;
+            this.requestId = requestId;
+            this.future = future;
+            this.createdAt = createdAt;
+        }
     }
 
     public static final class Builder {

@@ -35,6 +35,14 @@ public final class Message {
         return payload.clone();
     }
 
+    /**
+     * Internal fast path for the codec. The returned array must not be mutated or retained
+     * outside the immediate serialization call.
+     */
+    public byte[] payloadDirect() {
+        return payload;
+    }
+
     public int size() {
         return payload.length;
     }
