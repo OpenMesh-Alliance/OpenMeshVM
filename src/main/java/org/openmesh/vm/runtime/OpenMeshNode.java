@@ -220,6 +220,10 @@ public final class OpenMeshNode implements AutoCloseable {
             cell.replicaNode(replica);
             if (replica != null) {
                 sendSync(cell);
+            } else {
+                LOG.log(System.Logger.Level.WARNING,
+                        "[" + selfId + "] durable actor " + id
+                                + " has no replica; it is not protected by failover");
             }
         }
         return id;
@@ -262,7 +266,12 @@ public final class OpenMeshNode implements AutoCloseable {
                 queryReply.state(), queryReply.mailboxSize());
     }
 
-    /** Forces replication and returns the acknowledged version using the default timeout. */
+    /**
+     * Forces replication and returns the acknowledged version using the default timeout.
+     *
+     * <p>For a volatile actor, or a durable actor with no replica, this returns the current
+     * version immediately. That is not a durability guarantee.</p>
+     */
     public long flush(ActorId actor) {
         return flush(actor, callTimeout);
     }
@@ -509,7 +518,13 @@ public final class OpenMeshNode implements AutoCloseable {
             throw new IllegalStateException("actor is not on this node: " + actor);
         }
         long version = cell.version();
-        if (!cell.durable() || cell.replicaNode() == null) {
+        if (!cell.durable()) {
+            return version;
+        }
+        if (cell.replicaNode() == null) {
+            LOG.log(System.Logger.Level.WARNING,
+                    "[" + selfId + "] flush of durable actor " + actor
+                            + " returned without a replica; this is not a durability guarantee");
             return version;
         }
         if (cell.lastAckedVersion() >= version) {
