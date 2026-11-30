@@ -66,6 +66,7 @@ final class ActorCell {
     private boolean processing;
     private boolean frozen;
     private boolean closed;
+    private final AtomicBoolean syncScheduled = new AtomicBoolean();
 
     ActorCell(ActorId id, String type, String ownerNode, long epoch, boolean durable,
               Actor behavior, ActorState state, ActorContext context, int maxMailboxSize,
@@ -144,6 +145,14 @@ final class ActorCell {
 
     int mailboxDepth() {
         return mailboxDepth;
+    }
+
+    boolean beginSync() {
+        return syncScheduled.compareAndSet(false, true);
+    }
+
+    void endSync() {
+        syncScheduled.set(false);
     }
 
     long mailboxVersion() {

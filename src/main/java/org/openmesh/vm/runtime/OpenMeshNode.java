@@ -624,9 +624,16 @@ public final class OpenMeshNode implements AutoCloseable {
     private void replicatorTick() {
         for (ActorCell cell : cells.values()) {
             if (cell.durable() && cell.replicaNode() != null
-                    && (cell.isDirty() || cell.hasUnsyncedMailbox())) {
+                    && (cell.isDirty() || cell.hasUnsyncedMailbox())
+                    && cell.beginSync()) {
                 cell.clearDirty();
-                sendSync(cell);
+                actorExecutor.execute(() -> {
+                    try {
+                        sendSync(cell);
+                    } finally {
+                        cell.endSync();
+                    }
+                });
             }
         }
     }
