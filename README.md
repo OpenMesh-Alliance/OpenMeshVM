@@ -1,5 +1,7 @@
 # OpenMeshVM
 
+[![CI](https://github.com/OpenMesh-Alliance/OpenMeshVM/actions/workflows/ci.yml/badge.svg)](https://github.com/OpenMesh-Alliance/OpenMeshVM/actions/workflows/ci.yml)
+
 A distributed actor runtime for Java. Actors keep their state in **off-heap bytes**, can **move between nodes**, and survive the abrupt death of their node through a **replica** on another node.
 
 > Status: **v0 / incubating**. The mechanics work and are tested, including a real `kill -9` failover between two JVMs. It is not production-ready: there is no quorum, no disk persistence, and replication is asynchronous.
