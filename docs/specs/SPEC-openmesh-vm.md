@@ -66,10 +66,11 @@ The first user is the author. The product target is a platform third parties bui
 
 ### 2.5 Delivery
 
-- `tell` is fire-and-forget from the caller's perspective. The runtime guarantees **at-least-once** delivery to the actor's mailbox across node failures by sender-side retry:
-  - Every cross-node `TELL` carries a message id; the receiver acknowledges after enqueueing.
+- `tell` is fire-and-forget from the caller's perspective. The runtime retries **while an owner is reachable**:
+  - Every cross-node `TELL` carries a message id and its sender; the receiver acknowledges after enqueueing.
   - The sender retries unacknowledged messages (default every 200 ms, timeout 5 s), re-resolving the owner each time.
-  - The receiver deduplicates best effort by message id. Duplicates are allowed by the contract.
+  - The receiver deduplicates best effort by `(sender, messageId)`. Duplicates are allowed by the contract.
+- The mailbox is replicated asynchronously with the owner's state. A message acknowledged by an owner that dies before its mailbox reaches a replica can be lost. `flush` is a **state** barrier, not a mailbox barrier; it does not drain or sync the mailbox.
 - Local `tell` enqueues directly and does not retry.
 - Messages sent to an unknown actor are dropped after resolution fails; callers can use `query`/`flush` to observe state.
 
