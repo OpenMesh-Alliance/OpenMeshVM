@@ -3,7 +3,7 @@ id: BUG-018
 title: "Resolve the freeze-versus-mailbox-bound contradiction"
 category: bug
 severity: medium
-status: open
+status: fixed
 labels: [migration, mailbox, contract]
 files:
   - "docs/specs/SPEC-openmesh-vm.md:64"
@@ -43,4 +43,6 @@ The cell returns false and the caller drops the local message; remote sends are 
 
 ## Fix
 
-<!-- Filled in the same commit as the fix. -->
+The contract now matches the implementation: during a freeze, messages are enqueued until the configured mailbox bound is reached; then the message is rejected and the existing rate-limited `WARN` is emitted, exactly like a running actor. This was documented in SPEC §2.4 and the README limitations.
+
+Verification: `.\mvnw.cmd test` (73 tests, 0 failures); `MailboxBoundTest` pins the rejection behavior.
