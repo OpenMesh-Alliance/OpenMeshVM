@@ -90,7 +90,7 @@ node.flush(counter);          // barrier: replica acknowledged this version
 node.move(counter, "b");      // byte-identical migration
 ```
 
-`tell` is asynchronous. `queryState` may observe the actor before the message was processed, so poll the state or implement a request/reply protocol on top of actors. `flush` is a state barrier, not a mailbox barrier: a message the owner acknowledged can still be lost if the owner dies before the mailbox is replicated.
+`tell` is asynchronous. `queryState` may observe the actor before the message was processed, so poll the state or implement a request/reply protocol on top of actors. `flush` forces a state snapshot including the currently unsynced mailbox, but does not drain pending messages: a message the owner acknowledged can still be lost if the owner dies before the mailbox is replicated.
 
 Behaviors must be stateless. The following is correct:
 

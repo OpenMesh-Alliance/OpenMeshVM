@@ -742,6 +742,10 @@ public final class OpenMeshNode implements AutoCloseable {
             }
             return;
         }
+        if (message instanceof WireMessage.Leave leave) {
+            onLeave(from, leave);
+            return;
+        }
         if (message instanceof WireMessage.Hello hello) {
             LOG.log(System.Logger.Level.DEBUG,
                     "unexpected HELLO after handshake from " + hello.nodeId());
@@ -759,7 +763,8 @@ public final class OpenMeshNode implements AutoCloseable {
     private void handleMessage(String from, WireMessage message) {
         try {
             switch (message) {
-                case WireMessage.Leave leave -> onLeave(from, leave);
+                case WireMessage.Leave ignored -> {
+                }
                 case WireMessage.Tell tell -> onTell(from, tell);
                 case WireMessage.TellAck ack ->
                         pendingTells.remove(tellKey(ack.actor(), ack.messageId()));

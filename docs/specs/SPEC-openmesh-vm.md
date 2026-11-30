@@ -68,10 +68,10 @@ The first user is the author. The product target is a platform third parties bui
 
 - `tell` is fire-and-forget from the caller's perspective. The runtime retries **while an owner is reachable**:
   - Every cross-node `TELL` carries a message id and its sender; the receiver acknowledges after enqueueing.
-  - The sender retries unacknowledged messages (default every 200 ms, timeout 5 s), re-resolving the owner each time.
+  - The sender retries unacknowledged messages with exponential backoff (starting at 200 ms, doubling, capped at 1 s) until the default 5 s deadline, re-resolving the owner each time.
   - The receiver deduplicates best effort by `(sender, messageId)`. Duplicates are allowed by the contract.
-- The mailbox is replicated asynchronously with the owner's state. A message acknowledged by an owner that dies before its mailbox reaches a replica can be lost. `flush` is a **state** barrier, not a mailbox barrier; it does not drain or sync the mailbox.
-- Local `tell` enqueues directly and does not retry.
+- The mailbox is replicated asynchronously with the owner's state. A message acknowledged by an owner that dies before its mailbox reaches a replica can be lost. `flush` forces a state snapshot and includes the currently unsynced mailbox, but it does not drain or process pending messages.
+- Local `tell` enqueues directly. If the owner cell is closing during a move, the message is kept pending and retried against the new owner instead of being dropped.
 - Messages sent to an unknown actor are dropped after resolution fails; callers can use `query`/`flush` to observe state.
 
 ### 2.6 Failure detection
@@ -145,7 +145,7 @@ There are 18 message types in v0, as listed above.
 
 - Transport: virtual threads for accept/read; one serial outbound writer per peer (heartbeat/`LEAVE` on a priority queue); inbound frames other than liveness/placement are serialized per peer on the actor executor so a handler waiting on an actor lock cannot block heartbeats.
 - Actors: a shared `ExecutorService` of virtual threads; per-actor `scheduled` flag guarantees serial execution and ordering.
-- All state reads for replication/move happen under the actor's lock; queries use a state-only view plus the volatile mailbox depth.
+- Snapshots pair state (under `stateLock`) and mailbox (under `mailboxLock`); queries use a state-only view plus the volatile mailbox depth. `HEARTBEAT`, `LEAVE`, `PLACEMENT`, and `HELLO` bypass the per-peer inbound queue.
 - Timers: heartbeat/tell-retry and replication each have their own single-thread scheduled executor. The split is deliberate: a replication snapshot waiting on a slow actor must not starve heartbeats. Neither timer mutates actor state without the actor lock.
 
 ## 4. Tech Stack
