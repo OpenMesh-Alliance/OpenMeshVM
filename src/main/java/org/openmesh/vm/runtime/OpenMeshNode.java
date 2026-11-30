@@ -134,19 +134,29 @@ public final class OpenMeshNode implements AutoCloseable {
         transport.setMessageHandler(this::onMessage);
         transport.setDisconnectHandler(this::onPeerDisconnected);
         transport.start();
-        long now = System.nanoTime();
-        for (String peer : peerIds) {
-            alive.add(peer);
-            lastSeen.put(peer, now);
+        try {
+            long now = System.nanoTime();
+            for (String peer : peerIds) {
+                alive.add(peer);
+                lastSeen.put(peer, now);
+            }
+            timer.scheduleAtFixedRate(() -> safeTick("heartbeat", this::heartbeatTick),
+                    heartbeatInterval.toMillis(), heartbeatInterval.toMillis(),
+                    TimeUnit.MILLISECONDS);
+            replicationTimer.scheduleAtFixedRate(
+                    () -> safeTick("replication", this::replicatorTick),
+                    replicationInterval.toMillis(), replicationInterval.toMillis(),
+                    TimeUnit.MILLISECONDS);
+            timer.scheduleAtFixedRate(() -> safeTick("tell-retry", this::retryTells),
+                    100, 100, TimeUnit.MILLISECONDS);
+            started = true;
+        } catch (RuntimeException failure) {
+            // A partially started node must not keep the port bound or accept API calls.
+            transport.close();
+            timer.shutdownNow();
+            replicationTimer.shutdownNow();
+            throw failure;
         }
-        started = true;
-        timer.scheduleAtFixedRate(() -> safeTick("heartbeat", this::heartbeatTick),
-                heartbeatInterval.toMillis(), heartbeatInterval.toMillis(), TimeUnit.MILLISECONDS);
-        replicationTimer.scheduleAtFixedRate(
-                () -> safeTick("replication", this::replicatorTick),
-                replicationInterval.toMillis(), replicationInterval.toMillis(), TimeUnit.MILLISECONDS);
-        timer.scheduleAtFixedRate(() -> safeTick("tell-retry", this::retryTells),
-                100, 100, TimeUnit.MILLISECONDS);
     }
 
     private void safeTick(String name, Runnable task) {
@@ -1245,26 +1255,40 @@ public final class OpenMeshNode implements AutoCloseable {
         }
 
         public Builder heartbeatInterval(Duration interval) {
-            this.heartbeatInterval = interval;
+            this.heartbeatInterval = requirePositive(interval, "heartbeatInterval");
             return this;
         }
 
         public Builder failureTimeout(Duration timeout) {
-            this.failureTimeout = timeout;
+            this.failureTimeout = requirePositive(timeout, "failureTimeout");
             return this;
         }
 
         public Builder replicationInterval(Duration interval) {
-            this.replicationInterval = interval;
+            this.replicationInterval = requirePositive(interval, "replicationInterval");
             return this;
         }
 
         public Builder callTimeout(Duration timeout) {
-            this.callTimeout = timeout;
+            this.callTimeout = requirePositive(timeout, "callTimeout");
             return this;
         }
 
+        private static Duration requirePositive(Duration value, String name) {
+            if (value == null) {
+                throw new IllegalArgumentException(name + " must not be null");
+            }
+            if (value.isZero() || value.isNegative()) {
+                throw new IllegalArgumentException(name + " must be positive");
+            }
+            return value;
+        }
+
         public OpenMeshNode build() {
+            if (failureTimeout.compareTo(heartbeatInterval) <= 0) {
+                throw new IllegalArgumentException(
+                        "failureTimeout must be greater than heartbeatInterval");
+            }
             return new OpenMeshNode(this);
         }
     }
