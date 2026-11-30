@@ -119,11 +119,12 @@ Message types:
 | `PLACEMENT` | actorId, nodeId, epoch, durable, type | broadcast |
 | `TELL` | actorId, messageId, payload | sender → owner |
 | `TELL_ACK` | actorId, messageId | owner → sender |
-| `STATE_SYNC` | actorId, ownerNode, epoch, durable, type, version, stateBytes, mailbox | owner → replica |
+| `STATE_SYNC` | actorId, ownerNode, epoch, durable, type, version, mailboxIncluded, mailboxVersion, stateBytes, mailbox | owner → replica |
 | `STATE_ACK` | actorId, version | replica → owner |
 | `TRANSFER` | actorId, epoch, durable, type, version, stateBytes, mailbox | owner → target |
 | `TRANSFER_ACK` | actorId, epoch | target → owner |
-| `MAILBOX_PUSH` | actorId, mailbox | owner → target |
+| `MAILBOX_PUSH` | actorId, epoch, mailbox | owner → target |
+| `MAILBOX_PUSH_ACK` | actorId, epoch | target → owner |
 | `MOVE` | actorId, targetNode, requestId | any → owner |
 | `MOVE_REPLY` | requestId, ok, error | owner → requester |
 | `QUERY` | actorId, requestId | any → owner |
@@ -131,7 +132,11 @@ Message types:
 | `FLUSH` | actorId, requestId | any → owner |
 | `FLUSH_REPLY` | requestId, ok, version, error | owner → requester |
 
-Unknown message types are logged and ignored (forward compatibility).
+A mailbox is encoded as `int count`, then per message: `long messageId`, `string sender`, `bytes payload`. A `STATE_SYNC` with `mailboxIncluded = false` carries an empty mailbox list and keeps the replica's existing mailbox.
+
+Unknown message types decode to an internal `Unknown` marker, are logged at `DEBUG`, and the frame is skipped; the connection stays open (forward compatibility). Encoding an unknown type is rejected.
+
+There are 18 message types in v0, as listed above.
 
 ### 3.2 Threading
 
