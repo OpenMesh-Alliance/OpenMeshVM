@@ -226,7 +226,8 @@ public final class TcpTransport implements Transport {
                         .start(() -> serveAccepted(socket));
             } catch (IOException e) {
                 if (running.get()) {
-                    LOG.log(System.Logger.Level.WARNING, "accept failed: " + e.getMessage());
+                    LOG.log(System.Logger.Level.WARNING,
+                            "[" + selfId + "] accept failed: " + e.getMessage());
                 }
             }
         }
@@ -245,7 +246,7 @@ public final class TcpTransport implements Transport {
             closeQuietly(socket);
             if (running.get()) {
                 LOG.log(System.Logger.Level.WARNING,
-                        "inbound handshake rejected: " + e.getMessage());
+                        "[" + selfId + "] inbound handshake rejected: " + e.getMessage());
             }
         } finally {
             if (!handedOff) {
@@ -520,7 +521,8 @@ public final class TcpTransport implements Transport {
                     }
                     System.Logger.Level level = frame.message instanceof WireMessage.Heartbeat
                             ? System.Logger.Level.DEBUG : System.Logger.Level.WARNING;
-                    LOG.log(level, "send of " + frame.message.getClass().getSimpleName() + " to "
+                    LOG.log(level, "[" + selfId + "] send of "
+                            + frame.message.getClass().getSimpleName() + " to "
                             + peerId + " failed: " + e.getMessage());
                 } finally {
                     synchronized (this) {

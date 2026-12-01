@@ -589,8 +589,8 @@ public final class OpenMeshNode implements AutoCloseable {
         Placement placement = directory.get(actor).orElse(null);
         if (placement == null) {
             LOG.log(System.Logger.Level.WARNING,
-                    "dropping message " + message.id() + " from " + message.sender()
-                            + " to unknown actor " + actor);
+                    "[" + selfId + "] dropping message " + message.id() + " from "
+                            + message.sender() + " to unknown actor " + actor);
             return;
         }
         if (placement.nodeId().equals(selfId)) {
@@ -613,7 +613,7 @@ public final class OpenMeshNode implements AutoCloseable {
         if (pendingTells.size() >= maxPendingTells || totalBytes > maxPendingTellBytes) {
             pendingTellBytes.addAndGet(-payloadBytes);
             LOG.log(System.Logger.Level.WARNING,
-                    "dropping tell from " + message.sender() + " to " + actor
+                    "[" + selfId + "] dropping tell from " + message.sender() + " to " + actor
                             + ": pending-tell limit " + maxPendingTells + " / "
                             + maxPendingTellBytes + " bytes reached");
             return;
@@ -636,7 +636,8 @@ public final class OpenMeshNode implements AutoCloseable {
                     pendingTellBytes.addAndGet(-pending.message.payloadDirect().length);
                 }
                 LOG.log(System.Logger.Level.WARNING,
-                        "dropping undelivered tell " + pending.message.id() + " from "
+                        "[" + selfId + "] dropping undelivered tell "
+                                + pending.message.id() + " from "
                                 + pending.message.sender() + " to " + pending.actor
                                 + ": retry deadline expired");
                 continue;
