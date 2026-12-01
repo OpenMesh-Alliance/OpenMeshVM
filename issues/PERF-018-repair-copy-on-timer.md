@@ -47,3 +47,10 @@ Copies happen on the replication thread, and the only backpressure is `outboundQ
 `pumpReplicaRepairs` only dequeues and dispatches: each snapshot is copied on the actor executor, so the single replication timer never blocks on a full mailbox. A batch now also stops at an estimated-byte budget (`REPAIR_BATCH_BYTES`, 16 MiB) using `ActorCell.estimatedSnapshotBytes()` (state capacity plus mailbox bytes) in addition to the 128-frame cap and the outbound-queue pressure check.
 
 Verification: `.\mvnw.cmd test`; `ReplicaRepairTest` and `FastRestartTest` stay green.
+
+## Regression (2026-12-01, final scan)
+
+The pump had the byte budget, but the replication tick's initial-sync path dispatched full snapshots directly: after a peer joined, 100 durable actors with 1 MiB of used state produced a 67 MiB tick burst and ~429 dropped frames. The tick now only enqueues initial syncs to the repair queue (deduplicated, retried after one retry interval) and lets the pump copy them; the pump also defers on retained outbound bytes (16 MiB) and a single pump runs at a time.
+
+Test: ReplicaRepairTest.aBulkRepairWithRealStateRespectsTheOutboundByteBudget (100 x 1 MiB state; no new drops and convergence).
+

@@ -83,6 +83,53 @@ class ReplicaRepairTest {
         }
     }
 
+    @Test
+    void aBulkRepairWithRealStateRespectsTheOutboundByteBudget() {
+        int portA = TestSupport.freePort();
+        int portB = TestSupport.freePort();
+        try (OpenMeshNode a = TestSupport.counterNode("a", portA)
+                .peer("b", "127.0.0.1", portB)
+                .actorType("grow", GrowActor::new)
+                .stateCapacity(1024 * 1024)
+                .build()) {
+            a.start();
+            int actors = 100;
+            for (int i = 0; i < actors; i++) {
+                ActorId actor = a.createActor("grow-" + i, "grow", true);
+                a.tell(actor, new byte[0]);
+            }
+            TestSupport.await(TestSupport.WAIT, () -> a.health().mailboxDepth() == 0,
+                    "all actors to grow their state");
+
+            try (OpenMeshNode b = TestSupport.counterNode("b", portB)
+                    .peer("a", "127.0.0.1", portA)
+                    .actorType("grow", GrowActor::new)
+                    .stateCapacity(1024 * 1024)
+                    .build()) {
+                b.start();
+                TestSupport.await(TestSupport.WAIT, () -> a.isAlive("b"), "peer contact");
+                long baselineDrops = a.health().droppedFrames();
+                TestSupport.await(Duration.ofSeconds(30), () -> {
+                    NodeHealth health = a.health();
+                    return health.replicationLagActors() == 0
+                            && health.unreplicatedDurableActors() == 0
+                            && b.replicaCount() == actors;
+                }, "all 1 MiB replicas to converge");
+                assertEquals(baselineDrops, a.health().droppedFrames(),
+                        "a bulk repair must be paced by bytes, not burst into the queue");
+            }
+        }
+    }
+
+    static final class GrowActor implements org.openmesh.vm.api.Actor {
+        @Override
+        public void onMessage(org.openmesh.vm.api.ActorContext context,
+                              org.openmesh.vm.api.Message message) {
+            context.state().usedBytes(1024 * 1024);
+            context.state().writeByte(0, (byte) 1);
+        }
+    }
+
     private static void serve(ServerSocket server, AtomicInteger syncs) {
         try (Socket socket = server.accept()) {
             DataInputStream in = new DataInputStream(

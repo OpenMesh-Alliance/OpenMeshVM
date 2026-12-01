@@ -16,7 +16,7 @@ class LeaveRejoinTest {
                 .build()) {
             a.start();
             try (TestPeer b = TestPeer.connect("b", a.port())) {
-                b.send(new WireMessage.Leave("b"));
+                b.send(new WireMessage.Leave("b", 0));
                 TestSupport.await(TestSupport.WAIT, () -> !a.isAlive("b"), "LEAVE to mark b dead");
                 b.send(new WireMessage.Heartbeat("b", 1));
                 TestSupport.await(TestSupport.WAIT, () -> a.isAlive("b"),

@@ -39,3 +39,18 @@ Test: `DirectoryAntiEntropyTest.aPeerReceivesTheDirectoryRepeatedlyWithoutNewEve
 
 - [x] A dropped placement converges after reconnect or a periodic exchange.
 - [x] A test drops one placement and asserts directory convergence.
+
+## Regression (2026-12-01, final scan)
+
+The periodic exchange repaired a changed directory, but a reconnect did not. Snapshot completion was recorded when chunks were merely enqueued, and a new session neither invalidated that record nor re-bootstrapped. A peer that received part of a snapshot, dropped the socket, and reconnected inside failureTimeout permanently missed the rest (0 of 300 placements in DirectoryReconnectTest before the fix).
+
+- src/main/java/org/openmesh/vm/runtime/OpenMeshNode.java:1288 - lastDirectoryVersions.put after enqueueing, not after delivery.
+- src/main/java/org/openmesh/vm/runtime/OpenMeshNode.java:1825 - disconnect did not resync.
+- src/main/java/org/openmesh/vm/runtime/OpenMeshNode.java:1228 - first contact only once.
+
+## Fix (2026-12-01, final scan)
+
+TcpTransport exposes a connect handler invoked when a new session becomes the registered one; OpenMeshNode.onPeerConnected clears the peer's contact/directory bookkeeping and sends a fresh snapshot. sendDirectoryChunk aborts without marking completion when a send fails. DirectoryReconnectTest reads 20 of 300 placements, waits for the snapshot to be written, reconnects before the failure timeout, and asserts all 300 arrive; it saw 0 without the fix.
+
+Verification: mvnw.cmd test.
+

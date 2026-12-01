@@ -32,19 +32,32 @@ class DirectoryAntiEntropyTest {
 
             try (TestPeer probe = TestPeer.connect("probe", node.port())) {
                 probe.send(new WireMessage.Heartbeat("probe", 1));
-                AtomicInteger placements = new AtomicInteger();
-                assertTrue(awaitPlacement(probe, actor, placements, 1, Duration.ofSeconds(3)),
-                        "the first-contact directory snapshot");
+                // The handshake resync and the first-contact snapshot both run now; let them
+                // settle before measuring idle traffic.
+                drain(probe, Duration.ofMillis(600));
 
-                // Nothing changed: a second interval must not repeat the full directory.
-                assertTrue(!awaitPlacement(probe, actor, placements, 2, Duration.ofMillis(800)),
+                AtomicInteger placements = new AtomicInteger();
+                assertTrue(!awaitPlacement(probe, actor, placements, 1, Duration.ofMillis(800)),
                         "an idle directory must not be re-sent every interval");
 
                 // A change bumps the directory version and triggers a repair snapshot.
                 node.createActor("counter-2", CounterActor.TYPE, false);
-                assertTrue(awaitPlacement(probe, actor, placements, 2, Duration.ofSeconds(3)),
+                assertTrue(awaitPlacement(probe, actor, placements, 1, Duration.ofSeconds(3)),
                         "a changed directory must be re-sent");
-                assertEquals(2, placements.get(), "the repair sends the directory once per change");
+                assertEquals(1, placements.get(), "the repair sends the directory once per change");
+            }
+        }
+    }
+
+    /** Reads and discards frames for the given duration. */
+    private static void drain(TestPeer probe, Duration duration) throws Exception {
+        long deadline = System.nanoTime() + duration.toNanos();
+        while (System.nanoTime() < deadline) {
+            probe.readTimeoutMillis(50);
+            try {
+                probe.receive();
+            } catch (java.net.SocketTimeoutException e) {
+                // nothing yet
             }
         }
     }

@@ -52,3 +52,17 @@ The tombstone is permanent.
 A tombstoned peer with no recorded incarnation (`previous == null`) is now re-admitted on the next heartbeat. If an incarnation was recorded, the heartbeat must still be strictly newer, so delayed heartbeats cannot undo a `LEAVE`.
 
 Test: `LeaveRejoinTest.aPeerThatLeftBeforeItsFirstHeartbeatCanRejoin`; existing `GracefulLeaveTest` and `RejoinNeverContactedTest` remain green. Verification: `.\mvnw.cmd test` (97 tests, 0 failures).
+
+## Regression (2026-12-01, final scan)
+
+LEAVE carried no incarnation. A delayed LEAVE from a stopped incarnation tombstoned the peer and the restarted incarnation's heartbeat (equal to the last seen incarnation) could not rejoin: heartbeat 100, restart 200, delayed LEAVE(100), heartbeat 200 left the peer dead.
+
+- src/main/java/org/openmesh/vm/transport/WireMessage.java:16 - Leave had only a node id.
+- src/main/java/org/openmesh/vm/runtime/OpenMeshNode.java:1223 - rejoin required a strictly newer incarnation than the last heartbeat.
+
+## Fix (2026-12-01, final scan)
+
+LEAVE now carries the sender's incarnation; tombstones are stored per incarnation (Map of peer to incarnation), and a heartbeat rejoins only when its incarnation is strictly newer than the incarnation carried by the LEAVE. StaleLeaveTest covers heartbeat 100, 200, delayed LEAVE(100), 200 (rejoins), then a current LEAVE(200) and heartbeat 200 (stays dead). SPEC 2.6/3.1 document the field.
+
+Verification: mvnw.cmd test.
+

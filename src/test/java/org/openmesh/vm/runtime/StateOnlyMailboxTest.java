@@ -40,7 +40,7 @@ class StateOnlyMailboxTest {
                 ReplicaData replica = b.replicaData(actor).orElseThrow();
                 assertEquals(1, replica.version(), "an inconsistent state-only sync is ignored");
                 assertEquals(1, replica.mailbox().size(), "the flushed mailbox must survive");
-                a.send(new WireMessage.Leave("a"));
+                a.send(new WireMessage.Leave("a", 0));
             }
 
             TestSupport.await(TestSupport.WAIT,

@@ -13,7 +13,7 @@ public sealed interface WireMessage {
     record Heartbeat(String nodeId, long incarnation) implements WireMessage {
     }
 
-    record Leave(String nodeId) implements WireMessage {
+    record Leave(String nodeId, long incarnation) implements WireMessage {
     }
 
     record Placement(ActorId actor, String nodeId, long epoch, boolean durable, String type)
