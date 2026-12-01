@@ -73,6 +73,8 @@ public final class OpenMeshNode implements AutoCloseable {
             new java.util.concurrent.atomic.AtomicInteger();
     private final int maxReplicas;
     private final int maxDirectoryEntries;
+    private final java.util.concurrent.atomic.AtomicLong replicationDispatches =
+            new java.util.concurrent.atomic.AtomicLong();
 
     private final OffHeapAllocator allocator;
     private final TcpTransport transport;
@@ -393,6 +395,11 @@ public final class OpenMeshNode implements AutoCloseable {
     /** Diagnostic view of the transport sessions; used by connection regression tests. */
     java.util.List<TcpTransport.SessionInfo> transportSessions() {
         return transport.sessions();
+    }
+
+    /** Diagnostic count of replication tasks dispatched by the tick. */
+    long replicationDispatches() {
+        return replicationDispatches.get();
     }
 
     boolean isReplicated(ActorId actor) {
@@ -772,17 +779,18 @@ public final class OpenMeshNode implements AutoCloseable {
 
     private void replicatorTick() {
         for (ActorCell cell : cells.values()) {
+            // A state-only tick would erase a flushed mailbox. While messages are pending,
+            // leave the last full snapshot untouched; once the mailbox drains, ship the new
+            // state with an empty mailbox. Check this before beginSync/dispatch: a backlogged
+            // actor would otherwise schedule a task that immediately does nothing every tick.
             if (cell.durable() && cell.replicaNode() != null
                     && cell.isDirty()
+                    && cell.mailboxDepth() == 0
                     && cell.beginSync()) {
+                replicationDispatches.incrementAndGet();
                 actorExecutor.execute(() -> {
                     try {
-                        // A state-only tick would erase a flushed mailbox. While messages are
-                        // pending, leave the last full snapshot (state + mailbox) untouched;
-                        // once the mailbox drains, ship the new state with an empty mailbox.
-                        if (cell.mailboxDepth() == 0) {
-                            sendSync(cell, true);
-                        }
+                        sendSync(cell, true);
                     } finally {
                         cell.endSync();
                     }
