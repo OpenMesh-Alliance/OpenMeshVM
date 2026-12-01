@@ -88,6 +88,20 @@ class TcpTransportTest {
     }
 
     @Test
+    void bindsLoopbackByDefaultAndAcceptsAConfiguredAddress() throws Exception {
+        try (TcpTransport transport = new TcpTransport("a", 0)) {
+            assertEquals("127.0.0.1", transport.bindHost());
+            transport.start();
+            try (Socket socket = new Socket("127.0.0.1", transport.port())) {
+                assertTrue(socket.isConnected());
+            }
+        }
+        try (TcpTransport transport = new TcpTransport("a", 0).bindAddress("0.0.0.0")) {
+            assertEquals("0.0.0.0", transport.bindHost());
+        }
+    }
+
+    @Test
     void capsInboundConnections() throws Exception {
         try (TcpTransport transport = new TcpTransport("a", 0).maxInboundConnections(1)) {
             transport.start();

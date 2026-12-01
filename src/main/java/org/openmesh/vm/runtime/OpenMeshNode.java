@@ -93,6 +93,11 @@ public final class OpenMeshNode implements AutoCloseable {
     private final Map<String, SerialExecutor> controlQueues = new ConcurrentHashMap<>();
     private final AtomicLong messageIds = new AtomicLong(ThreadLocalRandom.current().nextLong(1 << 20));
     private final AtomicLong requestIds = new AtomicLong(1);
+    private final AtomicLong droppedInbound = new AtomicLong();
+    private final AtomicLong droppedControl = new AtomicLong();
+    private final AtomicLong droppedMailbox = new AtomicLong();
+    private final AtomicLong droppedPendingTells = new AtomicLong();
+    private final AtomicLong droppedUnknownActor = new AtomicLong();
     private final long incarnation = System.currentTimeMillis();
 
     private volatile boolean started;
@@ -115,7 +120,8 @@ public final class OpenMeshNode implements AutoCloseable {
         this.maxMoves = builder.maxMoves;
         this.maxReplicas = builder.maxReplicas;
         this.maxDirectoryEntries = builder.maxDirectoryEntries;
-        this.transport = new TcpTransport(selfId, requestedPort);
+        this.transport = new TcpTransport(selfId, requestedPort)
+                .bindAddress(builder.bindHost);
         builder.peers.forEach((id, address) -> {
             peerIds.add(id);
             transport.addPeer(id, address.host(), address.port());
@@ -231,6 +237,9 @@ public final class OpenMeshNode implements AutoCloseable {
         }
         if (directory.get(id).isPresent() || cells.containsKey(id)) {
             throw new IllegalStateException("actor already exists: " + id);
+        }
+        if (directory.size() >= maxDirectoryEntries || cells.size() >= maxDirectoryEntries) {
+            throw new IllegalStateException("actor limit reached: " + maxDirectoryEntries);
         }
         OffHeapBlock block = allocator.allocate();
         ActorCell cell = newCell(id, type, selfId, 1, true, factory, block);
@@ -456,6 +465,8 @@ public final class OpenMeshNode implements AutoCloseable {
                 oldestDeadMillis, pendingTells.size(), oldestTellMillis, pendingPushes.size(),
                 moves.size(), directory.size(), flushCount, oldestFlushMillis, unsynced,
                 lagging, mailboxDepth, transport.outboundQueueDepth(), transport.droppedFrames(),
+                droppedInbound.get(), droppedControl.get(), droppedMailbox.get(),
+                droppedPendingTells.get(), droppedUnknownActor.get(),
                 allocator.allocatedBlocks(), allocator.slabCount());
     }
 
@@ -638,6 +649,7 @@ public final class OpenMeshNode implements AutoCloseable {
     private void routeTell(ActorId actor, Message message) {
         Placement placement = directory.get(actor).orElse(null);
         if (placement == null) {
+            droppedUnknownActor.incrementAndGet();
             LOG.log(System.Logger.Level.WARNING,
                     "[" + selfId + "] dropping message " + message.id() + " from "
                             + message.sender() + " to unknown actor " + actor);
@@ -649,6 +661,7 @@ public final class OpenMeshNode implements AutoCloseable {
                 return;
             }
             if (cell != null && cell.isFull(message.payloadDirect().length)) {
+                droppedMailbox.incrementAndGet();
                 LOG.log(System.Logger.Level.DEBUG,
                         "dropping local tell to " + actor + ": mailbox is full");
                 return;
@@ -662,6 +675,7 @@ public final class OpenMeshNode implements AutoCloseable {
         long totalBytes = pendingTellBytes.addAndGet(payloadBytes);
         if (pendingTells.size() >= maxPendingTells || totalBytes > maxPendingTellBytes) {
             pendingTellBytes.addAndGet(-payloadBytes);
+            droppedPendingTells.incrementAndGet();
             LOG.log(System.Logger.Level.WARNING,
                     "[" + selfId + "] dropping tell from " + message.sender() + " to " + actor
                             + ": pending-tell limit " + maxPendingTells + " / "
@@ -684,6 +698,7 @@ public final class OpenMeshNode implements AutoCloseable {
             if (now > pending.deadline) {
                 if (pendingTells.remove(entry.getKey(), pending)) {
                     pendingTellBytes.addAndGet(-pending.message.payloadDirect().length);
+                    droppedPendingTells.incrementAndGet();
                 }
                 LOG.log(System.Logger.Level.WARNING,
                         "[" + selfId + "] dropping undelivered tell "
@@ -872,7 +887,7 @@ public final class OpenMeshNode implements AutoCloseable {
                 continue;
             }
             if (placement != null && !replicas.containsKey(actor)) {
-                directory.remove(actor);
+                directory.remove(actor, placement);
             }
             orphanedUntil.remove(actor, entry.getValue());
         }
@@ -928,6 +943,7 @@ public final class OpenMeshNode implements AutoCloseable {
             SerialExecutor controls = controlQueues.computeIfAbsent(from,
                     ignored -> new SerialExecutor(actorExecutor, maxInboundQueue));
             if (!controls.submit(() -> handleMessage(from, message))) {
+                droppedControl.incrementAndGet();
                 LOG.log(System.Logger.Level.WARNING,
                         "[" + selfId + "] control queue for " + from
                                 + " is full; dropping " + message.getClass().getSimpleName());
@@ -937,6 +953,7 @@ public final class OpenMeshNode implements AutoCloseable {
         SerialExecutor queue = inboundQueues.computeIfAbsent(from,
                 ignored -> new SerialExecutor(actorExecutor, maxInboundQueue));
         if (!queue.submit(() -> handleMessage(from, message))) {
+            droppedInbound.incrementAndGet();
             LOG.log(System.Logger.Level.WARNING,
                     "[" + selfId + "] inbound queue for " + from
                             + " is full; dropping " + message.getClass().getSimpleName());
@@ -2093,6 +2110,7 @@ public final class OpenMeshNode implements AutoCloseable {
 
         private final String nodeId;
         private final int port;
+        private String bindHost = "127.0.0.1";
         private final Map<String, PeerAddress> peers = new java.util.LinkedHashMap<>();
         private final Map<String, Supplier<Actor>> actorTypes = new ConcurrentHashMap<>();
         private int stateCapacity = 1024;
@@ -2120,6 +2138,15 @@ public final class OpenMeshNode implements AutoCloseable {
             }
             this.nodeId = nodeId;
             this.port = port;
+        }
+
+        /** Listener address; defaults to loopback. Use a routable host for a real cluster. */
+        public Builder bindAddress(String host) {
+            if (host == null || host.isBlank()) {
+                throw new IllegalArgumentException("bind host must not be blank");
+            }
+            this.bindHost = host;
+            return this;
         }
 
         /** Adds a statically known peer that this node will connect to. */

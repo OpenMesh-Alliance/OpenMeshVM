@@ -4,6 +4,7 @@ import java.io.BufferedReader;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.concurrent.CountDownLatch;
 import java.util.logging.Handler;
 import java.util.logging.Level;
 import java.util.logging.Logger;
@@ -28,6 +29,7 @@ public final class NodeMain {
         Options options = Options.parse(args);
         configureLogging(options.logLevel);
         OpenMeshNode.Builder builder = OpenMeshNode.builder(options.nodeId, options.port)
+                .bindAddress(options.bindHost)
                 .actorType(CounterActor.TYPE, CounterActor::new)
                 .heartbeatInterval(Duration.ofMillis(100))
                 .failureTimeout(Duration.ofMillis(options.failureTimeoutMs))
@@ -41,6 +43,11 @@ public final class NodeMain {
         System.out.println("READY " + node.nodeId() + " " + node.port());
         System.out.flush();
 
+        CountDownLatch stopped = new CountDownLatch(1);
+        Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+            node.close();
+            stopped.countDown();
+        }, "openmesh-shutdown"));
         try (BufferedReader reader = new BufferedReader(
                 new InputStreamReader(System.in, StandardCharsets.UTF_8))) {
             String line;
@@ -49,8 +56,14 @@ public final class NodeMain {
                     break;
                 }
             }
+            // A service manager often starts the node with stdin at /dev/null. Do not treat EOF
+            // as STOP; keep serving until the process is signalled or STOP is read.
+            stopped.await();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
         } finally {
             node.close();
+            stopped.countDown();
         }
     }
 
@@ -170,17 +183,23 @@ public final class NodeMain {
                 + " unreplicated=" + health.unreplicatedDurableActors()
                 + " mailboxDepth=" + health.mailboxDepth() + " outbound="
                 + health.outboundQueueDepth() + " dropped=" + health.droppedFrames()
+                + " droppedInbound=" + health.droppedInbound()
+                + " droppedControl=" + health.droppedControl()
+                + " droppedMailbox=" + health.droppedMailbox()
+                + " droppedTells=" + health.droppedPendingTells()
+                + " droppedUnknown=" + health.droppedUnknownActor()
                 + " blocks=" + health.allocatedBlocks() + " slabs=" + health.slabCount();
     }
 
     private record Peer(String id, String host, int port) {
     }
 
-    private record Options(String nodeId, int port, int failureTimeoutMs, int callTimeoutMs,
-                           java.util.List<Peer> peers, String logLevel) {
+    private record Options(String nodeId, String bindHost, int port, int failureTimeoutMs,
+                           int callTimeoutMs, java.util.List<Peer> peers, String logLevel) {
 
         private static Options parse(String[] args) {
             String id = null;
+            String bindHost = "127.0.0.1";
             int port = -1;
             int failureTimeout = 1500;
             int callTimeout = 5000;
@@ -190,6 +209,7 @@ public final class NodeMain {
                 String arg = args[i];
                 switch (arg) {
                     case "--id" -> id = args[++i];
+                    case "--bind" -> bindHost = args[++i];
                     case "--port" -> port = Integer.parseInt(args[++i]);
                     case "--failure-timeout-ms" -> failureTimeout = Integer.parseInt(args[++i]);
                     case "--call-timeout-ms" -> callTimeout = Integer.parseInt(args[++i]);
@@ -217,7 +237,7 @@ public final class NodeMain {
                                 + " [--peers a@host:port,...] [--log-level INFO|DEBUG]");
             }
             toLevel(logLevel);
-            return new Options(id, port, failureTimeout, callTimeout, peers, logLevel);
+            return new Options(id, bindHost, port, failureTimeout, callTimeout, peers, logLevel);
         }
     }
 }

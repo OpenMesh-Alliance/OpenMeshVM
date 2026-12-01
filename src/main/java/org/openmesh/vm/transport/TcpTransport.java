@@ -40,6 +40,7 @@ public final class TcpTransport implements Transport {
 
     private final String selfId;
     private final int requestedPort;
+    private volatile String bindHost = "127.0.0.1";
     private final AtomicInteger openInbound = new AtomicInteger();
     private volatile int maxInboundConnections = 1_024;
     private final Map<String, InetSocketAddress> peers = new ConcurrentHashMap<>();
@@ -68,6 +69,23 @@ public final class TcpTransport implements Transport {
         this.selfId = selfId;
         this.requestedPort = port;
         this.allowedIds.add(selfId);
+    }
+
+    /** Sets the listener address before {@link #start()}; defaults to loopback. */
+    public TcpTransport bindAddress(String host) {
+        if (host == null || host.isBlank()) {
+            throw new IllegalArgumentException("bind host must not be blank");
+        }
+        if (running.get()) {
+            throw new IllegalStateException("bindAddress must be set before start()");
+        }
+        this.bindHost = host;
+        return this;
+    }
+
+    /** The configured listener address. */
+    public String bindHost() {
+        return bindHost;
     }
 
     public TcpTransport addPeer(String nodeId, String host, int port) {
@@ -107,7 +125,7 @@ public final class TcpTransport implements Transport {
         try {
             server = new ServerSocket();
             server.setReuseAddress(true);
-            server.bind(new InetSocketAddress(requestedPort));
+            server.bind(new InetSocketAddress(bindHost, requestedPort));
         } catch (IOException e) {
             running.set(false);
             throw new IllegalStateException("cannot bind port " + requestedPort, e);

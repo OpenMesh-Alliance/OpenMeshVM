@@ -3,7 +3,7 @@ id: BUG-049
 title: "Report every dropped message path in health and STATUS"
 category: bug
 severity: medium
-status: open
+status: fixed
 labels: [observability, health, backpressure]
 files:
   - "src/main/java/org/openmesh/vm/runtime/OpenMeshNode.java:458"
@@ -50,4 +50,8 @@ Only outbound transport drops are counted.
 
 ## Fix
 
-<!-- Filled in the same commit as the fix. -->
+`NodeHealth` now exposes `droppedInbound`, `droppedControl`, `droppedMailbox`,
+`droppedPendingTells`, and `droppedUnknownActor`; each drop path increments its counter and
+`STATUS` prints all of them. `MailboxBoundTest` asserts the mailbox counter.
+
+Verification: `.\mvnw.cmd test` → 122 tests, 0 failures.

@@ -3,7 +3,7 @@ id: BUG-048
 title: "Enforce the directory/cell budget on local actor creation"
 category: bug
 severity: medium
-status: open
+status: fixed
 labels: [resource-limits, directory, api]
 files:
   - "src/main/java/org/openmesh/vm/runtime/OpenMeshNode.java:226"
@@ -47,4 +47,7 @@ The local create path bypasses the limit.
 
 ## Fix
 
-<!-- Filled in the same commit as the fix. -->
+`createActor` now rejects a create when either the directory or the local cell count has reached
+`maxDirectoryEntries`. Added `ResourceLimitTest.createActorRespectsTheDirectoryLimit`.
+
+Verification: `.\mvnw.cmd test` → 122 tests, 0 failures.

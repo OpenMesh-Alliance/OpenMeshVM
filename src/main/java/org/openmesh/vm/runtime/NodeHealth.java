@@ -17,5 +17,7 @@ public record NodeHealth(String nodeId, boolean started, boolean closed, int loc
                          int directoryEntries, int pendingFlushes,
                          long oldestPendingFlushAgeMillis, int unsyncedMailboxes,
                          int replicationLagActors, int mailboxDepth, int outboundQueueDepth,
-                         long droppedFrames, int allocatedBlocks, int slabCount) {
+                         long droppedFrames, long droppedInbound, long droppedControl,
+                         long droppedMailbox, long droppedPendingTells,
+                         long droppedUnknownActor, int allocatedBlocks, int slabCount) {
 }

@@ -3,7 +3,7 @@ id: SEC-017
 title: "Make the cluster listener bind address configurable and default to loopback"
 category: bug
 severity: medium
-status: open
+status: fixed
 labels: [security, transport, configuration]
 files:
   - "src/main/java/org/openmesh/vm/transport/TcpTransport.java:108"
@@ -47,4 +47,8 @@ The listener always binds the wildcard address.
 
 ## Fix
 
-<!-- Filled in the same commit as the fix. -->
+The listener now defaults to `127.0.0.1` and is configurable via
+`TcpTransport.bindAddress`, `OpenMeshNode.Builder.bindAddress`, and CLI `--bind`. Added
+`TcpTransportTest.bindsLoopbackByDefaultAndAcceptsAConfiguredAddress`.
+
+Verification: `.\mvnw.cmd test` → 122 tests, 0 failures.

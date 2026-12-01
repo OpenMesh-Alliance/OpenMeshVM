@@ -3,7 +3,7 @@ id: BUG-047
 title: "Do not let orphan-grace expiry delete a freshly promoted placement"
 category: bug
 severity: medium
-status: open
+status: fixed
 labels: [failover, directory, race]
 files:
   - "src/main/java/org/openmesh/vm/runtime/OpenMeshNode.java:838"
@@ -49,4 +49,8 @@ An unconditional `directory.remove(actor)` can delete the new owner.
 
 ## Fix
 
-<!-- Filled in the same commit as the fix. -->
+`Directory` gained a compare-and-remove (`remove(actor, expected)`); `expireOrphans` uses it, so a
+placement that changed after the read is never deleted. Added
+`DirectoryTest.conditionalRemoveKeepsANewerPlacement`.
+
+Verification: `.\mvnw.cmd test` → 122 tests, 0 failures.
