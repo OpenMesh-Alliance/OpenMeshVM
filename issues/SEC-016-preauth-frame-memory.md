@@ -3,7 +3,7 @@ id: SEC-016
 title: "Bound pre-authentication frame memory and handshake slots"
 category: bug
 severity: high
-status: open
+status: fixed
 labels: [security, transport, handshake, memory]
 files:
   - "src/main/java/org/openmesh/vm/transport/TcpTransport.java:42"
@@ -54,4 +54,9 @@ handshake failures, including `Error`, close the socket and release the accept s
 
 ## Fix
 
-<!-- Filled in the same commit as the fix. -->
+The first (pre-auth) frame is capped at 64 KiB via a new `readFrame(..., maxBytes)` overload; the
+authenticated path keeps the 16 MiB `Codec.MAX_BYTES` cap. `serveAccepted` now closes the socket
+and releases the accept slot in `finally`, including when an `Error` escapes. Added
+`TcpTransportTest.rejectsOversizePreAuthFrameBeforeAllocatingIt`.
+
+Verification: `.\mvnw.cmd test` → 118 tests, 0 failures.
