@@ -3,7 +3,7 @@ id: QOL-005
 title: "Validate actor types in registerActorType like the builder does"
 category: qol
 severity: low
-status: open
+status: fixed
 labels: [api, validation, ergonomics]
 files:
   - "src/main/java/org/openmesh/vm/runtime/OpenMeshNode.java:175"
@@ -22,7 +22,13 @@ created: 2026-12-01
 
 ## Acceptance Criteria
 
-- [ ] `registerActorType` rejects null/blank/over-long types and null factories with `IllegalArgumentException`.
-- [ ] `BuilderValidationTest` covers both registration paths.
+- [x] `registerActorType` rejects null/blank/over-long types and null factories with `IllegalArgumentException`.
+- [x] `BuilderValidationTest` covers both registration paths.
 
 ## Fix
+
+## Fix
+
+`registerActorType` now rejects blank/over-long types and null factories with `IllegalArgumentException`, matching `Builder.actorType`. `BuilderValidationTest.runtimeActorTypeRegistrationValidatesLikeTheBuilder` covers both paths.
+
+Verification: `.\mvnw.cmd test`.

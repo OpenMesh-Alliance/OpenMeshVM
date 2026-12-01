@@ -30,4 +30,16 @@ class BuilderValidationTest {
         assertThrows(IllegalArgumentException.class,
                 () -> OpenMeshNode.builder("a", 0).actorType("counter", null));
     }
+
+    @Test
+    void runtimeActorTypeRegistrationValidatesLikeTheBuilder() {
+        try (OpenMeshNode node = OpenMeshNode.builder("a", 0).build()) {
+            assertThrows(IllegalArgumentException.class,
+                    () -> node.registerActorType("", CounterActor::new));
+            assertThrows(IllegalArgumentException.class,
+                    () -> node.registerActorType("x".repeat(129), CounterActor::new));
+            assertThrows(IllegalArgumentException.class,
+                    () -> node.registerActorType("counter", null));
+        }
+    }
 }
