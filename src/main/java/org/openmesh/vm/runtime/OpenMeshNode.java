@@ -1283,11 +1283,7 @@ public final class OpenMeshNode implements AutoCloseable {
         if (ack.version() >= cell.version()) {
             cell.clearDirty();
         }
-        if (ack.snapshotId() != 0
-                && ack.snapshotId() == cell.lastMailboxSnapshotId()
-                && ack.version() >= cell.lastMailboxSnapshotVersion()) {
-            cell.markMailboxSynced(cell.lastMailboxSnapshotMailboxVersion());
-        }
+        cell.ackMailboxSnapshot(ack.snapshotId(), ack.version());
         List<FlushWaiter> waiters = flushWaiters.get(ack.actor());
         if (waiters == null) {
             return;

@@ -3,7 +3,7 @@ id: BUG-050
 title: "Correlate the mailbox version with the acknowledged snapshot atomically"
 category: bug
 severity: medium
-status: open
+status: fixed
 labels: [replication, flush, race, durability]
 files:
   - "src/main/java/org/openmesh/vm/runtime/OpenMeshNode.java:1246"
@@ -50,4 +50,9 @@ The snapshot id and mailbox version are read non-atomically.
 
 ## Fix
 
-<!-- Filled in the same commit as the fix. -->
+`ActorCell.ackMailboxSnapshot(snapshotId, version)` atomically checks that the ack names the
+current full snapshot and advances the synced mailbox watermark; `markSyncSent` now uses the same
+monitor. The separate id/version reads in `onStateAck` are gone. Added
+`FlushCoalescingTest.anOlderAckCannotMarkANewerMailboxSynced`.
+
+Verification: `.\mvnw.cmd test` → 123 tests, 0 failures.

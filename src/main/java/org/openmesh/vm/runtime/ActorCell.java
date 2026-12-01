@@ -214,7 +214,8 @@ final class ActorCell {
         return syncIds.incrementAndGet();
     }
 
-    void markSyncSent(long stateVersion, long mailboxVersion, boolean included, long snapshotId) {
+    synchronized void markSyncSent(long stateVersion, long mailboxVersion, boolean included,
+                                    long snapshotId) {
         lastSentStateVersion = stateVersion;
         lastSentMailboxVersion = mailboxVersion;
         mailboxSent = included;
@@ -253,6 +254,21 @@ final class ActorCell {
     /** True once the replica acknowledged this snapshot or a newer one. */
     boolean isSnapshotAcked(long snapshotId) {
         return lastAckedFullSnapshotId >= snapshotId;
+    }
+
+    /**
+     * Atomically checks that the ack names the current full snapshot and then advances the synced
+     * mailbox watermark. A concurrent {@link #markSyncSent} for a newer snapshot must not let an
+     * older ack hide that newer mailbox.
+     */
+    synchronized boolean ackMailboxSnapshot(long snapshotId, long ackVersion) {
+        if (snapshotId == 0 || snapshotId != lastMailboxSnapshotId
+                || ackVersion < lastMailboxSnapshotVersion) {
+            return false;
+        }
+        lastSyncedMailboxVersion = Math.max(lastSyncedMailboxVersion,
+                lastMailboxSnapshotMailboxVersion);
+        return true;
     }
 
     synchronized void abortFullSnapshot(long snapshotId) {
