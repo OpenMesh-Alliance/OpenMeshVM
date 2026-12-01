@@ -160,6 +160,33 @@ class KeyspaceTest {
     }
 
     @Test
+    void sameKeyCreatesAtCapacityReturnExisting() throws Exception {
+        int maxKeys = 1;
+        int creators = 32;
+        StoreAllocator allocator = new StoreAllocator(1 << 20);
+        Keyspace keyspace = new Keyspace(allocator, maxKeys, 8);
+
+        byte[] key = {42};
+        List<Future<StoreEntry>> futures = new ArrayList<>();
+        try (ExecutorService pool = Executors.newFixedThreadPool(creators)) {
+            for (int i = 0; i < creators; i++) {
+                futures.add(pool.submit(() -> keyspace.getOrCreate(key, TYPE, HLC)));
+            }
+            StoreEntry first = null;
+            for (Future<StoreEntry> future : futures) {
+                StoreEntry entry = future.get(); // must not throw, even at capacity
+                if (first == null) {
+                    first = entry;
+                }
+                assertSame(first, entry);
+            }
+        }
+
+        assertTrue(keyspace.size() >= 0);
+        assertEquals(1, keyspace.size());
+    }
+
+    @Test
     void bytesTracksRetainedState() {
         StoreAllocator allocator = new StoreAllocator(1 << 20);
         Keyspace keyspace = new Keyspace(allocator, 100, 8);

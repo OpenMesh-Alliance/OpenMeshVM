@@ -49,10 +49,11 @@ final class Keyspace {
 
     /**
      * Returns the existing entry for {@code key}, creating one with the given type envelope if
-     * absent. Capacity is reserved atomically before the entry is created, so {@code maxKeys} is
-     * an exact bound even under concurrent creators of distinct keys; a reservation is rolled
-     * back when a concurrent creator wins the same key. Creating beyond {@code maxKeys} throws
-     * {@link IllegalStateException}.
+     * absent. The creation reserves capacity inside {@code computeIfAbsent}, whose mapping
+     * function runs at most once per key and only when the key is absent, so a concurrent creator
+     * of the same key returns the existing entry (never a spurious "key limit reached") while
+     * {@code maxKeys} stays an exact bound across distinct keys. Creating beyond {@code maxKeys}
+     * throws {@link IllegalStateException}.
      */
     StoreEntry getOrCreate(byte[] key, CrdtType type, Hlc typeHlc) {
         Objects.requireNonNull(key, "key");
@@ -62,18 +63,10 @@ final class Keyspace {
         ByteKey byteKey = new ByteKey(key);
         ConcurrentHashMap<ByteKey, StoreEntry> shard =
                 shards.computeIfAbsent(shardFor(key), s -> new ConcurrentHashMap<>());
-        StoreEntry existing = shard.get(byteKey);
-        if (existing != null) {
-            return existing;
-        }
-        reserve();
-        StoreEntry entry = new StoreEntry(byteKey, type, typeHlc);
-        StoreEntry raced = shard.putIfAbsent(byteKey, entry);
-        if (raced != null) {
-            size.decrementAndGet(); // a concurrent creator won; release our reservation
-            return raced;
-        }
-        return entry;
+        return shard.computeIfAbsent(byteKey, k -> {
+            reserve();
+            return new StoreEntry(k, type, typeHlc);
+        });
     }
 
     /**
@@ -168,7 +161,9 @@ final class Keyspace {
 
     /**
      * Reserves one key slot, throwing when {@code maxKeys} is reached. The reservation is a CAS
-     * on {@code size}, so two concurrent creators can never both observe room and overshoot.
+     * on {@code size}, so two concurrent creators can never both observe room and overshoot. It
+     * is called only from inside {@code computeIfAbsent}'s mapping function, so it runs at most
+     * once per created key and never leaks when a distinct key is rejected at capacity.
      */
     private void reserve() {
         while (true) {
