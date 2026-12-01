@@ -3,7 +3,7 @@ id: SEC-014
 title: "Bound placement epochs and use checked increment arithmetic"
 category: bug
 severity: medium
-status: open
+status: fixed
 labels: [security, directory, epoch, overflow, routing]
 files:
   - "src/main/java/org/openmesh/vm/runtime/Placement.java:18"
@@ -78,3 +78,9 @@ The relative bound only applies when the actor is already known. A placement or 
 - Repro: a member sends `Placement("squat", "evil", MAX_EPOCH)`; `createActor("squat", ...)` then throws `actor already exists: squat`.
 
 Acceptance: an unknown actor also has a small fresh-epoch bound; a regression poisons an id before creation and then creates and moves it successfully.
+
+## Fix (2026-12-01, round 2)
+
+`epochWithinStep` now applies the same 1,000,000 bound to an actor with no known placement, so one frame can no longer reserve an uncreated id at the absolute limit. Legitimate actors start at epoch 1, so only an arbitrary jump is refused. `EpochBoundTest.aPoisonedUnknownIdCanStillBeCreated` poisons a fresh id through both `PLACEMENT` and `STATE_SYNC`, asserts both are rejected, then creates and moves that id.
+
+Verification: `.\mvnw.cmd test`.

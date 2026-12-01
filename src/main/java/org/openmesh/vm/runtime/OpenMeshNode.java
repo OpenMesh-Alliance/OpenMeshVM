@@ -2243,11 +2243,17 @@ public final class OpenMeshNode implements AutoCloseable {
         return epoch > 0 && epoch <= MAX_EPOCH;
     }
 
-    /** True when an epoch is not an arbitrary jump above what this node already knows. */
+    /**
+     * True when an epoch is not an arbitrary jump above what this node already knows.
+     *
+     * <p>For an actor this node has never heard of there is no anchor, so the fresh bound is the
+     * largest plausible number of moves. Without it, one frame at `MAX_EPOCH` would reserve an
+     * uncreated id forever; legitimate actors are created at epoch 1 and move by one.</p>
+     */
     private boolean epochWithinStep(ActorId actor, long epoch) {
         Placement existing = directory.get(actor).orElse(null);
         if (existing == null) {
-            return true;
+            return epoch <= MAX_EPOCH_STEP;
         }
         return epoch <= existing.epoch() || epoch - existing.epoch() <= MAX_EPOCH_STEP;
     }
