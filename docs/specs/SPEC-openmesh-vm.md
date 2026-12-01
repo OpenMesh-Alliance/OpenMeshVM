@@ -121,8 +121,8 @@ Message types:
 | `PLACEMENT` | actorId, nodeId, epoch, durable, type | broadcast |
 | `TELL` | actorId, messageId, payload | sender → owner |
 | `TELL_ACK` | actorId, messageId | owner → sender |
-| `STATE_SYNC` | actorId, ownerNode, epoch, durable, type, version, mailboxIncluded, mailboxVersion, stateBytes, mailbox | owner → replica |
-| `STATE_ACK` | actorId, version | replica → owner |
+| `STATE_SYNC` | actorId, ownerNode, epoch, durable, type, version, mailboxIncluded, mailboxVersion, stateBytes, mailbox, snapshotId | owner → replica |
+| `STATE_ACK` | actorId, version, snapshotId | replica → owner |
 | `TRANSFER` | actorId, epoch, durable, type, version, stateBytes, mailbox | owner → target |
 | `TRANSFER_ACK` | actorId, epoch | target → owner |
 | `MAILBOX_PUSH` | actorId, epoch, mailbox | owner → target |
@@ -134,7 +134,7 @@ Message types:
 | `FLUSH` | actorId, requestId | any → owner |
 | `FLUSH_REPLY` | requestId, ok, version, error | owner → requester |
 
-A mailbox is encoded as `int count`, then per message: `long messageId`, `string sender`, `bytes payload`. A `STATE_SYNC` with `mailboxIncluded = false` carries an empty mailbox list and keeps the replica's existing mailbox.
+A mailbox is encoded as `int count`, then per message: `long messageId`, `string sender`, `bytes payload`. A `STATE_SYNC` with `mailboxIncluded = false` carries an empty mailbox list and keeps the replica's existing mailbox. Every state sync carries a unique `snapshotId`, echoed by `STATE_ACK`; a flush completes only when the ack names the snapshot that included its mailbox.
 
 Unknown message types decode to an internal `Unknown` marker, are logged at `DEBUG`, and the frame is skipped; the connection stays open (forward compatibility). Encoding an unknown type is rejected.
 

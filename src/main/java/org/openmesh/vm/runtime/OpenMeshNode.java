@@ -565,13 +565,15 @@ public final class OpenMeshNode implements AutoCloseable {
             return version;
         }
         CompletableFuture<Long> future = new CompletableFuture<>();
-        FlushWaiter waiter = new FlushWaiter(version, null, 0, future, System.nanoTime());
+        long snapshotId = cell.nextSnapshotId();
+        FlushWaiter waiter = new FlushWaiter(version, null, 0, future, System.nanoTime(),
+                snapshotId);
         if (!addFlushWaiter(actor, waiter)) {
             throw new IllegalStateException("too many pending flushes");
         }
         // Snapshotting may wait on a busy actor; do it off the caller thread so the caller's
         // timeout is real.
-        actorExecutor.execute(() -> sendSync(cell, true));
+        actorExecutor.execute(() -> sendSync(cell, true, snapshotId));
         try {
             return future.get(timeout.toMillis(), TimeUnit.MILLISECONDS);
         } catch (TimeoutException e) {
@@ -700,7 +702,8 @@ public final class OpenMeshNode implements AutoCloseable {
                 + 4 + utf8Length(type)
                 + 8 + 1 + 8
                 + 4 + state.length
-                + 4;
+                + 4
+                + 8;
         for (Message message : mailbox) {
             size += 8 + 4 + utf8Length(message.sender()) + 4 + message.payloadDirect().length;
         }
@@ -730,6 +733,10 @@ public final class OpenMeshNode implements AutoCloseable {
     }
 
     private void sendSync(ActorCell cell, boolean includeMailbox) {
+        sendSync(cell, includeMailbox, cell.nextSnapshotId());
+    }
+
+    private void sendSync(ActorCell cell, boolean includeMailbox, long snapshotId) {
         String replica = cell.replicaNode();
         if (replica == null) {
             return;
@@ -762,10 +769,10 @@ public final class OpenMeshNode implements AutoCloseable {
                             + "); keeping the mailbox unsynced");
             return;
         }
-        cell.markSyncSent(version, mailboxVersion, includeMailbox);
+        cell.markSyncSent(version, mailboxVersion, includeMailbox, snapshotId);
         send(replica, new WireMessage.StateSync(cell.id(), selfId, epoch,
                 cell.durable(), cell.type(), version, includeMailbox,
-                mailboxVersion, state, mailbox));
+                mailboxVersion, state, mailbox, snapshotId));
     }
 
     private void heartbeatTick() {
@@ -1119,7 +1126,7 @@ public final class OpenMeshNode implements AutoCloseable {
                             + effective.nodeId() + " epoch " + effective.epoch());
         }
         if (acknowledge) {
-            send(from, new WireMessage.StateAck(sync.actor(), sync.version()));
+            send(from, new WireMessage.StateAck(sync.actor(), sync.version(), sync.snapshotId()));
         } else {
             LOG.log(System.Logger.Level.WARNING,
                     "[" + selfId + "] not acknowledging discarded sync for " + sync.actor()
@@ -1143,8 +1150,10 @@ public final class OpenMeshNode implements AutoCloseable {
         if (ack.version() >= cell.version()) {
             cell.clearDirty();
         }
-        if (ack.version() >= cell.lastSentStateVersion() && cell.wasMailboxSent()) {
-            cell.markMailboxSynced(cell.lastSentMailboxVersion());
+        if (ack.snapshotId() != 0
+                && ack.snapshotId() == cell.lastMailboxSnapshotId()
+                && ack.version() >= cell.lastMailboxSnapshotVersion()) {
+            cell.markMailboxSynced(cell.lastMailboxSnapshotMailboxVersion());
         }
         List<FlushWaiter> waiters = flushWaiters.get(ack.actor());
         if (waiters == null) {
@@ -1154,7 +1163,8 @@ public final class OpenMeshNode implements AutoCloseable {
             var iterator = waiters.iterator();
             while (iterator.hasNext()) {
                 FlushWaiter waiter = iterator.next();
-                if (waiter.version <= ack.version()) {
+                if (waiter.version <= ack.version()
+                        && waiter.snapshotId == ack.snapshotId()) {
                     iterator.remove();
                     flushWaiterCount.decrementAndGet();
                     cancel(waiter.timeout);
@@ -1411,14 +1421,15 @@ public final class OpenMeshNode implements AutoCloseable {
             send(from, new WireMessage.FlushReply(flush.requestId(), true, version, ""));
             return;
         }
+        long snapshotId = cell.nextSnapshotId();
         FlushWaiter waiter = new FlushWaiter(version, from, flush.requestId(),
-                new CompletableFuture<>(), System.nanoTime());
+                new CompletableFuture<>(), System.nanoTime(), snapshotId);
         if (!addFlushWaiter(flush.actor(), waiter)) {
             send(from, new WireMessage.FlushReply(flush.requestId(), false, 0,
                     "too many pending flushes"));
             return;
         }
-        actorExecutor.execute(() -> sendSync(cell, true));
+        actorExecutor.execute(() -> sendSync(cell, true, snapshotId));
     }
 
     private void completeReply(long requestId, String from, WireMessage reply) {
@@ -1867,15 +1878,17 @@ public final class OpenMeshNode implements AutoCloseable {
         private final long requestId;
         private final CompletableFuture<Long> future;
         private final long createdAt;
+        private final long snapshotId;
         private volatile ScheduledFuture<?> timeout;
 
         private FlushWaiter(long version, String replyTo, long requestId,
-                            CompletableFuture<Long> future, long createdAt) {
+                            CompletableFuture<Long> future, long createdAt, long snapshotId) {
             this.version = version;
             this.replyTo = replyTo;
             this.requestId = requestId;
             this.future = future;
             this.createdAt = createdAt;
+            this.snapshotId = snapshotId;
         }
     }
 

@@ -28,10 +28,19 @@ public sealed interface WireMessage {
 
     record StateSync(ActorId actor, String ownerNode, long epoch, boolean durable, String type,
                      long version, boolean mailboxIncluded, long mailboxVersion, byte[] state,
-                     List<Message> mailbox) implements WireMessage {
+                     List<Message> mailbox, long snapshotId) implements WireMessage {
+        public StateSync(ActorId actor, String ownerNode, long epoch, boolean durable,
+                         String type, long version, boolean mailboxIncluded, long mailboxVersion,
+                         byte[] state, List<Message> mailbox) {
+            this(actor, ownerNode, epoch, durable, type, version, mailboxIncluded,
+                    mailboxVersion, state, mailbox, 0L);
+        }
     }
 
-    record StateAck(ActorId actor, long version) implements WireMessage {
+    record StateAck(ActorId actor, long version, long snapshotId) implements WireMessage {
+        public StateAck(ActorId actor, long version) {
+            this(actor, version, 0L);
+        }
     }
 
     record Transfer(ActorId actor, long epoch, boolean durable, String type, long version,

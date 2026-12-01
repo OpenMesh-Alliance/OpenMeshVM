@@ -129,11 +129,13 @@ public final class Codec {
                         out.writeLong(sync.mailboxVersion());
                         writeBytes(out, sync.state());
                         writeMailbox(out, sync.mailbox());
+                        out.writeLong(sync.snapshotId());
                     }
                     case WireMessage.StateAck ack -> {
                         out.writeByte(STATE_ACK);
                         writeString(out, ack.actor().value());
                         out.writeLong(ack.version());
+                        out.writeLong(ack.snapshotId());
                     }
                     case WireMessage.Transfer transfer -> {
                         out.writeByte(TRANSFER);
@@ -249,9 +251,11 @@ public final class Codec {
                         in.readBoolean(),
                         in.readLong(),
                         readBytes(in),
-                        readMailbox(in));
+                        readMailbox(in),
+                        in.readLong());
                 case STATE_ACK -> new WireMessage.StateAck(
                         ActorId.of(readString(in)),
+                        in.readLong(),
                         in.readLong());
                 case TRANSFER -> new WireMessage.Transfer(
                         ActorId.of(readString(in)),

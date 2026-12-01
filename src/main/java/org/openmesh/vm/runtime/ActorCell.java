@@ -6,6 +6,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 import org.openmesh.vm.api.Actor;
 import org.openmesh.vm.api.ActorContext;
@@ -69,6 +70,9 @@ final class ActorCell {
     private volatile long lastSentStateVersion;
     private volatile long lastSentMailboxVersion;
     private volatile boolean mailboxSent;
+    private volatile long lastMailboxSnapshotId;
+    private volatile long lastMailboxSnapshotVersion;
+    private volatile long lastMailboxSnapshotMailboxVersion;
     private volatile boolean replicaSynced;
     private volatile long mailboxVersion;
     private volatile long lastSyncedMailboxVersion;
@@ -79,6 +83,7 @@ final class ActorCell {
     private boolean frozen;
     private boolean closed;
     private final AtomicBoolean syncScheduled = new AtomicBoolean();
+    private final AtomicLong syncIds = new AtomicLong();
 
     ActorCell(ActorId id, String type, String ownerNode, long epoch, boolean durable,
               Actor behavior, ActorState state, ActorContext context, int maxMailboxSize,
@@ -192,10 +197,31 @@ final class ActorCell {
         }
     }
 
-    void markSyncSent(long stateVersion, long mailboxVersion, boolean included) {
+    long nextSnapshotId() {
+        return syncIds.incrementAndGet();
+    }
+
+    void markSyncSent(long stateVersion, long mailboxVersion, boolean included, long snapshotId) {
         lastSentStateVersion = stateVersion;
         lastSentMailboxVersion = mailboxVersion;
         mailboxSent = included;
+        if (included) {
+            lastMailboxSnapshotId = snapshotId;
+            lastMailboxSnapshotVersion = stateVersion;
+            lastMailboxSnapshotMailboxVersion = mailboxVersion;
+        }
+    }
+
+    long lastMailboxSnapshotId() {
+        return lastMailboxSnapshotId;
+    }
+
+    long lastMailboxSnapshotVersion() {
+        return lastMailboxSnapshotVersion;
+    }
+
+    long lastMailboxSnapshotMailboxVersion() {
+        return lastMailboxSnapshotMailboxVersion;
     }
 
     long lastSentStateVersion() {
