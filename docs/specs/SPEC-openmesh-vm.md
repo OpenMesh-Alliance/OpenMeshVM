@@ -171,7 +171,8 @@ Node:    java -cp target/classes org.openmesh.vm.cli.NodeMain --id a --port 7001
 ```
 
 `NodeMain` flags: `--id`, `--port`, `--peers id@host:port,...`,
-`--failure-timeout-ms <n>` (default 1500), `--call-timeout-ms <n>` (default 5000).
+`--failure-timeout-ms <n>` (default 1500), `--call-timeout-ms <n>` (default 5000),
+`--log-level INFO|DEBUG|WARN|ERROR` (default `INFO`; `DEBUG` maps to JUL `FINE`).
 
 The process serves until `STOP`/`QUIT` or SIGTERM/SIGINT, whichever comes first. Reaching EOF on stdin does not stop it: service managers commonly provide `/dev/null` or no stdin at all. A shutdown hook closes the node exactly once, sends `LEAVE`, and waits briefly for the outbound queue.
 

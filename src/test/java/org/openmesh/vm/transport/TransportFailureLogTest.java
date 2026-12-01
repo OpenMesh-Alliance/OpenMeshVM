@@ -35,8 +35,9 @@ class TransportFailureLogTest {
             assertTrue(handler.records.stream().anyMatch(record ->
                             record.getLevel() == Level.WARNING
                                     && record.getMessage().contains("Tell")
-                                    && record.getMessage().contains("ghost")),
-                    "a failed non-heartbeat send must log WARN");
+                                    && record.getMessage().contains("ghost")
+                                    && record.getMessage().contains("[a]")),
+                    "a failed non-heartbeat send must log WARN with the node id");
         } finally {
             logger.removeHandler(handler);
             logger.setLevel(previous);

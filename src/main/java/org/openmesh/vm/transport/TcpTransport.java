@@ -439,7 +439,7 @@ public final class TcpTransport implements Transport {
         } catch (ProtocolException e) {
             if (running.get()) {
                 LOG.log(System.Logger.Level.WARNING,
-                        "protocol error from " + peerId + "; closing the session: "
+                        "[" + selfId + "] protocol error from " + peerId + "; closing the session: "
                                 + e.getMessage());
             }
         } catch (IOException e) {
@@ -602,7 +602,7 @@ public final class TcpTransport implements Transport {
                 if (now - previous > 1_000_000_000L
                         && lastDropWarnNanos.compareAndSet(previous, now)) {
                     LOG.log(System.Logger.Level.WARNING,
-                            "outbound " + outboundClass(message).label + " queue for " + peerId
+                            "[" + selfId + "] outbound " + outboundClass(message).label + " queue for " + peerId
                                     + " is full; dropping "
                                     + message.getClass().getSimpleName() + " frames");
                 }

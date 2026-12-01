@@ -213,7 +213,7 @@ public final class OpenMeshNode implements AutoCloseable {
             task.run();
         } catch (Throwable failure) {
             LOG.log(System.Logger.Level.ERROR,
-                    name + " tick failed but will run again: " + failure, failure);
+                    "[" + selfId + "] " + name + " tick failed but will run again: " + failure, failure);
         }
     }
 
@@ -737,7 +737,7 @@ public final class OpenMeshNode implements AutoCloseable {
             if (now > push.deadline) {
                 if (pendingPushes.remove(entry.getKey(), push)) {
                     LOG.log(System.Logger.Level.ERROR,
-                            "mailbox push for " + push.actor + " to " + push.targetNode
+                            "[" + selfId + "] mailbox push for " + push.actor + " to " + push.targetNode
                                     + " timed out; " + push.messages.size()
                                     + " late messages could not be delivered");
                     failMove(push.actor, "mailbox push timed out for " + push.actor);
@@ -919,7 +919,7 @@ public final class OpenMeshNode implements AutoCloseable {
                 onPlacement(placement);
             } catch (RuntimeException e) {
                 LOG.log(System.Logger.Level.ERROR,
-                        "failed to handle " + message + ": " + e, e);
+                        "[" + selfId + "] failed to handle " + message + ": " + e, e);
             }
             return;
         }
@@ -1064,7 +1064,7 @@ public final class OpenMeshNode implements AutoCloseable {
                         "ignoring unknown wire type " + unknown.type());
             }
         } catch (RuntimeException e) {
-            LOG.log(System.Logger.Level.ERROR, "failed to handle " + message + ": " + e, e);
+            LOG.log(System.Logger.Level.ERROR, "[" + selfId + "] failed to handle " + message + ": " + e, e);
         }
     }
 
@@ -1202,7 +1202,7 @@ public final class OpenMeshNode implements AutoCloseable {
         if (directory.get(placement.actor()).isEmpty()
                 && directory.size() >= maxDirectoryEntries) {
             LOG.log(System.Logger.Level.WARNING,
-                    "dropping placement for " + placement.actor()
+                    "[" + selfId + "] dropping placement for " + placement.actor()
                             + ": directory limit reached");
             return;
         }
@@ -1269,7 +1269,7 @@ public final class OpenMeshNode implements AutoCloseable {
         }
         if (sync.state().length > allocator.blockSize() || sync.version() < 0) {
             LOG.log(System.Logger.Level.WARNING,
-                    "rejecting replica snapshot for " + sync.actor() + ": state "
+                    "[" + selfId + "] rejecting replica snapshot for " + sync.actor() + ": state "
                             + sync.state().length + " exceeds capacity "
                             + allocator.blockSize() + " or invalid version "
                             + sync.version());
@@ -1281,7 +1281,7 @@ public final class OpenMeshNode implements AutoCloseable {
         }
         if (sync.mailbox().size() > maxMailboxSize || mailboxBytes > maxMailboxBytes) {
             LOG.log(System.Logger.Level.WARNING,
-                    "rejecting replica snapshot for " + sync.actor() + ": mailbox "
+                    "[" + selfId + "] rejecting replica snapshot for " + sync.actor() + ": mailbox "
                             + sync.mailbox().size() + " messages / " + mailboxBytes
                             + " bytes exceeds limit " + maxMailboxSize + " / "
                             + maxMailboxBytes);
@@ -1289,14 +1289,14 @@ public final class OpenMeshNode implements AutoCloseable {
         }
         if (!replicas.containsKey(sync.actor()) && replicas.size() >= maxReplicas) {
             LOG.log(System.Logger.Level.WARNING,
-                    "rejecting replica for " + sync.actor() + ": replica limit reached ("
+                    "[" + selfId + "] rejecting replica for " + sync.actor() + ": replica limit reached ("
                             + maxReplicas + ")");
             return;
         }
         if (directory.get(sync.actor()).isEmpty()
                 && directory.size() >= maxDirectoryEntries) {
             LOG.log(System.Logger.Level.WARNING,
-                    "rejecting replica for " + sync.actor()
+                    "[" + selfId + "] rejecting replica for " + sync.actor()
                             + ": directory limit reached");
             return;
         }
@@ -1354,7 +1354,7 @@ public final class OpenMeshNode implements AutoCloseable {
             }
         } else if (effective != null) {
             LOG.log(System.Logger.Level.WARNING,
-                    "discarding sync for " + sync.actor() + " from " + sync.ownerNode()
+                    "[" + selfId + "] discarding sync for " + sync.actor() + " from " + sync.ownerNode()
                             + " epoch " + sync.epoch() + "; current owner is "
                             + effective.nodeId() + " epoch " + effective.epoch());
         }
@@ -1423,12 +1423,12 @@ public final class OpenMeshNode implements AutoCloseable {
         Supplier<Actor> factory = actorTypes.get(transfer.type());
         if (factory == null) {
             LOG.log(System.Logger.Level.ERROR,
-                    "cannot install " + transfer.actor() + ": unknown type");
+                    "[" + selfId + "] cannot install " + transfer.actor() + ": unknown type");
             return;
         }
         if (transfer.state().length > allocator.blockSize()) {
             LOG.log(System.Logger.Level.WARNING,
-                    "rejecting transfer of " + transfer.actor() + ": state "
+                    "[" + selfId + "] rejecting transfer of " + transfer.actor() + ": state "
                             + transfer.state().length + " exceeds capacity "
                             + allocator.blockSize());
             return;
@@ -1476,7 +1476,7 @@ public final class OpenMeshNode implements AutoCloseable {
                 cell.dispose();
             }
             LOG.log(System.Logger.Level.WARNING,
-                    "cannot install transferred actor " + transfer.actor() + ": " + e, e);
+                    "[" + selfId + "] cannot install transferred actor " + transfer.actor() + ": " + e, e);
             return;
         }
         cell.freeze();
@@ -1567,7 +1567,7 @@ public final class OpenMeshNode implements AutoCloseable {
         if (!send(push.targetNode, new WireMessage.MailboxPush(push.actor, push.epoch,
                 push.messages))) {
             LOG.log(System.Logger.Level.WARNING,
-                    "cannot push " + push.messages.size() + " late messages for "
+                    "[" + selfId + "] cannot push " + push.messages.size() + " late messages for "
                             + push.actor + " to " + push.targetNode);
         }
     }
@@ -1741,7 +1741,7 @@ public final class OpenMeshNode implements AutoCloseable {
                     handleReplicaDeath(peer);
                 } catch (RuntimeException e) {
                     LOG.log(System.Logger.Level.WARNING,
-                            "repair after losing " + peer + " failed: " + e, e);
+                            "[" + selfId + "] repair after losing " + peer + " failed: " + e, e);
                 }
             });
         } catch (RejectedExecutionException e) {
@@ -1777,7 +1777,7 @@ public final class OpenMeshNode implements AutoCloseable {
                     sendDirectoryTo(peer);
                 } catch (RuntimeException e) {
                     LOG.log(System.Logger.Level.WARNING,
-                            "reconciliation after " + peer + " restarted failed: " + e, e);
+                            "[" + selfId + "] reconciliation after " + peer + " restarted failed: " + e, e);
                 }
             });
         } catch (RejectedExecutionException e) {
@@ -1883,7 +1883,7 @@ public final class OpenMeshNode implements AutoCloseable {
                 scheduleReplicaRepair(cell.id());
             } else {
                 LOG.log(System.Logger.Level.WARNING,
-                        "actor " + cell.id() + " lost its replica " + deadNode
+                        "[" + selfId + "] actor " + cell.id() + " lost its replica " + deadNode
                                 + " and has no replacement; it is no longer durable");
                 failFlushWaiters(cell.id(),
                         "replica " + deadNode + " died and no replacement is available");
@@ -1932,7 +1932,7 @@ public final class OpenMeshNode implements AutoCloseable {
             }
             if (data.state().length > allocator.blockSize()) {
                 LOG.log(System.Logger.Level.WARNING,
-                        "cannot promote " + data.actor() + ": replica state "
+                        "[" + selfId + "] cannot promote " + data.actor() + ": replica state "
                                 + data.state().length + " exceeds capacity "
                                 + allocator.blockSize());
                 replicas.remove(data.actor());
@@ -1947,7 +1947,7 @@ public final class OpenMeshNode implements AutoCloseable {
                             "promotion skipped during shutdown: " + e.getMessage());
                 } else {
                     LOG.log(System.Logger.Level.ERROR,
-                            "promotion of " + data.actor() + " failed: " + e, e);
+                            "[" + selfId + "] promotion of " + data.actor() + " failed: " + e, e);
                 }
                 replicas.remove(data.actor());
             }
@@ -1961,7 +1961,7 @@ public final class OpenMeshNode implements AutoCloseable {
         }
         if (data.epoch() >= MAX_EPOCH) {
             LOG.log(System.Logger.Level.ERROR,
-                    "cannot promote " + data.actor() + ": replica epoch " + data.epoch()
+                    "[" + selfId + "] cannot promote " + data.actor() + ": replica epoch " + data.epoch()
                             + " is at the safe limit");
             replicas.remove(data.actor());
             return;
@@ -1969,7 +1969,7 @@ public final class OpenMeshNode implements AutoCloseable {
         Supplier<Actor> factory = actorTypes.get(data.type());
         if (factory == null) {
             LOG.log(System.Logger.Level.ERROR,
-                    "cannot promote " + data.actor() + ": unknown type " + data.type());
+                    "[" + selfId + "] cannot promote " + data.actor() + ": unknown type " + data.type());
             replicas.remove(data.actor());
             return;
         }
@@ -1983,7 +1983,7 @@ public final class OpenMeshNode implements AutoCloseable {
                 cell.dispose();
                 replicas.remove(data.actor());
                 LOG.log(System.Logger.Level.WARNING,
-                        "cannot promote " + data.actor() + ": replica mailbox exceeds the bound");
+                        "[" + selfId + "] cannot promote " + data.actor() + ": replica mailbox exceeds the bound");
                 return;
             }
         }
@@ -2069,7 +2069,7 @@ public final class OpenMeshNode implements AutoCloseable {
             actorExecutor.execute(cell::process);
         } catch (RejectedExecutionException e) {
             LOG.log(System.Logger.Level.WARNING,
-                    "executor rejected actor " + cell.id() + "; its messages will not run");
+                    "[" + selfId + "] executor rejected actor " + cell.id() + "; its messages will not run");
         }
     }
 
@@ -2173,7 +2173,7 @@ public final class OpenMeshNode implements AutoCloseable {
         } catch (RuntimeException e) {
             System.Logger.Level level = message instanceof WireMessage.Heartbeat
                     ? System.Logger.Level.DEBUG : System.Logger.Level.WARNING;
-            LOG.log(level, "send of " + message.getClass().getSimpleName() + " to " + nodeId
+            LOG.log(level, "[" + selfId + "] send of " + message.getClass().getSimpleName() + " to " + nodeId
                     + " failed: " + e.getMessage());
             return false;
         }
@@ -2550,5 +2550,4 @@ public final class OpenMeshNode implements AutoCloseable {
     private record PeerAddress(String host, int port) {
     }
 }
-
 

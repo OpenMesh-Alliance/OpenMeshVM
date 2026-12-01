@@ -43,3 +43,22 @@ Attribution is inconsistent and DEBUG requires external JUL knowledge.
 The remaining operational warnings now carry `[selfId]`, including unknown-actor drops, pending-tell limits/expiry, accept/handshake failures, and outbound send failures. `NodeMain` accepts `--log-level INFO|DEBUG|WARN|ERROR` and maps DEBUG to JUL `FINE`.
 
 Tests: `NodeLogAttributionTest.operationalWarningsNameTheNode`; CLI check `"STOP" | java ... --log-level DEBUG` prints `READY a <port>`. Verification: `.\mvnw.cmd test` (107 tests, 0 failures).
+
+## Regression (2026-12-01, round 2)
+
+The fix claimed `[selfId]` on outbound send failures, but several operational paths still omit it, and `--log-level` is not in the documented flag list.
+
+- `src/main/java/org/openmesh/vm/runtime/OpenMeshNode.java:2176` - outbound send-failure WARN has no node id.
+- `src/main/java/org/openmesh/vm/runtime/OpenMeshNode.java:1885` - replica-loss WARN has no node id.
+- `src/main/java/org/openmesh/vm/runtime/OpenMeshNode.java:921` - placement-handler ERROR has no node id.
+- `src/main/java/org/openmesh/vm/transport/TcpTransport.java:441` - protocol-error WARN has no node id.
+- `src/main/java/org/openmesh/vm/transport/TcpTransport.java:604` - outbound-queue-full WARN has no node id.
+- `docs/specs/SPEC-openmesh-vm.md:173` and `README.md` - `--log-level` exists in `NodeMain` but is not documented.
+
+Acceptance: the named paths carry `[selfId]`, `NodeLogAttributionTest` covers send-failure and replica-loss, and SPEC/README list `--log-level` with values and default.
+
+## Fix (2026-12-01, round 2)
+
+Every remaining operational WARN/ERROR in `OpenMeshNode` (send failures, replica loss, placement/handler failures, transfer/repair/promotion paths, queue overflow) now starts with `[selfId]`; `TcpTransport` protocol errors and outbound-queue overflow do the same. `NodeLogAttributionTest` adds a lost-replica case and `TransportFailureLogTest` requires `[a]` on the send-failure warning. SPEC §5 and README document `--log-level INFO|DEBUG|WARN|ERROR` (default `INFO`, `DEBUG` maps to JUL `FINE`).
+
+Verification: `.\mvnw.cmd test` (136 tests, 0 failures).
