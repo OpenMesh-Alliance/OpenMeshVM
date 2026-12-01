@@ -281,7 +281,7 @@ public final class OpenMeshNode implements AutoCloseable {
         if (!(reply instanceof WireMessage.QueryReply queryReply) || !queryReply.found()) {
             throw new IllegalStateException("actor not found: " + actor);
         }
-        return new StateSnapshot(actor, queryReply.ownerNode(), queryReply.version(),
+        return StateSnapshot.trusted(actor, queryReply.ownerNode(), queryReply.version(),
                 queryReply.state(), queryReply.mailboxSize());
     }
 
@@ -1782,7 +1782,7 @@ public final class OpenMeshNode implements AutoCloseable {
         actorExecutor.execute(() -> {
             try {
                 ActorCell.StateView view = cell.stateView();
-                future.complete(new StateSnapshot(actor, selfId, view.version(),
+                future.complete(StateSnapshot.trusted(actor, selfId, view.version(),
                         view.state(), view.mailboxSize()));
             } catch (RuntimeException e) {
                 future.completeExceptionally(e);

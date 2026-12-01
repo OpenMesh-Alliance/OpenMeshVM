@@ -9,12 +9,6 @@ record ReplicaData(ActorId actor, String ownerNode, long epoch, boolean durable,
                    long version, long mailboxVersion, byte[] state, List<Message> mailbox) {
 
     ReplicaData {
-        state = state.clone();
         mailbox = List.copyOf(mailbox);
-    }
-
-    @Override
-    public byte[] state() {
-        return state.clone();
     }
 }
