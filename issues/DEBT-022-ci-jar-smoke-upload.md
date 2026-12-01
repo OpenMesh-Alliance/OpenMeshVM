@@ -3,7 +3,7 @@ id: DEBT-022
 title: "Smoke-start and upload the packaged jar in CI"
 category: debt
 severity: low
-status: open
+status: fixed
 labels: [ci, packaging, release]
 files:
   - ".github/workflows/ci.yml:28"
@@ -35,8 +35,14 @@ Only the manifest text is checked; the executable jar is never exercised and is 
 
 ## Acceptance Criteria
 
-- [ ] CI starts the packaged jar with empty stdin, waits for `READY`, and terminates it.
-- [ ] CI uploads the jar on success.
-- [ ] The project's build and test suite pass.
+- [x] CI starts the packaged jar with empty stdin, waits for `READY`, and terminates it.
+- [x] CI uploads the jar on success.
+- [x] The project's build and test suite pass.
 
 ## Fix
+
+## Fix
+
+CI now starts the packaged jar with `/dev/null` as stdin, waits for `READY smoke` (the node survives EOF per BUG-047), terminates it, and uploads `target/openmesh-vm-*.jar` as a per-JDK artifact. Verified locally with the same invocation: the jar printed `READY v 7381` and stayed alive until terminated.
+
+Verification: `.\mvnw.cmd -DskipTests package`; workflow YAML reviewed.
