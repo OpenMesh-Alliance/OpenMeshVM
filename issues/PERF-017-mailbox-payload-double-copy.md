@@ -3,7 +3,7 @@ id: PERF-017
 title: "Decode mailbox payloads without a second defensive copy"
 category: debt
 severity: medium
-status: open
+status: fixed
 labels: [performance, allocation, codec, mailbox]
 files:
   - "src/main/java/org/openmesh/vm/transport/Codec.java:378"
@@ -36,8 +36,14 @@ Each decoded message allocates and copies the payload twice.
 
 ## Acceptance Criteria
 
-- [ ] Decoding a 100 × 1 KiB mailbox allocates about one payload copy, not two.
-- [ ] Public `Message.payload()` still returns a defensive copy and the wire format is unchanged.
-- [ ] The project's build and test suite pass.
+- [x] Decoding a 100 × 1 KiB mailbox allocates about one payload copy, not two.
+- [x] Public `Message.payload()` still returns a defensive copy and the wire format is unchanged.
+- [x] The project's build and test suite pass.
 
 ## Fix
+
+## Fix
+
+`Message.adopt` takes ownership of a freshly decoded array without cloning; the public constructor still copies. `Codec.readMailbox` and the inbound `TELL` path use it, so a decoded payload is allocated once. `SenderMetadataBoundTest.adoptingAPayloadAvoidsASecondCopy` asserts the adopted array is the same object, the public constructor still copies, and `payload()` stays defensive.
+
+Verification: `.\mvnw.cmd test`.

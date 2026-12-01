@@ -22,6 +22,19 @@ public final class Message {
     private final int senderBytes;
 
     public Message(long id, String sender, byte[] payload) {
+        this(id, sender, payload, false);
+    }
+
+    /**
+     * Internal fast path: takes ownership of {@code payload} without a defensive copy. Used by
+     * the wire codec and the node for arrays that were just allocated for this message. The
+     * caller must not retain or mutate the array afterwards.
+     */
+    public static Message adopt(long id, String sender, byte[] payload) {
+        return new Message(id, sender, payload, true);
+    }
+
+    private Message(long id, String sender, byte[] payload, boolean owned) {
         this.id = id;
         this.sender = Objects.requireNonNull(sender, "sender");
         if (sender.isEmpty() || sender.length() > MAX_SENDER_LENGTH) {
@@ -29,7 +42,9 @@ public final class Message {
                     "sender must be 1-" + MAX_SENDER_LENGTH + " characters");
         }
         this.senderBytes = utf8Length(sender);
-        this.payload = Objects.requireNonNull(payload, "payload").clone();
+        this.payload = owned
+                ? Objects.requireNonNull(payload, "payload")
+                : Objects.requireNonNull(payload, "payload").clone();
     }
 
     public long id() {

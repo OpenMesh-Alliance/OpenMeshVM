@@ -22,6 +22,21 @@ import org.openmesh.vm.transport.ProtocolException;
 class SenderMetadataBoundTest {
 
     @Test
+    void adoptingAPayloadAvoidsASecondCopy() {
+        byte[] payload = {1, 2, 3};
+        Message adopted = Message.adopt(1, "a", payload);
+        org.junit.jupiter.api.Assertions.assertSame(payload, adopted.payloadDirect(),
+                "the codec's fresh array must not be cloned again");
+        Message copied = new Message(2, "a", payload);
+        org.junit.jupiter.api.Assertions.assertNotSame(payload, copied.payloadDirect(),
+                "the public constructor still copies caller-owned arrays");
+        byte[] returned = copied.payload();
+        returned[0] = 9;
+        org.junit.jupiter.api.Assertions.assertEquals(1, copied.payloadDirect()[0],
+                "payload() must stay a defensive copy");
+    }
+
+    @Test
     void aMessageRejectsAnOversizedSender() {
         assertThrows(IllegalArgumentException.class,
                 () -> new Message(1, "s".repeat(Message.MAX_SENDER_LENGTH + 1), new byte[0]));

@@ -375,7 +375,7 @@ public final class Codec {
         }
         List<Message> mailbox = new ArrayList<>(count);
         for (int i = 0; i < count; i++) {
-            mailbox.add(new Message(in.readLong(),
+            mailbox.add(Message.adopt(in.readLong(),
                     readString(in, Message.MAX_SENDER_LENGTH), readBytes(in)));
         }
         return mailbox;
