@@ -61,6 +61,7 @@ public final class OpenMeshNode implements AutoCloseable {
     private final java.util.concurrent.atomic.AtomicLong pendingTellBytes =
             new java.util.concurrent.atomic.AtomicLong();
     private final int maxFlushWaiters;
+    private final int maxMoves;
     private final java.util.concurrent.atomic.AtomicInteger flushWaiterCount =
             new java.util.concurrent.atomic.AtomicInteger();
     private final int maxReplicas;
@@ -110,6 +111,7 @@ public final class OpenMeshNode implements AutoCloseable {
         this.maxPendingTells = builder.maxPendingTells;
         this.maxPendingTellBytes = builder.maxPendingTellBytes;
         this.maxFlushWaiters = builder.maxFlushWaiters;
+        this.maxMoves = builder.maxMoves;
         this.maxReplicas = builder.maxReplicas;
         this.maxDirectoryEntries = builder.maxDirectoryEntries;
         this.transport = new TcpTransport(selfId, requestedPort);
@@ -500,6 +502,10 @@ public final class OpenMeshNode implements AutoCloseable {
         if (cell.epoch() >= MAX_EPOCH) {
             return CompletableFuture.failedFuture(
                     new IllegalStateException("epoch limit reached for " + actor));
+        }
+        if (moves.size() >= maxMoves) {
+            return CompletableFuture.failedFuture(
+                    new IllegalStateException("too many in-flight moves"));
         }
         long newEpoch = cell.epoch() + 1;
         MoveContext context = new MoveContext(cell, targetNode, newEpoch);
@@ -1998,6 +2004,7 @@ public final class OpenMeshNode implements AutoCloseable {
         private int maxPendingTells = 10_000;
         private long maxPendingTellBytes = 64L * 1024 * 1024;
         private int maxFlushWaiters = 10_000;
+        private int maxMoves = 10_000;
         private int maxReplicas = 10_000;
         private int maxDirectoryEntries = 100_000;
         private Duration heartbeatInterval = Duration.ofMillis(200);
@@ -2098,6 +2105,15 @@ public final class OpenMeshNode implements AutoCloseable {
                 throw new IllegalArgumentException("maxFlushWaiters must be positive");
             }
             this.maxFlushWaiters = waiters;
+            return this;
+        }
+
+        /** Maximum concurrent in-flight moves and their retained snapshots. */
+        public Builder maxMoves(int moves) {
+            if (moves < 1) {
+                throw new IllegalArgumentException("maxMoves must be positive");
+            }
+            this.maxMoves = moves;
             return this;
         }
 
