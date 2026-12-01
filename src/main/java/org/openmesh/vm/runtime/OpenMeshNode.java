@@ -772,31 +772,8 @@ public final class OpenMeshNode implements AutoCloseable {
         }
     }
 
-    /**
-     * Approximate bytes a decoded frame retains while it waits in a per-peer queue. The queue
-     * budget is the real bound on memory; the message count alone cannot bound 16 MiB frames.
-     */
     private static long inboundRetainedBytes(WireMessage message) {
-        return switch (message) {
-            case WireMessage.Tell tell -> 48L + tell.payload().length;
-            case WireMessage.StateSync sync -> 64L + sync.state().length
-                    + mailboxRetainedBytes(sync.mailbox());
-            case WireMessage.Transfer transfer -> 48L + transfer.state().length
-                    + mailboxRetainedBytes(transfer.mailbox());
-            case WireMessage.MailboxPush push -> 32L + mailboxRetainedBytes(push.mailbox());
-            case WireMessage.Query ignored -> 64L;
-            case WireMessage.Flush ignored -> 64L;
-            case WireMessage.Move ignored -> 128L;
-            default -> 128L;
-        };
-    }
-
-    private static long mailboxRetainedBytes(List<Message> mailbox) {
-        long bytes = 0;
-        for (Message message : mailbox) {
-            bytes += message.retainedBytes();
-        }
-        return bytes;
+        return org.openmesh.vm.transport.WireSize.estimate(message);
     }
 
     private void retryTells() {

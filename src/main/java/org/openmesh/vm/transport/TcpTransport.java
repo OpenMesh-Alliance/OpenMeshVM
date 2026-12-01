@@ -37,6 +37,8 @@ public final class TcpTransport implements Transport {
     private static final int CONNECT_TIMEOUT_MS = 2_000;
     private static final int MAX_OUTBOUND_FRAMES = 4_096;
     private static final int MAX_CONTROL_FRAMES = 1_024;
+    /** Retained bytes (queued frames) allowed per peer across the data and control queues. */
+    private static final long MAX_OUTBOUND_BYTES = 64L * 1024 * 1024;
     private static final int READ_TIMEOUT_MS = 30_000;
     private static final long WRITE_TIMEOUT_NANOS = 5_000_000_000L;
     private static final long WRITE_WATCHDOG_INTERVAL_MS = 250;
@@ -100,6 +102,17 @@ public final class TcpTransport implements Transport {
     /** Frames dropped because an outbound queue was full or a write failed. */
     public long droppedFrames() {
         return droppedFrames.get();
+    }
+
+    /** Retained bytes currently queued across all peers (diagnostic). */
+    public long outboundQueuedBytes() {
+        long bytes = 0;
+        for (OutboundQueue queue : outbound.values()) {
+            synchronized (queue) {
+                bytes += queue.queuedBytes;
+            }
+        }
+        return bytes;
     }
 
     /** Diagnostic view of the current sessions, one per connected peer. */
@@ -608,6 +621,7 @@ public final class TcpTransport implements Transport {
                 new LinkedBlockingQueue<>(256);
         private final Thread worker;
         private int inFlight;
+        private long queuedBytes;
 
         private OutboundQueue(String peerId) {
             this.peerId = peerId;
@@ -618,23 +632,34 @@ public final class TcpTransport implements Transport {
         }
 
         private void enqueue(WireMessage message) {
-            OutboundFrame frame = new OutboundFrame(message);
-            BlockingQueue<OutboundFrame> target = switch (outboundClass(message)) {
+            OutboundClass kind = outboundClass(message);
+            // Liveness frames are tiny and must never be blocked by a full byte budget.
+            long bytes = kind == OutboundClass.LIVENESS ? 0 : WireSize.estimate(message);
+            OutboundFrame frame = new OutboundFrame(message, bytes);
+            BlockingQueue<OutboundFrame> target = switch (kind) {
                 case LIVENESS -> priority;
                 case CONTROL -> control;
                 case DATA -> queue;
             };
-            if (!target.offer(frame)) {
-                droppedFrames.incrementAndGet();
-                long now = System.nanoTime();
-                long previous = lastDropWarnNanos.get();
-                if (now - previous > 1_000_000_000L
-                        && lastDropWarnNanos.compareAndSet(previous, now)) {
-                    LOG.log(System.Logger.Level.WARNING,
-                            "[" + selfId + "] outbound " + outboundClass(message).label + " queue for " + peerId
-                                    + " is full; dropping "
-                                    + message.getClass().getSimpleName() + " frames");
+            synchronized (this) {
+                if (queuedBytes + bytes > MAX_OUTBOUND_BYTES || !target.offer(frame)) {
+                    drop(message, kind);
+                    return;
                 }
+                queuedBytes += bytes;
+            }
+        }
+
+        private void drop(WireMessage message, OutboundClass kind) {
+            droppedFrames.incrementAndGet();
+            long now = System.nanoTime();
+            long previous = lastDropWarnNanos.get();
+            if (now - previous > 1_000_000_000L
+                    && lastDropWarnNanos.compareAndSet(previous, now)) {
+                LOG.log(System.Logger.Level.WARNING,
+                        "[" + selfId + "] outbound " + kind.label + " queue for " + peerId
+                                + " is full; dropping "
+                                + message.getClass().getSimpleName() + " frames");
             }
         }
 
@@ -656,6 +681,7 @@ public final class TcpTransport implements Transport {
                     continue;
                 }
                 synchronized (this) {
+                    queuedBytes -= frame.bytes;
                     inFlight++;
                 }
                 Session session = null;
@@ -709,10 +735,13 @@ public final class TcpTransport implements Transport {
             queue.clear();
             control.clear();
             priority.clear();
+            synchronized (this) {
+                queuedBytes = 0;
+            }
         }
     }
 
-    private record OutboundFrame(WireMessage message) {
+    private record OutboundFrame(WireMessage message, long bytes) {
     }
 
     private static final class Session {

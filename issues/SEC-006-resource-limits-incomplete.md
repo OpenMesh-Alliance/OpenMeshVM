@@ -73,3 +73,16 @@ Acceptance: per-peer queues enforce a configurable retained-byte budget in addit
 `SerialExecutor` now tracks the retained bytes of queued frames and refuses a submission that would exceed `maxInboundQueueBytes` (new builder option, default 64 MiB) in addition to the task count. `OpenMeshNode` passes an estimate for tells, state syncs, transfers, and mailbox pushes; a dropped frame releases its barrier slot as before.
 
 Test: `SerialExecutorByteBoundTest.theByteBudgetRejectsAndThenRecovers` (a 60-byte task runs; 50 fits; 60 more is rejected; the budget frees after the drain). `ResourceLimitTest` stays green. Verification: `.\mvnw.cmd test`.
+
+## Regression (2026-12-01, final scan)
+
+The byte budget is only as good as the estimate. `inboundRetainedBytes` charged `QueryReply`/`MoveReply`/`FlushReply` 128 bytes, omitted `StateSync.ownerNode`/`type` and `Transfer.type`, and under-counted a `QueryReply` carrying a full state. An 8 MiB `QueryReply` was charged 128 bytes, so a backed-up queue could retain far more than `maxInboundQueueBytes`.
+
+- `src/main/java/org/openmesh/vm/runtime/OpenMeshNode.java:779` - default case 128 bytes.
+- `src/main/java/org/openmesh/vm/runtime/SerialExecutor.java:44` - trusts the estimate.
+
+## Fix (2026-12-01, final scan)
+
+`org.openmesh.vm.transport.WireSize.estimate` counts every attacker-controlled field (state, mailbox payloads and sender bytes, actor/owner/type/error strings); both the inbound queue estimate and the new outbound byte budget use it. `WireSizeTest` asserts a 1 MiB state plus a 1,000-character owner is counted for `StateSync`, and a `QueryReply`'s state counts.
+
+Verification: `.\mvnw.cmd test`.
