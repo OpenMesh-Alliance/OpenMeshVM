@@ -33,3 +33,8 @@ SPEC §2.3 calls the continuous replication tick "state-only" and says it does n
 Documentation-only: SPEC §3 now states that the runtime is one class by design up to about 3,000 lines, `tasks/plan.md` uses the same boundary, the `ProtocolException` contract and Task 4 acceptance match decode-to-`Unknown`, the wire table carries numeric type bytes in order, §2.3 matches the empty-mailbox tick, and §3.2 names the platform reader/writer threads.
 
 Verification: `.\mvnw.cmd test`; no code behavior changed.
+
+## Fix (2026-12-01, final scan)
+
+README no longer calls the CLI replication cadence 50 ms: it states that 50 ms is the API default and the CLI configures 20 ms (matching NodeMain).
+

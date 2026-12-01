@@ -175,7 +175,10 @@ Node:    java -cp target/classes org.openmesh.vm.cli.NodeMain --id a --port 7001
 
 `NodeMain` flags: `--id`, `--port`, `--peers id@host:port,...`,
 `--failure-timeout-ms <n>` (default 1500), `--call-timeout-ms <n>` (default 5000),
-`--log-level INFO|DEBUG|WARN|ERROR` (default `INFO`; `DEBUG` maps to JUL `FINE`).
+`--log-level INFO|DEBUG|WARN|ERROR` (default `INFO`; `DEBUG` maps to JUL `FINE`). Each log line is
+`<ISO-8601 UTC timestamp> <LEVEL> <message>` with fixed English level names, independent of the JVM
+locale. Invalid options and startup configuration errors print one `ERR <message>` line plus the
+usage line and exit with status 2.
 
 The process serves until `STOP`/`QUIT` or SIGTERM/SIGINT, whichever comes first. Reaching EOF on stdin does not stop it: service managers commonly provide `/dev/null` or no stdin at all. A shutdown hook closes the node exactly once, sends `LEAVE`, and waits briefly for the outbound queue.
 

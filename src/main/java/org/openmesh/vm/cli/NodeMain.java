@@ -28,10 +28,24 @@ public final class NodeMain {
 
     public static void main(String[] args) throws Exception {
         Options options;
+        OpenMeshNode node;
         try {
             options = Options.parse(args);
+            configureLogging(options.logLevel);
+            OpenMeshNode.Builder builder = OpenMeshNode.builder(options.nodeId, options.port)
+                    .actorType(CounterActor.TYPE, CounterActor::new)
+                    .heartbeatInterval(Duration.ofMillis(100))
+                    .failureTimeout(Duration.ofMillis(options.failureTimeoutMs))
+                    .replicationInterval(Duration.ofMillis(20))
+                    .callTimeout(Duration.ofMillis(options.callTimeoutMs));
+            for (Peer peer : options.peers) {
+                builder.peer(peer.id, peer.host, peer.port);
+            }
+            node = builder.build();
+            node.start();
         } catch (RuntimeException invalid) {
-            // A typo in a service unit should not surface as a Java stack trace.
+            // A typo in a service unit (or a port still held by the old process) should not
+            // surface as a Java stack trace.
             String message = invalid.getMessage() == null
                     ? invalid.getClass().getSimpleName() : invalid.getMessage();
             System.err.println("ERR " + message);
@@ -40,18 +54,6 @@ public final class NodeMain {
             System.exit(2);
             return;
         }
-        configureLogging(options.logLevel);
-        OpenMeshNode.Builder builder = OpenMeshNode.builder(options.nodeId, options.port)
-                .actorType(CounterActor.TYPE, CounterActor::new)
-                .heartbeatInterval(Duration.ofMillis(100))
-                .failureTimeout(Duration.ofMillis(options.failureTimeoutMs))
-                .replicationInterval(Duration.ofMillis(20))
-                .callTimeout(Duration.ofMillis(options.callTimeoutMs));
-        for (Peer peer : options.peers) {
-            builder.peer(peer.id, peer.host, peer.port);
-        }
-        OpenMeshNode node = builder.build();
-        node.start();
 
         System.getLogger(NodeMain.class.getName()).log(System.Logger.Level.INFO,
                 "OpenMeshVM " + buildVersion() + " starting as node " + options.nodeId
@@ -192,6 +194,32 @@ public final class NodeMain {
         root.setLevel(level);
         for (Handler handler : root.getHandlers()) {
             handler.setLevel(level);
+            handler.setFormatter(new PlainFormatter());
+        }
+    }
+
+    /**
+     * Deterministic log format: {@code <ISO-8601 UTC> <LEVEL> <message>}. The default JUL
+     * formatter localizes level names and timestamps, which breaks log matching on non-English
+     * JVMs.
+     */
+    static final class PlainFormatter extends java.util.logging.Formatter {
+
+        @Override
+        public String format(java.util.logging.LogRecord record) {
+            StringBuilder line = new StringBuilder()
+                    .append(java.time.Instant.ofEpochMilli(record.getMillis()))
+                    .append(' ')
+                    .append(record.getLevel().getName())
+                    .append(' ')
+                    .append(record.getMessage())
+                    .append(System.lineSeparator());
+            if (record.getThrown() != null) {
+                java.io.StringWriter trace = new java.io.StringWriter();
+                record.getThrown().printStackTrace(new java.io.PrintWriter(trace));
+                line.append(trace);
+            }
+            return line.toString();
         }
     }
 

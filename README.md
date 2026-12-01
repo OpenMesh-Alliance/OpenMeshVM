@@ -44,7 +44,7 @@ Terminal 2:
 java -cp target\classes org.openmesh.vm.cli.NodeMain --id b --port 7002 --peers a@127.0.0.1:7001
 ```
 
-Add `--log-level DEBUG` (or `WARN`/`ERROR`) to either command to change the JUL level; the default is `INFO`.
+Add `--log-level DEBUG` (or `WARN`/`ERROR`) to either command to change the JUL level; the default is `INFO`. Log lines are `<ISO-8601 UTC> <LEVEL> <message>` with English level names on every locale.
 
 In terminal 1 (node `a`), create a durable actor and a second one that we migrate:
 

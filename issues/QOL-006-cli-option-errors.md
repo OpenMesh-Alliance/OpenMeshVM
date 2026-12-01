@@ -34,3 +34,13 @@ Invalid option values escape `main` as raw Java exceptions: `--port abc` throws 
 `NodeMain.main` catches option-parsing failures, prints one `ERR <message>` line plus the usage line to stderr, and exits with status 2. `NodeOptionErrorIT` covers `--port abc`, `--log-level VERBOSE`, and a malformed `--peers` entry, asserting no stack trace.
 
 Verification: `.\mvnw.cmd test`.
+
+## Regression (2026-12-01, final scan)
+
+Only `Options.parse` was wrapped. `OpenMeshNode.builder(...)`, `build()`, and `start()` still threw raw stack traces: `--port 70000`, `--failure-timeout-ms 100`, `--call-timeout-ms 0`, and an occupied port each exited 1 with a Java trace instead of the `ERR`/usage contract.
+
+## Fix (2026-12-01, final scan)
+
+The builder configuration and `start()` are inside the same handler, so configuration and bind failures print one `ERR <message>` plus the usage line and exit 2. `NodeOptionErrorIT.invalidConfigurationValuesAlsoExitWithAUsageError` covers an out-of-range port, a timeout below the heartbeat interval, and a zero call timeout, asserting no stack trace.
+
+Verification: `.\mvnw.cmd test`.

@@ -43,4 +43,11 @@ class NodeOptionErrorIT {
         assertTrue(output.contains("usage: NodeMain"), "expected the usage line: " + output);
         assertTrue(!output.contains("\tat "), "no stack trace: " + output);
     }
+
+    @Test
+    void invalidConfigurationValuesAlsoExitWithAUsageError() throws Exception {
+        assertUsageError("--id", "a", "--port", "70000");
+        assertUsageError("--id", "a", "--port", "7000", "--failure-timeout-ms", "100");
+        assertUsageError("--id", "a", "--port", "7000", "--call-timeout-ms", "0");
+    }
 }
