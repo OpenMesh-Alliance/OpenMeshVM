@@ -90,7 +90,7 @@ node.flush(counter);          // barrier: replica acknowledged state + mailbox
 node.move(counter, "b");      // byte-identical migration
 ```
 
-`createActor` replicates every actor; the old three-argument overload still exists for source compatibility but no longer opts out. `flush` throws if no replica exists yet (for example on a single node or before the first heartbeat). `tell` is asynchronous. `queryState` may observe the actor before the message was processed, so poll the state or implement a request/reply protocol on top of actors. `flush` sends a state+mailbox snapshot and is the durability barrier at that point. Continuous replication is state-only, so a message enqueued after the last flush can be lost if the owner dies; it is never replayed on top of a newer state.
+`createActor` replicates every actor; the old three-argument overload still exists for source compatibility but no longer opts out. `flush` throws if no replica exists yet (for example on a single node or before the first heartbeat). `tell` is asynchronous. `queryState` may observe the actor before the message was processed, so poll the state or implement a request/reply protocol on top of actors. `flush` sends a state+mailbox snapshot and is the durability barrier at that point. Continuous replication does not resend a pending mailbox, so a message enqueued after the last flush can be lost if the owner dies; it is never replayed on top of a newer state.
 
 Behaviors must be stateless. The following is correct:
 
@@ -119,7 +119,7 @@ public final class BadCounter implements Actor {
 OpenMeshNode
 ├── Directory        actorId -> Placement{node, epoch, durable, type}
 ├── ActorCell        behavior + off-heap state + mailbox + version
-├── Replicator       every dirty actor -> state-only STATE_SYNC (every 50 ms)
+├── Replicator       every dirty actor -> STATE_SYNC (empty mailbox once drained, every 50 ms)
 ├── FailureDetector  heartbeats, 1.5 s timeout, replica promotion + replacement
 └── TcpTransport     length-prefixed frames, HELLO handshake
 

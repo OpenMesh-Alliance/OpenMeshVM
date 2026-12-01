@@ -49,7 +49,7 @@ The first user is the author. The product target is a platform third parties bui
 - **Every actor is replicated.** The `durable`/`volatile` flag is retained in the API for source compatibility but no longer opts out; both values create a replicated actor.
 - An actor gets one replica on another live node, chosen deterministically by rendezvous hashing over the actor id. "Live" means a heartbeat has been received; a configured-but-uncontacted peer is not selected. The first contact assigns missing replicas.
 - Replication is **asynchronous** and coalesced:
-  - Continuous replication is **state-only**: after processing, the owner marks the actor dirty; a tick (default 50 ms) sends `(version, state bytes)` without copying the mailbox.
+  - Continuous replication does **not resend a pending mailbox**: after processing, the owner marks the actor dirty; a tick (default 50 ms) is skipped while the mailbox is non-empty, and once it drains sends `(version, state bytes, empty mailbox)`.
   - The **mailbox** is shipped in full on the initial sync, on `flush`, and on migration. It is not re-sent every tick, so a draining backlog does not amplify replication.
   - The replica stores state when its version is newer; a snapshot from a different owner/epoch replaces the old replica even at the same version. It replies `STATE_ACK(version)`.
   - A sync carries the owner, epoch, durability, and type, so a replica can repair a missed placement broadcast.
@@ -75,7 +75,7 @@ The first user is the author. The product target is a platform third parties bui
   - Every cross-node `TELL` carries a message id and its sender; the receiver acknowledges after enqueueing.
   - The sender retries unacknowledged messages with exponential backoff (starting at 200 ms, doubling, capped at 1 s) until the default 5 s deadline, re-resolving the owner each time.
   - The receiver deduplicates best effort by `(sender, messageId)`. Duplicates are allowed by the contract.
-- Continuous replication is state-only. The mailbox reaches a replica on the initial sync, on `flush`, and on migration. A message acknowledged by an owner that dies before the next `flush` can be lost. `flush` sends state plus the current mailbox but does not drain or process pending messages.
+- Continuous replication does not resend a pending mailbox; it is skipped while the mailbox is non-empty and sends an empty mailbox once drained. The mailbox reaches a replica in full on the initial sync, on `flush`, and on migration. A message acknowledged by an owner that dies before the next `flush` can be lost. `flush` sends state plus the current mailbox but does not drain or process pending messages.
 - Local `tell` enqueues directly. If the owner cell is closing during a move, the message is kept pending and retried against the new owner instead of being dropped.
 - When a node dies, placements that point at it and have no local replica are kept for a grace period (`failureTimeout`) so tells arriving in the gap become pending instead of being dropped as "unknown actor". They are removed after the grace if no new owner appears.
 - Messages sent to an unknown actor are dropped after resolution fails; callers can use `query`/`flush` to observe state.
@@ -183,7 +183,7 @@ Node:    java -cp target/classes org.openmesh.vm.cli.NodeMain --id a --port 7001
 Node CLI (stdin, one command per line; stdout, ASCII lines):
 
 ```
-CREATE <actorId> durable|volatile     (both create a replicated actor; flag kept for compatibility)
+CREATE <actorId> [durable|volatile]    (optional; both create a replicated actor)
 TELL <actorId> <long>
 STATE <actorId>
 MOVE <actorId> <nodeId>

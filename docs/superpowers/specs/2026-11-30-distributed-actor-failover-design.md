@@ -64,8 +64,10 @@ contract must be explicit and testable, not accidental.
 
 - Java 21, Maven, no runtime dependencies. The wire format stays hand-encoded.
 - Actor state remains off-heap and opaque; replica snapshots are exact copies of the used region.
-- Static membership: every node is started with the full peer list. `dead` is permanent for the
-  lifetime of a node process; a node that was declared dead is not re-admitted.
+- Static membership: every node is started with the full peer list. A peer declared dead is
+  re-admitted on first contact, on an equal incarnation (resume/partition), or on a newer
+  incarnation (restart). A peer that sent `LEAVE` needs a strictly newer incarnation; see
+  `LeaveRejoinTest` and `RejoinNeverContactedTest`.
 - Failure detection is local heartbeat timeout (default 1500 ms, 200 ms interval). Detection
   times can differ per node; the directory converges by `(epoch, nodeId)`.
 - Every node must register every actor behavior type before `start()`. An actor can only be
@@ -134,8 +136,10 @@ chosen survivor can take over an arbitrary actor without a copy; that would requ
   self). "Alive" means a heartbeat has been received; configured-but-uncontacted peers are not
   selected. If no peer is alive, the actor has no replica and is not protected until one appears;
   the first contact assigns missing replicas.
-- Continuous replication is state-only and asynchronous: the replica receives
-  `(version, state, owner, epoch, type)` and stores it if the version is not older.
+- Continuous replication is asynchronous and does not resend a pending mailbox. A tick is
+  skipped while the mailbox is non-empty; once it drains, the owner sends
+  `(version, state, empty mailbox, owner, epoch, type)` and the replica stores it if the version
+  is not older.
 - `flush(actorId)` forces a **full** snapshot: state plus the pending mailbox, correlated by a
   snapshot id. It completes only when the replica has stored that snapshot and acknowledged the
   id. It is the only "this state is now on two nodes" barrier.
@@ -223,9 +227,10 @@ Consequences:
   a later cleanup.
 - `flush`, `tell`, `queryState`, `move`, `placement` keep their signatures; `flush` throws when
   no replica exists.
-- CLI: `CREATE <actorId> durable|volatile` still parses both, but both mean replicated; the
-  output no longer implies an unprotected mode. `WAIT <peer>` waits for the first heartbeat and is
-  used by the process test before creating actors.
+- CLI: `CREATE <actorId> [durable|volatile]` — the mode is optional and both values mean
+  replicated; the reply is `OK <actorId> replicated` and no longer implies an unprotected mode.
+  `WAIT <peer>` waits for the first heartbeat and is used by the process test before creating
+  actors.
 - `STATE` and `WHERE` output unchanged; `WHERE` is the observable way to see the distribution.
 - No new wire message types. `PLACEMENT`, `STATE_SYNC`, `STATE_ACK`, `TELL` retry, and the
   existing promotion path are sufficient. The durability field in `PLACEMENT` / `STATE_SYNC` is
@@ -251,8 +256,9 @@ deadline; state assertions flush before a kill so the expected value is determin
 
 ### 9.2 Existing tests to update
 
-- `FailoverTest`: the old `noReplica` case is no longer reachable through the public API; replace
-  it with `NoSurvivingCopyTest` semantics (owner + replica gone).
+- `FailoverTest`: the single-node/no-live-peer case still exists and is intentional; `flush`
+  throws and the actor is gone when its node dies. `NoSurvivingCopyTest` covers the two-holder
+  loss separately.
 - `ReplicationTest`: drop assertions that a volatile actor is not replicated.
 - `MigrationTest`, `ClusterRoutingTest`, `LocalActorTest`: update `createActor` calls and CLI
   syntax.

@@ -60,16 +60,21 @@ public final class NodeMain {
         }
         String[] parts = line.split("\\s+");
         try {
-            switch (parts[0].toUpperCase()) {
+            switch (parts[0].toUpperCase(java.util.Locale.ROOT)) {
                 case "CREATE" -> {
-                    ActorId actor = ActorId.of(parts[1]);
-                    String mode = parts[2].toLowerCase();
-                    if (!mode.equals("durable") && !mode.equals("volatile")) {
-                        throw new IllegalArgumentException("mode must be durable or volatile");
+                    if (parts.length < 2) {
+                        throw new IllegalArgumentException(
+                                "usage: CREATE <actorId> [durable|volatile]");
                     }
-                    boolean durable = mode.equals("durable");
-                    node.createActor(actor, CounterActor.TYPE, durable);
-                    reply("OK " + actor + " " + (durable ? "durable" : "volatile"));
+                    ActorId actor = ActorId.of(parts[1]);
+                    String mode = parts.length > 2
+                            ? parts[2].toLowerCase(java.util.Locale.ROOT) : "durable";
+                    if (!mode.equals("durable") && !mode.equals("volatile")) {
+                        throw new IllegalArgumentException(
+                                "mode must be durable or volatile");
+                    }
+                    node.createActor(actor, CounterActor.TYPE);
+                    reply("OK " + actor + " replicated");
                 }
                 case "TELL" -> {
                     ActorId actor = ActorId.of(parts[1]);
