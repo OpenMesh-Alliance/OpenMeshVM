@@ -3,7 +3,7 @@ id: DEBT-022
 title: "Warn when replication lag opens the data-loss window"
 category: debt
 severity: medium
-status: open
+status: fixed
 labels: [observability, replication, failover]
 files:
   - "src/main/java/org/openmesh/vm/runtime/OpenMeshNode.java:731"
@@ -46,4 +46,8 @@ No log or metric outside the pull-only health snapshot.
 
 ## Fix
 
-<!-- Filled in the same commit as the fix. -->
+The heartbeat tick now checks lagging actors and unsynced mailboxes and emits a WARN at most
+once per five seconds, with counts and the first actor id. Added `ReplicationLagWarningTest` with
+a fake replica that never acknowledges a sync.
+
+Verification: `.\mvnw.cmd test` → 127 tests, 0 failures.

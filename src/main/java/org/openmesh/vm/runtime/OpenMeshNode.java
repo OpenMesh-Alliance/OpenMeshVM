@@ -99,6 +99,8 @@ public final class OpenMeshNode implements AutoCloseable {
     private final AtomicLong droppedPendingTells = new AtomicLong();
     private final AtomicLong droppedUnknownActor = new AtomicLong();
     private final long incarnation = System.currentTimeMillis();
+    private static final long LAG_WARNING_INTERVAL_NANOS = TimeUnit.SECONDS.toNanos(5);
+    private volatile long lastLagWarningNanos;
 
     private volatile boolean started;
     private volatile boolean closed;
@@ -878,6 +880,34 @@ public final class OpenMeshNode implements AutoCloseable {
             }
         }
         expireOrphans();
+        checkReplicationLag(now);
+    }
+
+    private void checkReplicationLag(long now) {
+        int lagging = 0;
+        int unsynced = 0;
+        ActorId first = null;
+        for (ActorCell cell : cells.values()) {
+            if (cell.replicaNode() != null && cell.lastAckedVersion() < cell.version()) {
+                lagging++;
+                if (first == null) {
+                    first = cell.id();
+                }
+            }
+            if (cell.hasUnsyncedMailbox()) {
+                unsynced++;
+            }
+        }
+        if ((lagging == 0 && unsynced == 0)
+                || now - lastLagWarningNanos < LAG_WARNING_INTERVAL_NANOS) {
+            return;
+        }
+        lastLagWarningNanos = now;
+        LOG.log(System.Logger.Level.WARNING,
+                "[" + selfId + "] replication lag: actors=" + lagging
+                        + " unsyncedMailboxes=" + unsynced
+                        + (first == null ? "" : " first=" + first)
+                        + "; state after the last ack is at risk on failover");
     }
 
     /**
