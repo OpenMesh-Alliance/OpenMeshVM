@@ -86,6 +86,7 @@ final class ActorCell {
     private volatile long mailboxVersion;
     private volatile long lastSyncedMailboxVersion;
     private volatile long lastFullWarningNanos;
+    private volatile long lastSyncSentNanos;
 
     private boolean scheduled;
     private boolean processing;
@@ -181,6 +182,11 @@ final class ActorCell {
         return replicaSynced;
     }
 
+    /** When the last replication snapshot for this cell was handed to the transport. */
+    long lastSyncSentNanos() {
+        return lastSyncSentNanos;
+    }
+
     boolean isDirty() {
         // Dirty means "a processed version has not been acknowledged". Deriving it from the
         // two counters removes the read-then-clear race: an ack for an older version can never
@@ -224,6 +230,7 @@ final class ActorCell {
         lastSentStateVersion = stateVersion;
         lastSentMailboxVersion = mailboxVersion;
         mailboxSent = included;
+        lastSyncSentNanos = System.nanoTime();
         if (included) {
             lastMailboxSnapshotId = snapshotId;
             lastMailboxSnapshotVersion = stateVersion;

@@ -43,6 +43,10 @@ public final class OpenMeshNode implements AutoCloseable {
     private static final System.Logger LOG = System.getLogger(OpenMeshNode.class.getName());
     private static final int MAX_ACTOR_TYPE_LENGTH = 128;
     private static final long MAX_EPOCH = Long.MAX_VALUE - 1_000_000L;
+    /** Replica repairs sent per batch; the pump defers while the outbound queue is pressured. */
+    private static final int MAX_REPAIRS_PER_BATCH = 128;
+    private static final int REPAIR_QUEUE_PRESSURE = 2_048;
+    private static final long REPAIR_PUMP_DELAY_MS = 25;
     /**
      * Largest epoch jump accepted for an already known actor. Moves and promotions advance by
      * one; a peer that missed placements while partitioned may legitimately arrive with a
@@ -92,6 +96,8 @@ public final class OpenMeshNode implements AutoCloseable {
     private final Map<String, SerialExecutor> inboundQueues = new ConcurrentHashMap<>();
     private final Map<String, InboundOrder> inboundOrders = new ConcurrentHashMap<>();
     private final Map<ActorId, List<FlushWaiter>> flushWaiters = new ConcurrentHashMap<>();
+    private final java.util.Queue<ActorId> repairQueue = new java.util.concurrent.ConcurrentLinkedQueue<>();
+    private final Set<ActorId> repairQueued = ConcurrentHashMap.newKeySet();
     private final Set<String> alive = ConcurrentHashMap.newKeySet();
     private final Set<String> dead = ConcurrentHashMap.newKeySet();
     private final Map<String, Long> lastSeen = new ConcurrentHashMap<>();
@@ -778,24 +784,37 @@ public final class OpenMeshNode implements AutoCloseable {
     }
 
     private void replicatorTick() {
+        long now = System.nanoTime();
+        long retryAfter = retryInterval.toNanos();
         for (ActorCell cell : cells.values()) {
-            // A state-only tick would erase a flushed mailbox. While messages are pending,
-            // leave the last full snapshot untouched; once the mailbox drains, ship the new
-            // state with an empty mailbox. Check this before beginSync/dispatch: a backlogged
-            // actor would otherwise schedule a task that immediately does nothing every tick.
-            if (cell.durable() && cell.replicaNode() != null
-                    && cell.isDirty()
-                    && cell.mailboxDepth() == 0
-                    && cell.beginSync()) {
-                replicationDispatches.incrementAndGet();
-                actorExecutor.execute(() -> {
-                    try {
-                        sendSync(cell, true);
-                    } finally {
-                        cell.endSync();
-                    }
-                });
+            if (!cell.durable() || cell.replicaNode() == null) {
+                continue;
             }
+            boolean initial = !cell.replicaSynced();
+            if (initial) {
+                // A dropped or unacknowledged initial snapshot is retried until it is acked.
+                // The copy is expensive, so a retry waits at least one retry interval.
+                if (now - cell.lastSyncSentNanos() < retryAfter) {
+                    continue;
+                }
+            } else if (!cell.isDirty() || cell.mailboxDepth() != 0) {
+                // A state-only tick would erase a flushed mailbox. While messages are pending,
+                // leave the last full snapshot untouched; once the mailbox drains, ship the new
+                // state with an empty mailbox. Checked before dispatch so a backlogged actor
+                // does not schedule a task that immediately does nothing every tick.
+                continue;
+            }
+            if (!cell.beginSync()) {
+                continue;
+            }
+            replicationDispatches.incrementAndGet();
+            actorExecutor.execute(() -> {
+                try {
+                    sendSync(cell, true);
+                } finally {
+                    cell.endSync();
+                }
+            });
         }
     }
 
@@ -1774,8 +1793,54 @@ public final class OpenMeshNode implements AutoCloseable {
                 LOG.log(System.Logger.Level.INFO,
                         "[" + selfId + "] resending replica snapshot for " + cell.id()
                                 + " to restarted node " + peer);
-                sendSync(cell, true);
+                scheduleReplicaRepair(cell.id());
             }
+        }
+        pumpReplicaRepairs();
+    }
+
+    /** Queues a full replica snapshot for an actor; the pump paces the copies. */
+    private void scheduleReplicaRepair(ActorId actor) {
+        if (repairQueued.add(actor)) {
+            repairQueue.add(actor);
+        }
+    }
+
+    /**
+     * Sends queued replica snapshots in small batches and defers while the outbound queue is
+     * under pressure, so a large replica repair does not burst-copy the whole directory or drop
+     * frames at the queue bound.
+     */
+    private void pumpReplicaRepairs() {
+        if (closed) {
+            return;
+        }
+        if (transport.outboundQueueDepth() > REPAIR_QUEUE_PRESSURE) {
+            scheduleRepairPump();
+            return;
+        }
+        int sent = 0;
+        ActorId actor;
+        while (sent < MAX_REPAIRS_PER_BATCH && (actor = repairQueue.poll()) != null) {
+            repairQueued.remove(actor);
+            ActorCell cell = cells.get(actor);
+            if (cell == null || !cell.durable() || cell.replicaNode() == null) {
+                continue;
+            }
+            sendSync(cell, true);
+            sent++;
+        }
+        if (!repairQueue.isEmpty()) {
+            scheduleRepairPump();
+        }
+    }
+
+    private void scheduleRepairPump() {
+        try {
+            replicationTimer.schedule(this::pumpReplicaRepairs, REPAIR_PUMP_DELAY_MS,
+                    TimeUnit.MILLISECONDS);
+        } catch (RejectedExecutionException e) {
+            LOG.log(System.Logger.Level.DEBUG, "replica repair pump skipped during shutdown");
         }
     }
 
@@ -1791,8 +1856,9 @@ public final class OpenMeshNode implements AutoCloseable {
             cell.replicaNode(replica);
             LOG.log(System.Logger.Level.INFO,
                     "[" + selfId + "] assigned replica " + replica + " to " + cell.id());
-            sendSync(cell, true);
+            scheduleReplicaRepair(cell.id());
         }
+        pumpReplicaRepairs();
     }
 
     private void failMovesTo(String peer) {
@@ -1814,7 +1880,7 @@ public final class OpenMeshNode implements AutoCloseable {
                 LOG.log(System.Logger.Level.INFO,
                         "actor " + cell.id() + " switched replica from " + deadNode
                                 + " to " + replacement);
-                sendSync(cell, true);
+                scheduleReplicaRepair(cell.id());
             } else {
                 LOG.log(System.Logger.Level.WARNING,
                         "actor " + cell.id() + " lost its replica " + deadNode
@@ -1823,6 +1889,8 @@ public final class OpenMeshNode implements AutoCloseable {
                         "replica " + deadNode + " died and no replacement is available");
             }
         }
+        // New replicas must converge without further actor traffic.
+        pumpReplicaRepairs();
     }
 
     private void failFlushWaiters(ActorId actor, String reason) {
