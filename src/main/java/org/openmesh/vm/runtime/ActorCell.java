@@ -7,6 +7,7 @@ import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
 import org.openmesh.vm.api.Actor;
 import org.openmesh.vm.api.ActorContext;
@@ -85,6 +86,7 @@ final class ActorCell {
     private final AtomicBoolean syncScheduled = new AtomicBoolean();
     private final AtomicLong syncIds = new AtomicLong();
     private final Object ackLock = new Object();
+    private final ReentrantLock snapshotLock = new ReentrantLock();
 
     ActorCell(ActorId id, String type, String ownerNode, long epoch, boolean durable,
               Actor behavior, ActorState state, ActorContext context, int maxMailboxSize,
@@ -293,37 +295,42 @@ final class ActorCell {
     /** Runs until the mailbox is empty, the cell is frozen, or the cell is closed. */
     void process() {
         while (true) {
-            Message message;
-            synchronized (mailboxLock) {
-                if (closed || frozen || mailbox.isEmpty()) {
-                    scheduled = false;
-                    return;
-                }
-                message = mailbox.pollFirst();
-                if (message != null) {
-                    mailboxBytes -= message.payloadDirect().length;
-                    mailboxVersion++;
-                }
-                mailboxDepth = mailbox.size();
-                processing = true;
-            }
+            snapshotLock.lock();
             try {
-                synchronized (stateLock) {
-                    try {
-                        behavior.onMessage(context, message);
-                    } catch (Throwable e) {
-                        LOG.log(System.Logger.Level.ERROR,
-                                "actor " + id + " failed on message " + message.id()
-                                        + " from " + message.sender(), e);
+                Message message;
+                synchronized (mailboxLock) {
+                    if (closed || frozen || mailbox.isEmpty()) {
+                        scheduled = false;
+                        return;
                     }
-                    version++;
-                    dirty = true;
+                    message = mailbox.pollFirst();
+                    if (message != null) {
+                        mailboxBytes -= message.payloadDirect().length;
+                        mailboxVersion++;
+                    }
+                    mailboxDepth = mailbox.size();
+                    processing = true;
+                }
+                try {
+                    synchronized (stateLock) {
+                        try {
+                            behavior.onMessage(context, message);
+                        } catch (Throwable e) {
+                            LOG.log(System.Logger.Level.ERROR,
+                                    "actor " + id + " failed on message " + message.id()
+                                            + " from " + message.sender(), e);
+                        }
+                        version++;
+                        dirty = true;
+                    }
+                } finally {
+                    synchronized (mailboxLock) {
+                        processing = false;
+                        mailboxLock.notifyAll();
+                    }
                 }
             } finally {
-                synchronized (mailboxLock) {
-                    processing = false;
-                    mailboxLock.notifyAll();
-                }
+                snapshotLock.unlock();
             }
         }
     }
@@ -473,20 +480,25 @@ final class ActorCell {
     }
 
     Snapshot snapshot() {
-        long snapshotVersion;
-        byte[] snapshotState;
-        synchronized (stateLock) {
-            snapshotVersion = version;
-            snapshotState = state.toByteArray();
+        snapshotLock.lock();
+        try {
+            long snapshotVersion;
+            byte[] snapshotState;
+            synchronized (stateLock) {
+                snapshotVersion = version;
+                snapshotState = state.toByteArray();
+            }
+            List<Message> snapshotMailbox;
+            long snapshotMailboxVersion;
+            synchronized (mailboxLock) {
+                snapshotMailbox = new ArrayList<>(mailbox);
+                snapshotMailboxVersion = mailboxVersion;
+            }
+            return new Snapshot(snapshotVersion, snapshotMailboxVersion, snapshotState,
+                    snapshotMailbox);
+        } finally {
+            snapshotLock.unlock();
         }
-        List<Message> snapshotMailbox;
-        long snapshotMailboxVersion;
-        synchronized (mailboxLock) {
-            snapshotMailbox = new ArrayList<>(mailbox);
-            snapshotMailboxVersion = mailboxVersion;
-        }
-        return new Snapshot(snapshotVersion, snapshotMailboxVersion, snapshotState,
-                snapshotMailbox);
     }
 
     /** State-only view for queries; does not copy the mailbox. */
