@@ -1938,7 +1938,7 @@ public final class OpenMeshNode implements AutoCloseable {
     private void removePlacementsWithoutReplica(String deadNode) {
         for (Placement placement : directory.snapshot()) {
             if (placement.nodeId().equals(deadNode) && !replicas.containsKey(placement.actor())) {
-                directory.remove(placement.actor());
+                directory.removeIf(placement.actor(), deadNode, placement.epoch());
             }
         }
     }

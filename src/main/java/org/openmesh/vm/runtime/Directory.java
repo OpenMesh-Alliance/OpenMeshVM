@@ -36,8 +36,16 @@ final class Directory {
         return List.copyOf(placements.values());
     }
 
-    void remove(ActorId actor) {
-        placements.remove(actor);
+    /**
+     * Removes a placement only when it still belongs to the given node and epoch. A promotion
+     * broadcast that lands while a dead node's entries are being cleaned up must survive.
+     */
+    boolean removeIf(ActorId actor, String nodeId, long epoch) {
+        Placement current = placements.get(actor);
+        if (current != null && current.nodeId().equals(nodeId) && current.epoch() == epoch) {
+            return placements.remove(actor, current);
+        }
+        return false;
     }
 
     int size() {
