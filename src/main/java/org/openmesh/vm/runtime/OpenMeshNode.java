@@ -228,6 +228,7 @@ public final class OpenMeshNode implements AutoCloseable {
      * @throws IllegalArgumentException if the id is invalid or the type is unknown
      * @throws IllegalStateException if the node is not running or the actor already exists
      */
+    @Deprecated(forRemoval = true)
     public ActorId createActor(String actorId, String type, boolean durable) {
         return createActor(ActorId.of(actorId), type, durable);
     }
@@ -238,6 +239,7 @@ public final class OpenMeshNode implements AutoCloseable {
     }
 
     /** Creates an actor on this node using an already validated {@link ActorId}. */
+    @Deprecated(forRemoval = true)
     public ActorId createActor(ActorId id, String type, boolean durable) {
         ensureStarted();
         Supplier<Actor> factory = actorTypes.get(type);
@@ -435,10 +437,10 @@ public final class OpenMeshNode implements AutoCloseable {
             if (cell.hasUnsyncedMailbox()) {
                 unsynced++;
             }
-            if (cell.durable() && cell.replicaNode() == null) {
+            if (cell.replicaNode() == null) {
                 unreplicated++;
             }
-            if (cell.durable() && cell.replicaNode() != null
+            if (cell.replicaNode() != null
                     && cell.lastAckedVersion() < cell.version()) {
                 lagging++;
             }
@@ -615,9 +617,6 @@ public final class OpenMeshNode implements AutoCloseable {
             throw new IllegalStateException("actor is not on this node: " + actor);
         }
         long version = cell.version();
-        if (!cell.durable()) {
-            return version;
-        }
         if (cell.replicaNode() == null) {
             throw new IllegalStateException("actor has no replica yet: " + actor);
         }

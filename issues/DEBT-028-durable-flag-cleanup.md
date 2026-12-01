@@ -3,7 +3,7 @@ id: DEBT-028
 title: "Retire the always-true durable flag and its dead branches"
 category: debt
 severity: medium
-status: open
+status: fixed
 labels: [api, cleanup, replication]
 files:
   - "src/main/java/org/openmesh/vm/runtime/OpenMeshNode.java:222"
@@ -48,4 +48,9 @@ The flag is ignored, the dead branch remains, and the CLI still accepts/reports 
 
 ## Fix
 
-<!-- Filled in the same commit as the fix. -->
+Removed the unreachable `!cell.durable()` and durability gates from `flushLocal`/health; every
+cell is replicated. The three-argument `createActor` overloads are now
+`@Deprecated(forRemoval = true)`; the two-argument form is the primary API. The wire durability
+field remains for compatibility and is always true, as documented.
+
+Verification: `.\mvnw.cmd test` → 124 tests, 0 failures.
