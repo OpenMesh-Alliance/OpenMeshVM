@@ -81,6 +81,7 @@ Without a second node there is no replica, and a dead node takes the state with 
 ## Embedding
 
 ```java
+NodeLogging.install("INFO"); // deterministic <ISO-8601 UTC> <LEVEL> <message> output
 OpenMeshNode node = OpenMeshNode.builder("a", 7001)
         .peer("b", "127.0.0.1", 7002)
         .actorType("counter", CounterActor::new)
@@ -94,7 +95,9 @@ node.flush(counter);          // barrier: replica acknowledged this version
 node.move(counter, "b");      // byte-identical migration
 ```
 
-`tell` is asynchronous. `queryState` may observe the actor before the message was processed, so poll the state or implement a request/reply protocol on top of actors. `flush` sends a state+mailbox snapshot and is the durability barrier at that point. Continuous replication is state-only, so a message enqueued after the last flush can be lost if the owner dies; it is never replayed on top of a newer state.
+`tell` is asynchronous. `queryState` may observe the actor before the message was processed, so poll the state or implement a request/reply protocol on top of actors. `flush` sends a state+mailbox snapshot and is the durability barrier at that point. Continuous replication sends the new state with an empty mailbox, which discards the replica's flushed mailbox, so a message enqueued after the last flush is never replayed on top of the newer state; it can be lost if the owner dies before it is flushed.
+
+Install the logging format once from the embedding entry point (`org.openmesh.vm.runtime.NodeLogging`). Without it the runtime still logs through `java.util.logging`, but the default formatter localizes level names and timestamps on non-English JVMs.
 
 Behaviors must be stateless. The following is correct:
 
@@ -123,7 +126,8 @@ public final class BadCounter implements Actor {
 OpenMeshNode
 ├── Directory        actorId -> Placement{node, epoch, durable, type}
 ├── ActorCell        behavior + off-heap state + mailbox + version
-├── Replicator       dirty durable actors -> state-only STATE_SYNC (every 50 ms)
+├── Replicator       dirty durable actors -> STATE_SYNC with an empty mailbox (every 50 ms;
+                   the CLI configures 20 ms and 100 ms heartbeats)
 ├── FailureDetector  heartbeats, 1.5 s timeout, replica promotion
 └── TcpTransport     length-prefixed frames, HELLO handshake
 
@@ -131,7 +135,7 @@ Durable actor on A:
   create ──► PLACEMENT(a, epoch 1) ──► all nodes
          └─► STATE_SYNC(v0) ─────────► replica B
   tell   ──► mailbox on A ──► process ──► version++
-         └─► async STATE_SYNC(vN, state only) ──► B
+         └─► async STATE_SYNC(vN, empty mailbox) ──► B
   kill A ──► B sees disconnect / heartbeat timeout
          └─► promote replica: restore state + mailbox, PLACEMENT(b, epoch 2)
 ```

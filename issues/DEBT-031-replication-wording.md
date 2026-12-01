@@ -38,3 +38,8 @@ Verification: `.\mvnw.cmd test`; no code behavior changed.
 
 README no longer calls the CLI replication cadence 50 ms: it states that 50 ms is the API default and the CLI configures 20 ms (matching NodeMain).
 
+
+## Round-4 verification (2026-12-01)
+
+README now states the API defaults (50 ms replication, 200 ms heartbeats) and the CLI overrides (20 ms / 100 ms) and describes the empty-mailbox tick; NodeMain was not changed.
+

@@ -6,12 +6,10 @@ import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.concurrent.CountDownLatch;
-import java.util.logging.Handler;
-import java.util.logging.Level;
-import java.util.logging.Logger;
 import org.openmesh.vm.api.ActorId;
 import org.openmesh.vm.demo.CounterActor;
 import org.openmesh.vm.runtime.NodeHealth;
+import org.openmesh.vm.runtime.NodeLogging;
 import org.openmesh.vm.runtime.OpenMeshNode;
 import org.openmesh.vm.runtime.StateSnapshot;
 
@@ -81,10 +79,30 @@ public final class NodeMain {
         }
     }
 
-    /** Build identity from the jar manifest; {@code dev} when running from classes. */
+    /**
+     * Build identity from the jar manifest. {@code dev} when running from classes; CI replaces
+     * the default {@code Implementation-Build: dev} with the commit SHA so two builds of
+     * different commits can be told apart during a deploy or rollback.
+     */
     static String buildVersion() {
         String version = NodeMain.class.getPackage().getImplementationVersion();
-        return version == null || version.isBlank() ? "dev" : version;
+        if (version == null || version.isBlank()) {
+            return "dev";
+        }
+        String build = buildStamp();
+        return build == null || build.isBlank() || build.equals("dev")
+                ? version : version + "+" + build;
+    }
+
+    private static String buildStamp() {
+        try {
+            java.util.jar.Manifest manifest = new java.util.jar.Manifest(
+                    NodeMain.class.getResourceAsStream("/META-INF/MANIFEST.MF"));
+            String build = manifest.getMainAttributes().getValue("Implementation-Build");
+            return build == null ? null : build.trim();
+        } catch (java.io.IOException | RuntimeException e) {
+            return null;
+        }
     }
 
     /**
@@ -191,48 +209,7 @@ public final class NodeMain {
     }
 
     private static void configureLogging(String levelName) {
-        Level level = toLevel(levelName);
-        Logger root = Logger.getLogger("");
-        root.setLevel(level);
-        for (Handler handler : root.getHandlers()) {
-            handler.setLevel(level);
-            handler.setFormatter(new PlainFormatter());
-        }
-    }
-
-    /**
-     * Deterministic log format: {@code <ISO-8601 UTC> <LEVEL> <message>}. The default JUL
-     * formatter localizes level names and timestamps, which breaks log matching on non-English
-     * JVMs.
-     */
-    static final class PlainFormatter extends java.util.logging.Formatter {
-
-        @Override
-        public String format(java.util.logging.LogRecord record) {
-            StringBuilder line = new StringBuilder()
-                    .append(java.time.Instant.ofEpochMilli(record.getMillis()))
-                    .append(' ')
-                    .append(record.getLevel().getName())
-                    .append(' ')
-                    .append(record.getMessage())
-                    .append(System.lineSeparator());
-            if (record.getThrown() != null) {
-                java.io.StringWriter trace = new java.io.StringWriter();
-                record.getThrown().printStackTrace(new java.io.PrintWriter(trace));
-                line.append(trace);
-            }
-            return line.toString();
-        }
-    }
-
-    private static Level toLevel(String name) {
-        return switch (name.toUpperCase()) {
-            case "DEBUG", "TRACE" -> Level.FINE;
-            case "INFO" -> Level.INFO;
-            case "WARN", "WARNING" -> Level.WARNING;
-            case "ERROR" -> Level.SEVERE;
-            default -> Level.parse(name.toUpperCase());
-        };
+        NodeLogging.install(levelName);
     }
 
     private static void reply(String line) {
@@ -254,7 +231,10 @@ public final class NodeMain {
                 + health.unsyncedMailboxes() + " lag=" + health.replicationLagActors()
                 + " unreplicated=" + health.unreplicatedDurableActors()
                 + " mailboxDepth=" + health.mailboxDepth() + " outbound="
-                + health.outboundQueueDepth() + " dropped=" + health.droppedFrames()
+                + health.outboundQueueDepth() + " outboundBytes=" + health.outboundQueuedBytes()
+                + " dropped=" + health.droppedFrames() + " inboundDropped="
+                + health.inboundDroppedFrames() + " repairs=" + health.pendingRepairs()
+                + " repairAgeMs=" + health.oldestPendingRepairAgeMillis()
                 + " blocks=" + health.allocatedBlocks() + " slabs=" + health.slabCount();
     }
 
@@ -301,9 +281,9 @@ public final class NodeMain {
             if (id == null || port < 0) {
                 throw new IllegalArgumentException(
                         "usage: NodeMain --id <node> --port <port>"
-                                + " [--peers a@host:port,...] [--log-level INFO|DEBUG]");
+                                + " [--peers a@host:port,...] [--log-level INFO|DEBUG|WARN|ERROR]");
             }
-            toLevel(logLevel);
+            NodeLogging.parseLevel(logLevel);
             return new Options(id, port, failureTimeout, callTimeout, peers, logLevel);
         }
 

@@ -17,6 +17,8 @@
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
         <maven.compiler.release>21</maven.compiler.release>
         <junit.version>5.11.4</junit.version>
+        <!-- CI overrides this with the commit SHA so two builds of different commits differ. -->
+        <openmesh.build>dev</openmesh.build>
     </properties>
 
     <dependencies>
@@ -58,6 +60,9 @@
                             <mainClass>org.openmesh.vm.cli.NodeMain</mainClass>
                             <addDefaultImplementationEntries>true</addDefaultImplementationEntries>
                         </manifest>
+                        <manifestEntries>
+                            <Implementation-Build>${openmesh.build}</Implementation-Build>
+                        </manifestEntries>
                     </archive>
                 </configuration>
             </plugin>

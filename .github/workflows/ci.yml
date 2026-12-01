@@ -29,13 +29,18 @@ jobs:
         run: ./mvnw -B test
 
       - name: Package
-        run: ./mvnw -B -DskipTests package
+        id: package
+        run: |
+          BUILD="${GITHUB_SHA:0:12}"
+          echo "build=$BUILD" >> "$GITHUB_OUTPUT"
+          ./mvnw -B -DskipTests -Dopenmesh.build="$BUILD" package
 
       - name: Read project version
         id: version
         run: |
           VERSION=$(./mvnw -q -DforceStdout help:evaluate -Dexpression=project.version)
           echo "value=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "ready=$VERSION+${{ steps.package.outputs.build }}" >> "$GITHUB_OUTPUT"
 
       - name: Verify jar manifest
         run: |
@@ -44,23 +49,25 @@ jobs:
             | grep -q "Main-Class: org.openmesh.vm.cli.NodeMain"
           unzip -p target/openmesh-vm-*.jar META-INF/MANIFEST.MF \
             | grep -q "Implementation-Version: ${{ steps.version.outputs.value }}"
+          unzip -p target/openmesh-vm-*.jar META-INF/MANIFEST.MF \
+            | grep -q "Implementation-Build: ${{ steps.package.outputs.build }}"
 
       - name: Smoke-start the packaged jar
         run: |
           java -jar target/openmesh-vm-*.jar --id smoke --port 7399 < /dev/null > jar-smoke.log 2>&1 &
           JAR_PID=$!
           for _ in $(seq 1 50); do
-            if grep -q "^READY smoke .* build=${{ steps.version.outputs.value }}" jar-smoke.log; then break; fi
+            if grep -q "^READY smoke .* build=${{ steps.version.outputs.ready }}" jar-smoke.log; then break; fi
             sleep 0.1
           done
-          grep -q "^READY smoke .* build=${{ steps.version.outputs.value }}" jar-smoke.log
+          grep -q "^READY smoke .* build=${{ steps.version.outputs.ready }}" jar-smoke.log
           kill "$JAR_PID"
           wait "$JAR_PID" || true
 
       - name: Upload the jar
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: openmesh-vm-jdk${{ matrix.java }}
+          name: openmesh-vm-jdk${{ matrix.java }}-${{ steps.package.outputs.build }}
           path: target/openmesh-vm-*.jar
           retention-days: 7
 

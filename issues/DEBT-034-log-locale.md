@@ -43,3 +43,7 @@ Locale-dependent level names and timestamps.
 `NodeMain` installs `PlainFormatter` on every root handler: `<ISO-8601 UTC> <LEVEL> <message>` plus the throwable's stack trace. `LogFormatTest` pins the exact line, and `NodeLifecycleIT` starts the CLI with `-Duser.language=de` and asserts `WARNING` appears (not a localized level). README and SPEC §5 state the format.
 
 Verification: `.\mvnw.cmd test`.
+
+## Round-4 verification (2026-12-01)
+
+The non-English-locale test now exists: `LocaleLogFormatIT` starts the CLI with `-Duser.language=de -Duser.country=DE` and asserts an ISO-8601 UTC `WARNING [a]` line. NodeLoggingTest covers the embedding path.

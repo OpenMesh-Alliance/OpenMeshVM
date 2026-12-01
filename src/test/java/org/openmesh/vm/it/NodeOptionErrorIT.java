@@ -19,6 +19,7 @@ class NodeOptionErrorIT {
         assertUsageError("--id", "a", "--port", "abc");
         assertUsageError("--id", "a", "--port", "7000", "--log-level", "VERBOSE");
         assertUsageError("--id", "a", "--port", "7000", "--peers", "nonsense");
+        assertUsageError("--port", "7000");
     }
 
     private static void assertUsageError(String... args) throws IOException, InterruptedException {
@@ -41,6 +42,8 @@ class NodeOptionErrorIT {
         assertEquals(2, process.exitValue(), "usage errors exit with status 2: " + output);
         assertTrue(output.contains("ERR "), "expected a usage error line: " + output);
         assertTrue(output.contains("usage: NodeMain"), "expected the usage line: " + output);
+        assertTrue(output.contains("WARN"),
+                "both usage strings must advertise the documented levels: " + output);
         assertTrue(!output.contains("\tat "), "no stack trace: " + output);
     }
 

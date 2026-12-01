@@ -71,7 +71,7 @@ The first user is the author. The product target is a platform third parties bui
   - A payload that cannot fit a `TELL` frame is rejected immediately with `IllegalArgumentException`; a local encode failure drops only that frame and never closes a healthy session.
   - The sender retries unacknowledged messages with exponential backoff (starting at 200 ms, doubling, capped at 1 s) until the default 5 s deadline, re-resolving the owner each time.
   - The receiver deduplicates best effort by `(sender, messageId)`. Duplicates are allowed by the contract.
-- Continuous replication is state-only. The mailbox reaches a replica on the initial sync, on `flush`, and on migration. A message acknowledged by an owner that dies before the next `flush` can be lost. `flush` sends state plus the current mailbox but does not drain or process pending messages.
+- Continuous replication is state-only. The mailbox reaches a replica on the initial sync, on `flush`, and on migration. Each replication tick sends the new state with an empty mailbox, which discards the replica's previously flushed mailbox; a message acknowledged by an owner that dies before the next `flush` can therefore be lost, but is never replayed on top of newer state. `flush` sends state plus the current mailbox but does not drain or process pending messages.
 - Local `tell` enqueues directly. If the owner cell is closing during a move, the message is kept pending and retried against the new owner instead of being dropped.
 - Messages sent to an unknown actor are dropped after resolution fails; callers can use `query`/`flush` to observe state.
 
@@ -81,7 +81,7 @@ The first user is the author. The product target is a platform third parties bui
 - A peer that has not been heard from for `failureTimeout` (default 1500 ms) is marked dead once.
 - On death, every locally held replica whose owner is the dead node is promoted.
 - v0 has no quorum: a partitioned but alive owner can continue writing, and promotion can create two owners. This is documented, not solved.
-- A node that is stopped gracefully announces `LEAVE`; peers treat it as dead immediately.
+- A node that is stopped gracefully announces `LEAVE` carrying its incarnation; peers treat it as dead immediately and record the incarnation as a tombstone. A later heartbeat for that peer is admitted only when its incarnation is strictly newer than the tombstone, so a delayed `LEAVE` from a stopped process cannot exclude the restarted one.
 - A heartbeat with a higher incarnation than the one already recorded means the peer restarted, even if it was never marked dead (a restart faster than `failureTimeout`). The surviving peers then reconcile: replicas of that peer's actors are promoted, durable actors it held a replica for send a fresh full snapshot, and the restarted node receives the current directory.
 
 ### 2.7 Cluster membership
@@ -89,7 +89,7 @@ The first user is the author. The product target is a platform third parties bui
 - Static membership for v0: every node is started with its own id/port and the full peer list.
 - Node ids are stable strings, 1-128 characters, without control characters. Ports may be ephemeral (useful for tests), but peers need the real port, so process-level tests pick free ports up front. A rejected handshake identity is never logged verbatim: it is validated first and rendered bounded and single-line.
 - Placement directory is replicated by broadcast; conflicts are resolved by `(epoch, nodeId)` with the higher epoch winning.
-- On first contact a node bootstraps the peer from a directory snapshot in paced chunks. It defers while the outbound queue is under pressure instead of dropping placements beyond the queue bound. A peer re-sends the directory only when it changed since that peer's last completed snapshot, at most once per `directorySyncInterval` (default 10 s), so a placement lost to a transient write failure converges and an idle directory produces no traffic.
+- On first contact a node bootstraps the peer from a directory snapshot in paced chunks. It defers while the outbound queue is under pressure instead of dropping placements beyond the queue bound. The periodic path re-sends the directory only when it changed since that peer's last completed snapshot, at most once per `directorySyncInterval` (default 10 s), so a placement lost to a transient write failure converges and an idle directory produces no traffic. The event-driven path is separate: one full snapshot is sent when a new session is registered (a reconnect may have missed frames whose directory version did not change) and when a peer rejoins after a restart or `LEAVE`. A newer snapshot supersedes an in-flight one.
 
 ## 3. Architecture
 
@@ -121,7 +121,7 @@ Message types:
 |---|---|---|---|
 | 1 | `HELLO` | nodeId | connect |
 | 2 | `HEARTBEAT` | nodeId, incarnation | broadcast |
-| 3 | `LEAVE` | nodeId | broadcast |
+| 3 | `LEAVE` | nodeId, incarnation | broadcast |
 | 4 | `PLACEMENT` | actorId, nodeId, epoch, durable, type | broadcast |
 | 5 | `TELL` | actorId, messageId, payload | sender → owner |
 | 6 | `TELL_ACK` | actorId, messageId | owner → sender |
@@ -148,9 +148,9 @@ There are 18 message types in v0, as listed above.
 
 ### 3.2 Threading
 
-- Transport: accept, inbound handshake, and the write watchdog run on virtual threads; each peer's socket reader and outbound writer are platform daemon threads (two per peer) because JDK 25 can lose a wakeup when a virtual reader and writer park on the same socket. One serial outbound writer per peer with three bounded queues drained in order - liveness (heartbeat/`LEAVE`), control (queries, moves, and their replies, acknowledgements), and data (tells, flush requests, state snapshots, transfers, mailbox pushes). A flush request stays on the data queue because it is the barrier for earlier tells; its reply is prioritized. Inbound frames other than liveness/placement are serialized per peer on the actor executor so a handler waiting on an actor lock cannot block heartbeats. A remote `FLUSH` is handled on the peer's control queue but first waits until every data frame received earlier from that peer has been handled, so a tell sent before a flush is included in the flushed snapshot. Each peer has two inbound queues (data and control), each bounded by `maxInboundQueue` frames and `maxInboundQueueBytes` retained bytes (default 64 MiB), so up to twice those bounds per peer can be in flight. Both nodes may connect to each other at once: the socket initiated by the lexicographically smaller node id wins, and session registration is serialized per peer so both sides keep the same socket. A writer that stays blocked for more than 5 s closes its session, so a peer that stops reading cannot starve heartbeats indefinitely.
+- Transport: accept, inbound handshake, and the write watchdog run on virtual threads; each peer's socket reader and outbound writer are platform daemon threads (two per peer) because JDK 25 can lose a wakeup when a virtual reader and writer park on the same socket. One serial outbound writer per peer with three bounded queues drained in order - liveness (heartbeat/`LEAVE`), control (queries, moves, and their replies, acknowledgements), and data (tells, flush requests, state snapshots, transfers, mailbox pushes). Liveness and control are normally served first, but after 32 consecutive control frames one queued data frame is written so a sustained control stream cannot starve tells, state syncs, transfers, or flush barriers. A flush request stays on the data queue because it is the barrier for earlier tells; its reply is prioritized. Inbound frames other than liveness/placement are serialized per peer on the actor executor so a handler waiting on an actor lock cannot block heartbeats. A remote `FLUSH` is handled on the peer's control queue but first waits until every data frame received earlier from that peer has been handled, so a tell sent before a flush is included in the flushed snapshot. Each peer has two inbound queues (data and control), each bounded by `maxInboundQueue` frames and `maxInboundQueueBytes` retained bytes (default 64 MiB), so up to twice those bounds per peer can be in flight. Both nodes may connect to each other at once: the socket initiated by the lexicographically smaller node id wins, and session registration is serialized per peer so both sides keep the same socket. A writer that makes no write progress for more than 5 s closes its session, so a peer that keeps reading is not disconnected mid-transfer while a peer that stops reading cannot starve heartbeats indefinitely.
 - Actors: a shared `ExecutorService` of virtual threads; per-actor `scheduled` flag guarantees serial execution and ordering.
-- Snapshots pair state (under `stateLock`) and mailbox (under `mailboxLock`); queries use a state-only view plus the volatile mailbox depth. `HEARTBEAT`, `LEAVE`, `PLACEMENT`, and `HELLO` bypass the per-peer inbound queue.
+- Snapshots pair state (under `stateLock`) and mailbox (under `mailboxLock`); `snapshotLock` serializes snapshot copies and is taken before either of those locks, so a slow actor cannot interleave two copies. Queries use a state-only view plus the volatile mailbox depth. `HEARTBEAT`, `LEAVE`, `PLACEMENT`, and `HELLO` bypass the per-peer inbound queue.
 - Timers: heartbeat/tell-retry and replication each have their own single-thread scheduled executor. The split is deliberate: a replication snapshot waiting on a slow actor must not starve heartbeats. Neither timer mutates actor state without the actor lock.
 
 ## 4. Tech Stack
@@ -159,7 +159,7 @@ There are 18 message types in v0, as listed above.
 - Maven 3.9+, wrapped in the repo (`mvnw.cmd` / `mvnw`).
 - Runtime dependencies: **none**.
 - Test dependencies: JUnit 5 (Jupiter), Maven Surefire.
-- Logging: `java.util.logging` or a tiny internal logger; no SLF4J.
+- Logging: `java.util.logging` or a tiny internal logger; no SLF4J. Embedders call `org.openmesh.vm.runtime.NodeLogging.install(level)` to get the same deterministic format as the CLI; without it JUL's default formatter applies.
 
 ## 5. Commands
 
@@ -175,7 +175,7 @@ Node:    java -cp target/classes org.openmesh.vm.cli.NodeMain --id a --port 7001
 
 `NodeMain` flags: `--id`, `--port`, `--peers id@host:port,...`,
 `--failure-timeout-ms <n>` (default 1500), `--call-timeout-ms <n>` (default 5000),
-`--log-level INFO|DEBUG|WARN|ERROR` (default `INFO`; `DEBUG` maps to JUL `FINE`). Each log line is
+`--log-level INFO|DEBUG|WARN|ERROR` (default `INFO`; `DEBUG` maps to JUL `FINE`). The API defaults are 50 ms replication and 200 ms heartbeats; `NodeMain` configures 20 ms replication and 100 ms heartbeats for the demo. Each log line is
 `<ISO-8601 UTC timestamp> <LEVEL> <message>` with fixed English level names, independent of the JVM
 locale. Invalid options and startup configuration errors print one `ERR <message>` line plus the
 usage line and exit with status 2.
@@ -196,7 +196,7 @@ SLEEP <millis>
 STOP | QUIT
 ```
 
-Responses: `OK ...`, `STATE <actorId> <value> <owner> <version>`, `WHERE <actorId> <node> <epoch>`, `FLUSH <version>`, `STATUS node=... actors=... replicas=... dead=... lag=...`, `ERR <message>`, and `READY <nodeId> <port> build=<version>` once started (the build suffix is independent of the log level). Startup also logs `OpenMeshVM <version> starting as node <id> on port <port>`; the jar manifest carries `Implementation-Version`.
+Responses: `OK ...`, `STATE <actorId> <value> <owner> <version>`, `WHERE <actorId> <node> <epoch>`, `FLUSH <version>`, `STATUS node=... actors=... replicas=... dead=... lag=... outbound=... outboundBytes=... dropped=<outbound frames> inboundDropped=<frames not admitted> repairs=<queued> repairAgeMs=...`, `ERR <message>`, and `READY <nodeId> <port> build=<version>` once started (the build suffix is independent of the log level and includes the CI commit stamp). Startup also logs `OpenMeshVM <version> starting as node <id> on port <port>`; the jar manifest carries `Implementation-Version` and `Implementation-Build`.
 
 ## 6. Project Structure
 
