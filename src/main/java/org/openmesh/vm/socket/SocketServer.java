@@ -120,23 +120,41 @@ public final class SocketServer implements AutoCloseable {
             return;
         }
         registry.add(connection);
+        CloseReason reason;
+        Throwable cause = null;
         try {
+            config.events().accepted(connection.remote(), registry.activeCount());
             applyReadTimeout(connection);
             handler.onConnection(connection);
-            connection.markReason(CloseReason.HANDLER_RETURNED, null);
-        } catch (Throwable ignored) {
-            connection.markReason(CloseReason.IO_ERROR, null);
-        } finally {
-            connection.closeAs(connection.reason(), null);
-            try {
-                handler.onClose(connection, connection.reason());
-            } catch (RuntimeException ignored) {
-                // an application callback must not break the accounting below
-            }
-            registry.remove(connection);
-            registry.release();
-            connectionThreads.remove(Thread.currentThread());
+            reason = CloseReason.HANDLER_RETURNED;
+        } catch (Throwable failure) {
+            reason = classify(failure);
+            cause = failure;
         }
+        connection.markReason(reason, cause);
+        connection.closeAs(connection.reason(), null);
+        try {
+            handler.onClose(connection, connection.reason());
+        } catch (RuntimeException ignored) {
+            // an application callback must not break the accounting below
+        }
+        config.events().closed(connection.remote(), connection.reason(), connection.cause());
+        registry.remove(connection);
+        registry.release();
+        connectionThreads.remove(Thread.currentThread());
+    }
+
+    private static CloseReason classify(Throwable failure) {
+        if (failure instanceof java.io.EOFException) {
+            return CloseReason.PEER_CLOSED;
+        }
+        if (failure instanceof java.net.SocketTimeoutException) {
+            return CloseReason.TIMEOUT;
+        }
+        if (failure instanceof IOException) {
+            return CloseReason.IO_ERROR;
+        }
+        return CloseReason.HANDLER_FAILED;
     }
 
     private void applyReadTimeout(Connection connection) {
