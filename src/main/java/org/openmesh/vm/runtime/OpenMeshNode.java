@@ -648,11 +648,41 @@ public final class OpenMeshNode implements AutoCloseable {
             return version;
         }
         CompletableFuture<Long> future = new CompletableFuture<>();
+        FlushWaiter waiter;
+        try {
+            waiter = beginFlush(cell, actor, version, null, 0, future, timeout);
+        } catch (IllegalStateException cap) {
+            throw new IllegalStateException("too many pending flushes");
+        }
+        if (waiter == null) {
+            return future.getNow(version);
+        }
+        try {
+            return future.get(timeout.toMillis(), TimeUnit.MILLISECONDS);
+        } catch (TimeoutException e) {
+            removeFlushWaiter(actor, waiter);
+            throw new IllegalStateException("flush timed out for " + actor, e);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("interrupted during flush", e);
+        } catch (ExecutionException e) {
+            throw new IllegalStateException("flush failed for " + actor, e.getCause());
+        }
+    }
+
+    /**
+     * Reserves the full snapshot, registers the waiter, sends it, and completes immediately when
+     * the snapshot was already acknowledged. Returns null when it completed the caller's callback;
+     * throws {@link IllegalStateException} when the waiter cap is reached.
+     */
+    private FlushWaiter beginFlush(ActorCell cell, ActorId actor, long version, String replyTo,
+                                   long requestId, CompletableFuture<Long> future,
+                                   Duration timeout) {
         ActorCell.FlushReservation reservation =
                 cell.reserveFlushSnapshot(version, cell.mailboxVersion());
         flushWaiterHook.run();
-        FlushWaiter waiter = new FlushWaiter(version, null, 0, future, System.nanoTime(),
-                reservation.snapshotId());
+        FlushWaiter waiter = new FlushWaiter(version, replyTo, requestId, future,
+                System.nanoTime(), reservation.snapshotId());
         if (!addFlushWaiter(actor, waiter, timeout)) {
             throw new IllegalStateException("too many pending flushes");
         }
@@ -665,18 +695,17 @@ public final class OpenMeshNode implements AutoCloseable {
         // that would complete it has already happened, so do not wait for it again.
         if (flushIsDurable(cell, version)) {
             removeFlushWaiter(actor, waiter);
-            return version;
+            completeFlush(waiter, version);
+            return null;
         }
-        try {
-            return future.get(timeout.toMillis(), TimeUnit.MILLISECONDS);
-        } catch (TimeoutException e) {
-            removeFlushWaiter(actor, waiter);
-            throw new IllegalStateException("flush timed out for " + actor, e);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            throw new IllegalStateException("interrupted during flush", e);
-        } catch (ExecutionException e) {
-            throw new IllegalStateException("flush failed for " + actor, e.getCause());
+        return waiter;
+    }
+
+    private void completeFlush(FlushWaiter waiter, long version) {
+        if (waiter.replyTo != null) {
+            send(waiter.replyTo, new WireMessage.FlushReply(waiter.requestId, true, version, ""));
+        } else {
+            waiter.future.complete(version);
         }
     }
 
@@ -1747,28 +1776,17 @@ public final class OpenMeshNode implements AutoCloseable {
                     "actor has no replica: " + flush.actor()));
             return;
         }
-        if (cell.replicaSynced() && cell.lastAckedVersion() >= version
-                && !cell.hasUnsyncedMailbox()) {
+        if (flushIsDurable(cell, version)) {
             send(from, new WireMessage.FlushReply(flush.requestId(), true, version, ""));
             return;
         }
-        ActorCell.FlushReservation reservation =
-                cell.reserveFlushSnapshot(version, cell.mailboxVersion());
-        FlushWaiter waiter = new FlushWaiter(version, from, flush.requestId(),
-                new CompletableFuture<>(), System.nanoTime(), reservation.snapshotId());
-        if (!addFlushWaiter(flush.actor(), waiter, callTimeout)) {
+        try {
+            // A null return means beginFlush already sent the success reply.
+            beginFlush(cell, flush.actor(), version, from, flush.requestId(),
+                    new CompletableFuture<>(), callTimeout);
+        } catch (IllegalStateException cap) {
             send(from, new WireMessage.FlushReply(flush.requestId(), false, 0,
                     "too many pending flushes"));
-            return;
-        }
-        if (reservation.send()) {
-            actorExecutor.execute(() -> sendSync(cell, true, reservation.snapshotId()));
-        }
-        // Same window as the local path: complete immediately when the reserved snapshot was
-        // acknowledged before the waiter existed.
-        if (flushIsDurable(cell, version)) {
-            removeFlushWaiter(flush.actor(), waiter);
-            send(from, new WireMessage.FlushReply(flush.requestId(), true, version, ""));
         }
     }
 
