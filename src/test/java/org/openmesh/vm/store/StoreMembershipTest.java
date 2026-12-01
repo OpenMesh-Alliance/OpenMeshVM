@@ -99,6 +99,29 @@ class StoreMembershipTest {
     }
 
     @Test
+    void excludingAPeerDropsItFromLiveAndKeepsEpochForFence() {
+        StoreMembership membership = new StoreMembership("a", PEERS, 1024, 3);
+
+        membership.onHello("b", 1L, 3, 1024);
+        assertTrue(membership.liveStoreNodes().contains("b"));
+
+        // Exclusion drops b from the ring but keeps its epoch and lifecycle observations.
+        membership.exclude("b");
+        assertFalse(membership.liveStoreNodes().contains("b"));
+
+        // Declared dead while excluded: a re-hello with the same epoch is a fence, not a restart.
+        membership.tick(Set.of("c", "d"), Set.of("b"));
+        membership.onHello("b", 1L, 3, 1024);
+        assertTrue(membership.fenced("b"));
+        assertTrue(membership.takeRestarted().isEmpty());
+
+        // Excluded again: a re-hello with a newer epoch is a restart (the epoch was retained).
+        membership.exclude("b");
+        membership.onHello("b", 2L, 3, 1024);
+        assertTrue(membership.takeRestarted().contains("b"));
+    }
+
+    @Test
     void takeFencedAndTakeRestartedDrain() {
         StoreMembership membership = new StoreMembership("a", Set.of("b", "c"), 1024, 3);
         membership.onHello("b", 1L, 3, 1024);

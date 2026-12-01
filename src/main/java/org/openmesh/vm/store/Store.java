@@ -309,6 +309,7 @@ public final class Store implements StoreBackend, AutoCloseable {
         if (closed) {
             return;
         }
+        membership.exclude(peer);
         // A peer that never hellos (or has no store at all) is a routine exclusion, not an error.
         LOG.log(System.Logger.Level.DEBUG,
                 "[" + selfId + "] no STORE_HELLO from " + peer + " within "

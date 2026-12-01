@@ -109,6 +109,21 @@ final class StoreMembership {
     }
 
     /**
+     * Drops {@code peer} from the store ring without touching its lifecycle observations. It
+     * leaves {@code lastEpoch}, {@code alive}, {@code dead}, {@code fenced} and {@code restarted}
+     * intact, so a later re-hello with the same epoch still classifies as {@code fenced} (when it
+     * was declared dead) and a newer epoch still classifies as {@code restarted}. Used when a peer
+     * stops participating, e.g. a store hello that never arrives within the deadline.
+     */
+    synchronized void exclude(String peer) {
+        Objects.requireNonNull(peer, "peer");
+        if (!configuredPeers.contains(peer)) {
+            return;
+        }
+        enabled.remove(peer);
+    }
+
+    /**
      * Replaces the live view with {@code alivePeers} and records {@code deadPeers}. A peer that was
      * declared dead stays dead until it re-hellos, even if a later tick lists it as alive.
      */
