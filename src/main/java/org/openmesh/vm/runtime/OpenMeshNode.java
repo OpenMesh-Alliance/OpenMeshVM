@@ -534,6 +534,10 @@ public final class OpenMeshNode implements AutoCloseable {
             return;
         }
         cancel(context.timeout);
+        PendingPush pending = pendingPushes.get(actor);
+        if (pending != null && pending.context == context) {
+            pendingPushes.remove(actor, pending);
+        }
         context.cell.restoreMailbox(context.snapshot.mailbox());
         context.cell.unfreezeAndSchedule();
         context.done.completeExceptionally(new IllegalStateException(reason));
@@ -672,16 +676,14 @@ public final class OpenMeshNode implements AutoCloseable {
                         "mailbox push for " + push.actor + " to " + push.targetNode
                                 + " timed out; " + push.messages.size()
                                 + " late messages could not be delivered");
-                finishMove(push.context);
-                push.context.done.completeExceptionally(new IllegalStateException(
-                        "mailbox push timed out for " + push.actor));
+                failMove(push.actor, "mailbox push timed out for " + push.actor);
             } else if (now >= push.nextAttempt) {
                 sendPush(push);
                 long backoff = Math.min(1_000_000_000L,
                         retryInterval.toNanos() << Math.min(push.attempts, 4));
                 pendingPushes.put(entry.getKey(), new PendingPush(push.actor, push.targetNode,
                         push.epoch, push.messages, push.context, push.deadline,
-                        now + backoff, push.attempts + 1));
+                        now + backoff, push.attempts + 1, push.mailboxVersion));
             }
         }
     }
@@ -1260,24 +1262,36 @@ public final class OpenMeshNode implements AutoCloseable {
                             + context.targetNode + ", epoch " + context.newEpoch + ")");
             return;
         }
-        moves.remove(ack.actor(), context);
-        cancel(context.timeout);
-        List<Message> remaining = context.cell.closeAndDrain();
-        if (remaining.isEmpty()) {
-            finishMove(context);
-            context.done.complete(null);
+        // Keep the source cell frozen and alive until the target confirms the late mailbox.
+        // If the target dies in between, failMove restores this cell instead of losing the
+        // only copy.
+        ActorCell.MailboxView view = context.cell.mailboxView();
+        if (view.messages().isEmpty()) {
+            List<Message> remaining = context.cell.closeAndDrain();
+            if (remaining.isEmpty()) {
+                finishMove(context);
+                context.done.complete(null);
+                return;
+            }
+            queuePush(context, remaining, context.cell.mailboxVersion());
             return;
         }
+        queuePush(context, view.messages(), view.version());
+    }
+
+    private void queuePush(MoveContext context, List<Message> messages, long mailboxVersion) {
         long now = System.nanoTime();
-        PendingPush push = new PendingPush(ack.actor(), context.targetNode, context.newEpoch,
-                remaining, context, now + callTimeout.toNanos(),
-                now + retryInterval.toNanos(), 0);
-        pendingPushes.put(ack.actor(), push);
+        PendingPush push = new PendingPush(context.cell.id(), context.targetNode,
+                context.newEpoch, messages, context, now + callTimeout.toNanos(),
+                now + retryInterval.toNanos(), 0, mailboxVersion);
+        pendingPushes.put(context.cell.id(), push);
         sendPush(push);
     }
 
     /** Drops the source cell and announces the new owner after the late mailbox is handled. */
     private void finishMove(MoveContext context) {
+        cancel(context.timeout);
+        moves.remove(context.cell.id(), context);
         cells.remove(context.cell.id(), context.cell);
         Placement placement = new Placement(context.cell.id(), context.targetNode,
                 context.newEpoch, context.cell.durable(), context.cell.type());
@@ -1322,6 +1336,21 @@ public final class OpenMeshNode implements AutoCloseable {
             return;
         }
         if (pendingPushes.remove(ack.actor(), push)) {
+            ActorCell cell = push.context.cell;
+            if (cell.mailboxVersion() != push.mailboxVersion) {
+                // New messages arrived while the push was in flight; keep the source alive and
+                // send another snapshot before completing the handoff.
+                ActorCell.MailboxView view = cell.mailboxView();
+                if (!view.messages().isEmpty()) {
+                    queuePush(push.context, view.messages(), view.version());
+                    return;
+                }
+            }
+            List<Message> remaining = cell.closeAndDrain();
+            if (!remaining.isEmpty()) {
+                queuePush(push.context, remaining, cell.mailboxVersion());
+                return;
+            }
             finishMove(push.context);
             push.context.done.complete(null);
         }
@@ -1413,6 +1442,7 @@ public final class OpenMeshNode implements AutoCloseable {
         try {
             actorExecutor.execute(() -> {
                 try {
+                    failMovesTo(peer);
                     promoteReplicas(peer);
                     removePlacementsWithoutReplica(peer);
                     handleReplicaDeath(peer);
@@ -1423,6 +1453,14 @@ public final class OpenMeshNode implements AutoCloseable {
             });
         } catch (RejectedExecutionException e) {
             LOG.log(System.Logger.Level.DEBUG, "repair skipped during shutdown");
+        }
+    }
+
+    private void failMovesTo(String peer) {
+        for (MoveContext context : moves.values()) {
+            if (context.targetNode.equals(peer)) {
+                failMove(context.cell.id(), "move target " + peer + " died");
+            }
         }
     }
 
@@ -1800,7 +1838,7 @@ public final class OpenMeshNode implements AutoCloseable {
 
     private record PendingPush(ActorId actor, String targetNode, long epoch,
                                List<Message> messages, MoveContext context, long deadline,
-                               long nextAttempt, int attempts) {
+                               long nextAttempt, int attempts, long mailboxVersion) {
     }
 
     private static final class FlushWaiter {

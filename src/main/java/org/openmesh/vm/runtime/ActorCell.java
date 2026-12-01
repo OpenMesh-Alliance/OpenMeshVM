@@ -38,6 +38,9 @@ final class ActorCell {
     record StateView(long version, byte[] state, int mailboxSize) {
     }
 
+    record MailboxView(long version, List<Message> messages) {
+    }
+
     private final ActorId id;
     private final String type;
     private final String ownerNode;
@@ -432,6 +435,13 @@ final class ActorCell {
             mailboxDepth = 0;
             mailboxVersion++;
             return remaining;
+        }
+    }
+
+    /** Copies the pending mailbox without closing the cell; used by a move before final handoff. */
+    MailboxView mailboxView() {
+        synchronized (mailboxLock) {
+            return new MailboxView(mailboxVersion, new ArrayList<>(mailbox));
         }
     }
 
