@@ -24,6 +24,15 @@ jobs:
       - name: Run tests
         run: ./mvnw -B test
 
+      - name: Package
+        run: ./mvnw -B -DskipTests package
+
+      - name: Verify jar manifest
+        run: |
+          test -f target/openmesh-vm-*.jar
+          unzip -p target/openmesh-vm-*.jar META-INF/MANIFEST.MF \
+            | grep -q "Main-Class: org.openmesh.vm.cli.NodeMain"
+
       - name: Upload Surefire reports on failure
         if: failure()
         uses: actions/upload-artifact@v4
