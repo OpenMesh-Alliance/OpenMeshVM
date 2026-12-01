@@ -632,7 +632,7 @@ public final class OpenMeshNode implements AutoCloseable {
         for (Map.Entry<String, PendingTell> entry : pendingTells.entrySet()) {
             PendingTell pending = entry.getValue();
             if (now > pending.deadline) {
-                if (pendingTells.remove(entry.getKey()) != null) {
+                if (pendingTells.remove(entry.getKey(), pending)) {
                     pendingTellBytes.addAndGet(-pending.message.payloadDirect().length);
                 }
                 LOG.log(System.Logger.Level.WARNING,
@@ -655,37 +655,41 @@ public final class OpenMeshNode implements AutoCloseable {
             if (placement.nodeId().equals(selfId)) {
                 ActorCell cell = cells.get(pending.actor);
                 if (cell != null && cell.offer(pending.message)) {
-                    if (pendingTells.remove(entry.getKey()) != null) {
+                    if (pendingTells.remove(entry.getKey(), pending)) {
                         pendingTellBytes.addAndGet(-pending.message.payloadDirect().length);
                     }
                 } else {
-                    pendingTells.put(entry.getKey(), next);
+                    pendingTells.replace(entry.getKey(), pending, next);
                 }
             } else if (!dead.contains(placement.nodeId())) {
-                send(placement.nodeId(),
-                        new WireMessage.Tell(pending.actor, pending.message.id(),
-                                pending.message.payload()));
-                pendingTells.put(entry.getKey(), next);
+                if (pendingTells.replace(entry.getKey(), pending, next)) {
+                    send(placement.nodeId(),
+                            new WireMessage.Tell(pending.actor, pending.message.id(),
+                                    pending.message.payload()));
+                }
             } else {
-                pendingTells.put(entry.getKey(), next);
+                pendingTells.replace(entry.getKey(), pending, next);
             }
         }
         for (Map.Entry<ActorId, PendingPush> entry : pendingPushes.entrySet()) {
             PendingPush push = entry.getValue();
             if (now > push.deadline) {
-                pendingPushes.remove(entry.getKey());
-                LOG.log(System.Logger.Level.ERROR,
-                        "mailbox push for " + push.actor + " to " + push.targetNode
-                                + " timed out; " + push.messages.size()
-                                + " late messages could not be delivered");
-                failMove(push.actor, "mailbox push timed out for " + push.actor);
+                if (pendingPushes.remove(entry.getKey(), push)) {
+                    LOG.log(System.Logger.Level.ERROR,
+                            "mailbox push for " + push.actor + " to " + push.targetNode
+                                    + " timed out; " + push.messages.size()
+                                    + " late messages could not be delivered");
+                    failMove(push.actor, "mailbox push timed out for " + push.actor);
+                }
             } else if (now >= push.nextAttempt) {
-                sendPush(push);
                 long backoff = Math.min(1_000_000_000L,
                         retryInterval.toNanos() << Math.min(push.attempts, 4));
-                pendingPushes.put(entry.getKey(), new PendingPush(push.actor, push.targetNode,
+                PendingPush next = new PendingPush(push.actor, push.targetNode,
                         push.epoch, push.messages, push.context, push.deadline,
-                        now + backoff, push.attempts + 1, push.mailboxVersion));
+                        now + backoff, push.attempts + 1, push.mailboxVersion);
+                if (pendingPushes.replace(entry.getKey(), push, next)) {
+                    sendPush(push);
+                }
             }
         }
     }
