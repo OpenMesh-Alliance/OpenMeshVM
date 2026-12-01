@@ -47,6 +47,26 @@ public final class WireSize {
             case WireMessage.Hello hello -> 32 + utf8(hello.nodeId());
             case WireMessage.Heartbeat heartbeat -> 32 + utf8(heartbeat.nodeId());
             case WireMessage.Leave leave -> 32 + utf8(leave.nodeId());
+            case WireMessage.StoreHello hello -> 32 + utf8(hello.nodeId())
+                    + 4L * hello.codecIds().size();
+            case WireMessage.StoreOp op -> 32 + storeOpId(op.opId())
+                    + op.key().length + op.delta().length;
+            case WireMessage.StoreOpAck ack -> 32 + ack.key().length + storeOpId(ack.opId())
+                    + utf8(ack.error());
+            case WireMessage.StoreRead read -> 32 + read.key().length;
+            case WireMessage.StoreReadReply reply -> 32 + reply.typeHlc().length
+                    + reply.state().length + reply.versions().length;
+            case WireMessage.StoreReadBatch batch -> 32 + keys(batch.keys());
+            case WireMessage.StoreReadBatchReply reply -> 32 + storeReadReplies(reply.entries());
+            case WireMessage.StoreShardDigest digest -> 32 + 8L * digest.shardHashes().length;
+            case WireMessage.StoreKeyDigest digest -> 32 + storeKeyDigestEntries(digest.entries());
+            case WireMessage.StoreState state -> 32 + state.key().length + state.typeHlc().length
+                    + state.state().length + state.versions().length;
+            case WireMessage.StoreStateAck ack -> 32 + ack.key().length + ack.versions().length;
+            case WireMessage.StoreRangeSync sync -> 32 + storeStates(sync.entries());
+            case WireMessage.StoreRangeSyncAck ack -> 32;
+            case WireMessage.StoreOpId opId -> 16 + utf8(opId.nodeId());
+            case WireMessage.StoreKeyDigestEntry entry -> 16 + entry.key().length;
             case WireMessage.Unknown ignored -> 16;
         };
     }
@@ -55,6 +75,43 @@ public final class WireSize {
         long bytes = 0;
         for (Message message : mailbox) {
             bytes += message.retainedBytes();
+        }
+        return bytes;
+    }
+
+    private static long storeOpId(WireMessage.StoreOpId opId) {
+        return 16 + utf8(opId.nodeId());
+    }
+
+    private static long keys(List<byte[]> keys) {
+        long bytes = 0;
+        for (byte[] key : keys) {
+            bytes += 4 + key.length;
+        }
+        return bytes;
+    }
+
+    private static long storeReadReplies(List<WireMessage.StoreReadReply> entries) {
+        long bytes = 0;
+        for (WireMessage.StoreReadReply entry : entries) {
+            bytes += 32 + entry.typeHlc().length + entry.state().length + entry.versions().length;
+        }
+        return bytes;
+    }
+
+    private static long storeKeyDigestEntries(List<WireMessage.StoreKeyDigestEntry> entries) {
+        long bytes = 0;
+        for (WireMessage.StoreKeyDigestEntry entry : entries) {
+            bytes += 12 + entry.key().length;
+        }
+        return bytes;
+    }
+
+    private static long storeStates(List<WireMessage.StoreState> entries) {
+        long bytes = 0;
+        for (WireMessage.StoreState entry : entries) {
+            bytes += 32 + entry.key().length + entry.typeHlc().length + entry.state().length
+                    + entry.versions().length;
         }
         return bytes;
     }

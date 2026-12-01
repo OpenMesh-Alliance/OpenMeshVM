@@ -76,6 +76,65 @@ public sealed interface WireMessage {
     record FlushReply(long requestId, boolean ok, long version, String error) implements WireMessage {
     }
 
+    // ---- Store (CRDT store plane) ----
+    //
+    // These frames belong to the node's store capability. The transport package must not depend
+    // on org.openmesh.vm.store, so HLC stamps and version vectors travel as opaque byte[] and the
+    // CRDT type, read mode and opcode travel as ints.
+
+    record StoreHello(String nodeId, long storeEpoch, int replicaFactor, int shardCount,
+                      List<Integer> codecIds) implements WireMessage {
+    }
+
+    record StoreOpId(String nodeId, long storeEpoch, long seq) implements WireMessage {
+    }
+
+    record StoreOp(StoreOpId opId, byte[] key, int opcode, byte[] delta) implements WireMessage {
+    }
+
+    record StoreOpAck(byte[] key, StoreOpId opId, boolean ok, String error) implements WireMessage {
+    }
+
+    record StoreRead(byte[] key, long requestId, int mode) implements WireMessage {
+    }
+
+    record StoreReadReply(long requestId, boolean found, int type, byte[] typeHlc, byte[] state,
+                          byte[] versions, long deadline) implements WireMessage {
+    }
+
+    record StoreReadBatch(long requestId, int mode, List<byte[]> keys, int maxBytes)
+            implements WireMessage {
+    }
+
+    record StoreReadBatchReply(long requestId, List<StoreReadReply> entries, boolean truncated)
+            implements WireMessage {
+    }
+
+    record StoreShardDigest(long syncId, long rootHash, long[] shardHashes) implements WireMessage {
+    }
+
+    record StoreKeyDigest(long syncId, int shard, int cursor, List<StoreKeyDigestEntry> entries)
+            implements WireMessage {
+    }
+
+    record StoreKeyDigestEntry(byte[] key, long stateHash) implements WireMessage {
+    }
+
+    record StoreState(long syncId, byte[] key, int type, byte[] typeHlc, byte[] state,
+                      byte[] versions, long deadline) implements WireMessage {
+    }
+
+    record StoreStateAck(long syncId, byte[] key, byte[] versions) implements WireMessage {
+    }
+
+    record StoreRangeSync(long syncId, int reason, int shardFrom, int shardCount, int phase,
+                          List<StoreState> entries) implements WireMessage {
+    }
+
+    record StoreRangeSyncAck(long syncId, int shardFrom, int shardCount, int phase)
+            implements WireMessage {
+    }
+
     /** A frame with a type byte this version does not know. Ignored for forward compatibility. */
     record Unknown(int type) implements WireMessage {
     }

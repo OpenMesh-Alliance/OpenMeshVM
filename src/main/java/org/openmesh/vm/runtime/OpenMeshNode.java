@@ -1249,6 +1249,38 @@ public final class OpenMeshNode implements AutoCloseable {
                 }
                 case WireMessage.Hello ignored -> {
                 }
+                // Store frames are dispatched to the store collaborator in a later task; for now
+                // they are decoded but not handled.
+                case WireMessage.StoreHello ignored -> {
+                }
+                case WireMessage.StoreOp ignored -> {
+                }
+                case WireMessage.StoreOpAck ignored -> {
+                }
+                case WireMessage.StoreRead ignored -> {
+                }
+                case WireMessage.StoreReadReply ignored -> {
+                }
+                case WireMessage.StoreReadBatch ignored -> {
+                }
+                case WireMessage.StoreReadBatchReply ignored -> {
+                }
+                case WireMessage.StoreShardDigest ignored -> {
+                }
+                case WireMessage.StoreKeyDigest ignored -> {
+                }
+                case WireMessage.StoreState ignored -> {
+                }
+                case WireMessage.StoreStateAck ignored -> {
+                }
+                case WireMessage.StoreRangeSync ignored -> {
+                }
+                case WireMessage.StoreRangeSyncAck ignored -> {
+                }
+                case WireMessage.StoreOpId ignored -> {
+                }
+                case WireMessage.StoreKeyDigestEntry ignored -> {
+                }
                 case WireMessage.Unknown unknown -> LOG.log(System.Logger.Level.DEBUG,
                         "[" + selfId + "] ignoring unknown wire type " + unknown.type());
             }
