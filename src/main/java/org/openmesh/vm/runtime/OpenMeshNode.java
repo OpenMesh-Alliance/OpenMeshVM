@@ -188,6 +188,15 @@ public final class OpenMeshNode implements AutoCloseable {
             timer.scheduleAtFixedRate(() -> safeTick("tell-retry", this::retryTells),
                     retryInterval.toMillis(), retryInterval.toMillis(), TimeUnit.MILLISECONDS);
             started = true;
+            LOG.log(System.Logger.Level.INFO,
+                    "[" + selfId + "] started on " + transport.bindHost() + ":" + port()
+                            + " peers=" + peerIds
+                            + " failureTimeoutMs=" + failureTimeout.toMillis()
+                            + " heartbeatMs=" + heartbeatInterval.toMillis()
+                            + " replicationMs=" + replicationInterval.toMillis()
+                            + " mailbox=" + maxMailboxSize + "/" + maxMailboxBytes
+                            + " replicas=" + maxReplicas
+                            + " directory=" + maxDirectoryEntries);
         } catch (RuntimeException failure) {
             // A partially started node must not keep the port bound or accept API calls.
             transport.close();
@@ -491,6 +500,9 @@ public final class OpenMeshNode implements AutoCloseable {
             return;
         }
         closed = true;
+        LOG.log(System.Logger.Level.INFO,
+                "[" + selfId + "] closing " + (graceful ? "gracefully" : "abruptly")
+                        + " on port " + (started ? port() : -1));
         if (graceful && started) {
             sendBroadcast(new WireMessage.Leave(selfId));
             transport.awaitOutbound(300);

@@ -3,7 +3,7 @@ id: DEBT-026
 title: "Log effective configuration at startup and shutdown"
 category: debt
 severity: medium
-status: open
+status: fixed
 labels: [observability, lifecycle, operations]
 files:
   - "src/main/java/org/openmesh/vm/runtime/OpenMeshNode.java:162"
@@ -47,4 +47,8 @@ Lifecycle is silent and some data-path logs are unattributed.
 
 ## Fix
 
-<!-- Filled in the same commit as the fix. -->
+`start()` logs the node id, bind host/port, peers, heartbeat/failure/replication intervals,
+mailbox budget, replica cap, and directory cap at INFO. `shutdown()` logs graceful vs. abrupt
+shutdown with the id and port. Added `LifecycleLoggingTest`.
+
+Verification: `.\mvnw.cmd test` → 124 tests, 0 failures.

@@ -47,9 +47,16 @@ class NodeMainLifetimeTest {
             }
         });
         try {
-            String ready = lines.poll(10, TimeUnit.SECONDS);
-            assertTrue(ready != null && ready.startsWith("READY a "),
-                    "node must start: " + ready);
+            String ready = null;
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+            while (System.nanoTime() < deadline) {
+                String line = lines.poll(100, TimeUnit.MILLISECONDS);
+                if (line != null && line.startsWith("READY a ")) {
+                    ready = line;
+                    break;
+                }
+            }
+            assertTrue(ready != null, "node must start; last lines: " + lines);
             Thread.sleep(700);
             assertTrue(process.isAlive(), "stdin EOF must not stop the node");
         } finally {
