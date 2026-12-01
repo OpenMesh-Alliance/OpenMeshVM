@@ -31,23 +31,29 @@ jobs:
       - name: Package
         run: ./mvnw -B -DskipTests package
 
+      - name: Read project version
+        id: version
+        run: |
+          VERSION=$(./mvnw -q -DforceStdout help:evaluate -Dexpression=project.version)
+          echo "value=$VERSION" >> "$GITHUB_OUTPUT"
+
       - name: Verify jar manifest
         run: |
           test -f target/openmesh-vm-*.jar
           unzip -p target/openmesh-vm-*.jar META-INF/MANIFEST.MF \
             | grep -q "Main-Class: org.openmesh.vm.cli.NodeMain"
           unzip -p target/openmesh-vm-*.jar META-INF/MANIFEST.MF \
-            | grep -q "Implementation-Version: "
+            | grep -q "Implementation-Version: ${{ steps.version.outputs.value }}"
 
       - name: Smoke-start the packaged jar
         run: |
           java -jar target/openmesh-vm-*.jar --id smoke --port 7399 < /dev/null > jar-smoke.log 2>&1 &
           JAR_PID=$!
           for _ in $(seq 1 50); do
-            if grep -q '^READY smoke ' jar-smoke.log; then break; fi
+            if grep -q "^READY smoke .* build=${{ steps.version.outputs.value }}" jar-smoke.log; then break; fi
             sleep 0.1
           done
-          grep -q '^READY smoke ' jar-smoke.log
+          grep -q "^READY smoke .* build=${{ steps.version.outputs.value }}" jar-smoke.log
           kill "$JAR_PID"
           wait "$JAR_PID" || true
 

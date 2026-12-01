@@ -19,10 +19,20 @@ import org.openmesh.vm.transport.WireMessage;
 
 class FailedMoveMailboxTest {
 
-    private static CountDownLatch entered;
-    private static CountDownLatch release;
-
+    /**
+     * Sums payload deltas and blocks on the first empty-payload message. It stays local rather
+     * than using {@link org.openmesh.vm.TestActors.Gate} because it must not change the summed
+     * value; the latches are instances, not statics.
+     */
     static final class Sum implements Actor {
+        private final CountDownLatch entered;
+        private final CountDownLatch release;
+
+        Sum(CountDownLatch entered, CountDownLatch release) {
+            this.entered = entered;
+            this.release = release;
+        }
+
         @Override
         public void onMessage(ActorContext context, Message message) {
             if (context.state().readLong(0) == 0 && message.payload().length == 0) {
@@ -31,6 +41,7 @@ class FailedMoveMailboxTest {
                     release.await(10, TimeUnit.SECONDS);
                 } catch (InterruptedException e) {
                     Thread.currentThread().interrupt();
+                    return;
                 }
             }
             long delta = message.payload().length == 0 ? 0 : message.payload()[0];
@@ -40,11 +51,11 @@ class FailedMoveMailboxTest {
 
     @Test
     void aFailedMovePreservesMessagesAcceptedBeforeTheFreeze() throws Exception {
-        entered = new CountDownLatch(1);
-        release = new CountDownLatch(1);
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
         try (OpenMeshNode a = TestSupport.counterNode("a", 0)
                 .peer("b", "127.0.0.1", TestSupport.freePort())
-                .actorType("sum", Sum::new)
+                .actorType("sum", () -> new Sum(entered, release))
                 .maxMailboxSize(1)
                 .failureTimeout(Duration.ofMillis(300))
                 .callTimeout(Duration.ofSeconds(5))

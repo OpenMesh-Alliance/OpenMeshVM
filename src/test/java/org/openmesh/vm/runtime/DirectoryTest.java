@@ -35,6 +35,21 @@ class DirectoryTest {
         directory.apply(new Placement(ACTOR, "a", 3, true, "counter"));
         assertEquals("b", directory.get(ACTOR).orElseThrow().nodeId());
         directory.apply(placement);
-        assertEquals("b", directory.get(ACTOR).orElseThrow().nodeId());
+        assertEquals(1, directory.version(),
+                "only the first real change bumps the version");
+    }
+
+    @Test
+    void theVersionBumpsExactlyOncePerRealChange() {
+        Directory directory = new Directory();
+        assertEquals(0, directory.version());
+        directory.apply(new Placement(ACTOR, "a", 1, true, "counter"));
+        assertEquals(1, directory.version());
+        directory.apply(new Placement(ACTOR, "a", 1, true, "counter"));
+        assertEquals(1, directory.version(), "an identical placement is not a change");
+        directory.apply(new Placement(ACTOR, "b", 1, true, "counter"));
+        assertEquals(2, directory.version(), "a higher node id at the same epoch is a change");
+        directory.apply(new Placement(ACTOR, "b", 2, true, "counter"));
+        assertEquals(3, directory.version());
     }
 }

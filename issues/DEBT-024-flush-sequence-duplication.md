@@ -41,3 +41,8 @@ The sequence is duplicated and drifts.
 `beginFlush` now owns reservation, waiter registration, the async send, and the immediate-completion re-check; it completes the caller's future or sends the reply itself. `flushLocal` and `onFlushRequest` keep only their contract checks and error mapping, and the remote path no longer inlines the durability condition.
 
 Verification: `RemoteFlushContractTest`, `FlushTimeoutTest`, `FlushCompletionRaceTest`, `FlushSnapshotAckTest`, and `FlushWaiterCapTest` stay green; `.\mvnw.cmd test` passes.
+
+## Fix (2026-12-01, final scan)
+
+onStateAck now completes through completeFlush instead of an inline reply/future branch; the mailbox byte sum in onStateSync uses WireSize.
+

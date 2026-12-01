@@ -45,3 +45,8 @@ No version identity anywhere in the artifact or startup output.
 The jar manifest now adds the Maven default implementation entries, so `Implementation-Version` is `0.1.0-SNAPSHOT`; `NodeMain` logs `OpenMeshVM <version> starting as node <id> on port <port>` at startup (`dev` when running from classes). CI asserts `Implementation-Version` is present. Verified locally: manifest shows `Implementation-Version: 0.1.0-SNAPSHOT`, and `java -jar ...` printed `OpenMeshVM 0.1.0-SNAPSHOT starting as node v on port 7381`.
 
 Verification: `.\mvnw.cmd test` and `.\mvnw.cmd -DskipTests package`.
+
+## Fix (2026-12-01, final scan)
+
+READY now includes the build version (READY <id> <port> build=<version>) independent of the log level; CI evaluates project.version and compares it with the manifest and the smoke READY line.
+

@@ -44,3 +44,8 @@ Maintenance-only paths enlarge the internal surface and invite accidental use.
 Removed `TcpTransport.sendAndAwait` and the `OutboundFrame.done` future plumbing, the one-argument `SerialExecutor` constructor plus `Executor.execute`, no-arg `ActorCell.freezeAndDrain`, and `ActorCell.state()`.
 
 Verification: `.\mvnw.cmd test` (112 tests, 0 failures).
+
+## Fix (2026-12-01, final scan)
+
+Removed the write-only lastSentStateVersion/lastSentMailboxVersion/mailboxSent fields, their getters, and their assignments in markSyncSent.
+

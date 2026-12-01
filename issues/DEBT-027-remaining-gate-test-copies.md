@@ -47,3 +47,8 @@ DEBT-021 added `TestActors.Gate`/`Blocking`/`Slow` but nine tests still define t
 All nine listed tests now use `TestActors.Gate`/`Blocking`/`Slow` with instance latches; `TestActors.Gate` gained an optional per-subsequent-message delay for the migration test. No local latch actor remains in those files.
 
 Verification: `.\mvnw.cmd test` (156 tests, 0 failures).
+
+## Fix (2026-12-01, final scan)
+
+FailedMoveMailboxTest's Sum uses instance latches (no statics) and documents why it stays local: it must accumulate deltas rather than the shared gate's counter.
+
