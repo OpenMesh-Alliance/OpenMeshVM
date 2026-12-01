@@ -723,7 +723,13 @@ public final class OpenMeshNode implements AutoCloseable {
     }
 
     private static int utf8Length(String value) {
-        return value.getBytes(java.nio.charset.StandardCharsets.UTF_8).length;
+        int length = 0;
+        for (int i = 0; i < value.length(); ) {
+            int codePoint = value.codePointAt(i);
+            length += codePoint < 0x80 ? 1 : codePoint < 0x800 ? 2 : codePoint < 0x10000 ? 3 : 4;
+            i += Character.charCount(codePoint);
+        }
+        return length;
     }
 
     private void replicatorTick() {

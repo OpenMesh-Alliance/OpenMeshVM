@@ -21,10 +21,11 @@ class StateSyncSizeTest {
                 new Message(2, "peer", new byte[0]),
                 new Message(3, "owner-with-a-longer-name", new byte[511]));
 
-        long estimate = OpenMeshNode.stateSyncSize(actor.value(), "owner-node", CounterActor.TYPE,
+        String type = "tÿpe";
+        long estimate = OpenMeshNode.stateSyncSize(actor.value(), "owner-ä", type,
                 state, mailbox);
-        WireMessage.StateSync sync = new WireMessage.StateSync(actor, "owner-node", 7, true,
-                CounterActor.TYPE, 42, true, 9, state, mailbox);
+        WireMessage.StateSync sync = new WireMessage.StateSync(actor, "owner-ä", 7, true,
+                type, 42, true, 9, state, mailbox);
 
         assertEquals(Codec.encode(sync).length, estimate);
     }
