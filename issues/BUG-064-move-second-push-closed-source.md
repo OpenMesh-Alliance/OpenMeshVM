@@ -28,3 +28,8 @@ Verification: `.\mvnw.cmd test`.
 
 The source cell is also reopened by `restoreMailbox` if a push had already closed it, and `failMove` restores the messages held by the cancelled pending push, so every accepted message survives a failed move even on the close/drain race path.
 
+
+## Round-5 follow-up (2026-12-01)
+
+`failMove` only adds the cancelled push's messages when the cell was already closed by `closeAndDrain`; on an open cell they are still in the mailbox (`mailboxView` is a copy), so adding both duplicated every late message. `MoveTargetDeathTest` pins the total exactly.
+

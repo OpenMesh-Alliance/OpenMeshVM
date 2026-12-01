@@ -182,6 +182,13 @@ final class ActorCell {
         return replicaSynced;
     }
 
+    /** True after {@link #closeAndDrain()}; a failed move may still reopen the cell. */
+    boolean isClosed() {
+        synchronized (mailboxLock) {
+            return closed;
+        }
+    }
+
     /** When the last replication snapshot for this cell was handed to the transport. */
     long lastSyncSentNanos() {
         return lastSyncSentNanos;

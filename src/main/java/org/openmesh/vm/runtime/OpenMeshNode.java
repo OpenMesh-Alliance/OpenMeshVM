@@ -691,9 +691,11 @@ public final class OpenMeshNode implements AutoCloseable {
             PendingPush pending = pendingPushes.get(actor);
             if (pending != null && pending.context == context) {
                 pendingPushes.remove(actor, pending);
-                // These were drained from the mailbox for the last push; if it was not
-                // acknowledged they exist only here and must not be dropped.
-                restore.addAll(pending.messages);
+                // An open cell still holds these messages in its mailbox. If a push had already
+                // closed it, the drained messages exist only in the cancelled push.
+                if (context.cell.isClosed()) {
+                    restore.addAll(pending.messages);
+                }
             }
             context.cell.restoreMailbox(restore);
             context.cell.unfreezeAndSchedule();
