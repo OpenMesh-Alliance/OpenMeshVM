@@ -43,6 +43,9 @@ final class ActorCell {
     record MailboxView(long version, List<Message> messages) {
     }
 
+    record FlushReservation(long snapshotId, boolean send) {
+    }
+
     private final ActorId id;
     private final String type;
     private final String ownerNode;
@@ -74,6 +77,9 @@ final class ActorCell {
     private volatile long lastMailboxSnapshotId;
     private volatile long lastMailboxSnapshotVersion;
     private volatile long lastMailboxSnapshotMailboxVersion;
+    private volatile long inFlightFullSnapshotId;
+    private volatile long inFlightFullVersion;
+    private volatile long inFlightFullMailboxVersion;
     private volatile boolean replicaSynced;
     private volatile long mailboxVersion;
     private volatile long lastSyncedMailboxVersion;
@@ -212,6 +218,34 @@ final class ActorCell {
             lastMailboxSnapshotId = snapshotId;
             lastMailboxSnapshotVersion = stateVersion;
             lastMailboxSnapshotMailboxVersion = mailboxVersion;
+            inFlightFullSnapshotId = snapshotId;
+            inFlightFullVersion = stateVersion;
+            inFlightFullMailboxVersion = mailboxVersion;
+        }
+    }
+
+    synchronized FlushReservation reserveFlushSnapshot(long version, long mailboxVersion) {
+        if (inFlightFullSnapshotId != 0
+                && inFlightFullVersion >= version
+                && inFlightFullMailboxVersion >= mailboxVersion) {
+            return new FlushReservation(inFlightFullSnapshotId, false);
+        }
+        long snapshotId = nextSnapshotId();
+        inFlightFullSnapshotId = snapshotId;
+        inFlightFullVersion = version;
+        inFlightFullMailboxVersion = mailboxVersion;
+        return new FlushReservation(snapshotId, true);
+    }
+
+    synchronized void ackFullSnapshot(long snapshotId) {
+        if (snapshotId == inFlightFullSnapshotId) {
+            inFlightFullSnapshotId = 0;
+        }
+    }
+
+    synchronized void abortFullSnapshot(long snapshotId) {
+        if (snapshotId == inFlightFullSnapshotId) {
+            inFlightFullSnapshotId = 0;
         }
     }
 
