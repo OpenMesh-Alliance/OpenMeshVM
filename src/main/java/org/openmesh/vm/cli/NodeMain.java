@@ -54,7 +54,7 @@ public final class NodeMain {
         }
     }
 
-    private static boolean handle(OpenMeshNode node, String line) {
+    static boolean handle(OpenMeshNode node, String line) {
         if (line.isEmpty()) {
             return true;
         }
@@ -62,6 +62,7 @@ public final class NodeMain {
         try {
             switch (parts[0].toUpperCase()) {
                 case "CREATE" -> {
+                    expect(parts, 3, "CREATE <actor> durable|volatile");
                     ActorId actor = ActorId.of(parts[1]);
                     String mode = parts[2].toLowerCase();
                     if (!mode.equals("durable") && !mode.equals("volatile")) {
@@ -72,47 +73,66 @@ public final class NodeMain {
                     reply("OK " + actor + " " + (durable ? "durable" : "volatile"));
                 }
                 case "TELL" -> {
+                    expect(parts, 3, "TELL <actor> <delta>");
                     ActorId actor = ActorId.of(parts[1]);
                     node.tell(actor, CounterActor.delta(Long.parseLong(parts[2])));
                     reply("OK tell " + actor);
                 }
                 case "STATE" -> {
+                    expect(parts, 2, "STATE <actor>");
                     ActorId actor = ActorId.of(parts[1]);
                     StateSnapshot snapshot = node.queryState(actor);
                     reply("STATE " + actor + " " + CounterActor.value(snapshot.state()) + " "
                             + snapshot.ownerNode() + " " + snapshot.version());
                 }
                 case "MOVE" -> {
+                    expect(parts, 3, "MOVE <actor> <node>");
                     node.move(ActorId.of(parts[1]), parts[2]);
                     reply("OK move " + parts[1] + " " + parts[2]);
                 }
                 case "FLUSH" -> {
+                    expect(parts, 2, "FLUSH <actor>");
                     long version = node.flush(ActorId.of(parts[1]));
                     reply("FLUSH " + version);
                 }
                 case "WHERE" -> {
+                    expect(parts, 2, "WHERE <actor>");
                     ActorId actor = ActorId.of(parts[1]);
                     String where = node.placement(actor)
                             .map(placement -> placement.nodeId() + " " + placement.epoch())
                             .orElse("none 0");
                     reply("WHERE " + actor + " " + where);
                 }
-                case "STATUS" -> reply(formatHealth(node.health()));
-                case "SLEEP" -> Thread.sleep(Long.parseLong(parts[1]));
+                case "STATUS" -> {
+                    expect(parts, 1, "STATUS");
+                    reply(formatHealth(node.health()));
+                }
+                case "SLEEP" -> {
+                    expect(parts, 2, "SLEEP <millis>");
+                    Thread.sleep(Long.parseLong(parts[1]));
+                }
                 case "STOP", "QUIT" -> {
+                    expect(parts, 1, parts[0]);
                     return false;
                 }
                 default -> reply("ERR unknown command: " + parts[0]);
             }
         } catch (RuntimeException | InterruptedException e) {
-            reply("ERR " + e.getClass().getSimpleName() + ": "
-                    + String.valueOf(e.getMessage()).replace('\n', ' '));
+            String message = e.getMessage() == null ? e.getClass().getSimpleName()
+                    : e.getMessage().replace('\n', ' ');
+            reply("ERR " + message);
             if (e instanceof InterruptedException) {
                 Thread.currentThread().interrupt();
                 return false;
             }
         }
         return true;
+    }
+
+    private static void expect(String[] parts, int expected, String usage) {
+        if (parts.length != expected) {
+            throw new IllegalArgumentException("usage: " + usage);
+        }
     }
 
     private static void configureLogging(String levelName) {
@@ -173,13 +193,15 @@ public final class NodeMain {
             for (int i = 0; i < args.length; i++) {
                 String arg = args[i];
                 switch (arg) {
-                    case "--id" -> id = args[++i];
-                    case "--port" -> port = Integer.parseInt(args[++i]);
-                    case "--failure-timeout-ms" -> failureTimeout = Integer.parseInt(args[++i]);
-                    case "--call-timeout-ms" -> callTimeout = Integer.parseInt(args[++i]);
-                    case "--log-level" -> logLevel = args[++i];
+                    case "--id" -> id = value(args, ++i, arg);
+                    case "--port" -> port = Integer.parseInt(value(args, ++i, arg));
+                    case "--failure-timeout-ms" ->
+                            failureTimeout = Integer.parseInt(value(args, ++i, arg));
+                    case "--call-timeout-ms" ->
+                            callTimeout = Integer.parseInt(value(args, ++i, arg));
+                    case "--log-level" -> logLevel = value(args, ++i, arg);
                     case "--peers" -> {
-                        for (String entry : args[++i].split(",")) {
+                        for (String entry : value(args, ++i, arg).split(",")) {
                             if (entry.isBlank()) {
                                 continue;
                             }
@@ -202,6 +224,13 @@ public final class NodeMain {
             }
             toLevel(logLevel);
             return new Options(id, port, failureTimeout, callTimeout, peers, logLevel);
+        }
+
+        private static String value(String[] args, int index, String option) {
+            if (index >= args.length) {
+                throw new IllegalArgumentException("missing value for " + option);
+            }
+            return args[index];
         }
     }
 }
