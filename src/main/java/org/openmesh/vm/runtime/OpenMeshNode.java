@@ -41,6 +41,7 @@ import org.openmesh.vm.transport.WireMessage;
 public final class OpenMeshNode implements AutoCloseable {
 
     private static final System.Logger LOG = System.getLogger(OpenMeshNode.class.getName());
+    private static final int MAX_ACTOR_TYPE_LENGTH = 128;
 
     private final String selfId;
     private final int requestedPort;
@@ -987,6 +988,12 @@ public final class OpenMeshNode implements AutoCloseable {
 
     private void onPlacement(WireMessage.Placement message) {
         Placement placement = toPlacement(message);
+        if (!validType(placement.type())) {
+            LOG.log(System.Logger.Level.WARNING,
+                    "[" + selfId + "] rejecting placement for " + placement.actor()
+                            + ": invalid type metadata");
+            return;
+        }
         if (!isMember(placement.nodeId())) {
             LOG.log(System.Logger.Level.WARNING,
                     "[" + selfId + "] rejecting placement for " + placement.actor()
@@ -1039,6 +1046,12 @@ public final class OpenMeshNode implements AutoCloseable {
     }
 
     private void onStateSync(String from, WireMessage.StateSync sync) {
+        if (!validType(sync.type())) {
+            LOG.log(System.Logger.Level.WARNING,
+                    "[" + selfId + "] rejecting replica sync for " + sync.actor()
+                            + ": invalid type metadata");
+            return;
+        }
         if (!sync.ownerNode().equals(from)) {
             LOG.log(System.Logger.Level.WARNING,
                     "[" + selfId + "] rejecting replica sync for " + sync.actor()
@@ -1190,10 +1203,16 @@ public final class OpenMeshNode implements AutoCloseable {
     }
 
     private void onTransfer(String from, WireMessage.Transfer transfer) {
+        if (!validType(transfer.type())) {
+            LOG.log(System.Logger.Level.WARNING,
+                    "[" + selfId + "] rejecting transfer of " + transfer.actor()
+                            + ": invalid type metadata");
+            return;
+        }
         Supplier<Actor> factory = actorTypes.get(transfer.type());
         if (factory == null) {
             LOG.log(System.Logger.Level.ERROR,
-                    "cannot install " + transfer.actor() + ": unknown type " + transfer.type());
+                    "cannot install " + transfer.actor() + ": unknown type");
             return;
         }
         if (transfer.state().length > allocator.blockSize()) {
@@ -1824,6 +1843,10 @@ public final class OpenMeshNode implements AutoCloseable {
                 send(peer, message);
             }
         }
+    }
+
+    private static boolean validType(String type) {
+        return type != null && !type.isBlank() && type.length() <= MAX_ACTOR_TYPE_LENGTH;
     }
 
     private static Placement toPlacement(WireMessage.Placement placement) {
