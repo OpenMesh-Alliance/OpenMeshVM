@@ -33,3 +33,10 @@ The source cell is also reopened by `restoreMailbox` if a push had already close
 
 `failMove` only adds the cancelled push's messages when the cell was already closed by `closeAndDrain`; on an open cell they are still in the mailbox (`mailboxView` is a copy), so adding both duplicated every late message. `MoveTargetDeathTest` pins the total exactly.
 
+
+## Round-5 review fixes (2026-12-01)
+
+Two races remained in the push handoff. First, `retryTells` removed the pending push before `failMove`, so the timeout path could not restore a drained batch; it now leaves removal to `failMove` under the context lock. Second, acks carried only `(actor, epoch)`, so a duplicate ack for a retried/superseded push could acknowledge a newer batch and drop its messages; `MAILBOX_PUSH`/`MAILBOX_PUSH_ACK` now carry a `pushId` and the ack handler removes the pending entry only under the move-context lock. Acknowledged batches are kept on the context (`delivered`) until the move commits, so a later failure restores them on the source.
+
+Tests: `FailedMoveAfterPushAckTest` (acked batch + lost second push + stale ack; exact total), `MoveTargetDeathTest` (push timeout), `CodecTest` (pushId round-trip).
+

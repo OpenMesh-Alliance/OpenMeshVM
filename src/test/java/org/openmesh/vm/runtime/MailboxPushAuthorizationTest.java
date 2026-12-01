@@ -22,7 +22,7 @@ class MailboxPushAuthorizationTest {
             ActorId actor = node.createActor("victim", CounterActor.TYPE, false);
 
             try (TestPeer evil = TestPeer.connect("evil", node.port())) {
-                evil.send(new WireMessage.MailboxPush(actor, 1,
+                evil.send(new WireMessage.MailboxPush(actor, 1, 7,
                         List.of(new Message(42, "evil", CounterActor.delta(500)))));
                 Thread.sleep(300);
             }

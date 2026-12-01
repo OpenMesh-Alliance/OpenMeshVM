@@ -59,7 +59,7 @@ The first user is the author. The product target is a platform third parties bui
 
 - `move(actorId, targetNode)` is an explicit command, initiated on any node and routed to the owner.
 - Protocol: freeze the actor, snapshot state and mailbox, send `TRANSFER`, wait for `TRANSFER_ACK`, flush messages that arrived during the freeze with `MAILBOX_PUSH`, drop the local actor, announce the new placement with `epoch + 1`.
-- `MAILBOX_PUSH` is retried with exponential backoff until `MAILBOX_PUSH_ACK` or the call deadline, so a lost ack does not re-encode the whole late mailbox on every tick.
+- `MAILBOX_PUSH` is retried with exponential backoff until `MAILBOX_PUSH_ACK` or the call deadline, so a lost ack does not re-encode the whole late mailbox on every tick. Each push carries a `pushId` that the ack echoes; a late ack for a previous push cannot acknowledge or discard the messages of a newer one.
 - Migration MUST preserve the state byte-for-byte, including the used length. The actor resumes on the target and continues processing.
 - During a freeze, incoming messages are still enqueued (not rejected) and are pushed to the target after the transfer — unless the configured mailbox bound is reached. At the bound the message is rejected and logged at `WARN`; this is the same backpressure contract as a running actor.
 - Migration fails cleanly if the target is unknown, dead, or the actor is not found. The actor stays on the owner.
@@ -129,14 +129,14 @@ Message types:
 | 8 | `STATE_ACK` | actorId, version, snapshotId | replica → owner |
 | 9 | `TRANSFER` | actorId, epoch, durable, type, version, stateBytes, mailbox | owner → target |
 | 10 | `TRANSFER_ACK` | actorId, epoch | target → owner |
-| 11 | `MAILBOX_PUSH` | actorId, epoch, mailbox | owner → target |
+| 11 | `MAILBOX_PUSH` | actorId, epoch, pushId, mailbox | owner → target |
 | 12 | `MOVE` | actorId, targetNode, requestId | any → owner |
 | 13 | `MOVE_REPLY` | requestId, ok, error | owner → requester |
 | 14 | `QUERY` | actorId, requestId | any → owner |
 | 15 | `QUERY_REPLY` | requestId, found, actorId, ownerNode, version, stateBytes, mailboxSize | owner → requester |
 | 16 | `FLUSH` | actorId, requestId | any → owner |
 | 17 | `FLUSH_REPLY` | requestId, ok, version, error | owner → requester |
-| 18 | `MAILBOX_PUSH_ACK` | actorId, epoch | target → owner |
+| 18 | `MAILBOX_PUSH_ACK` | actorId, epoch, pushId | target → owner |
 
 A mailbox is encoded as `int count`, then per message: `long messageId`, `string sender`, `bytes payload`. Sender ids are limited to 128 characters and their UTF-8 bytes count toward the mailbox byte budget alongside the payload, both for a live mailbox and for a stored replica. Continuous replication is skipped while the mailbox is non-empty, so it cannot erase a flushed mailbox; once the mailbox drains, the owner sends the new state with an empty mailbox. A `STATE_SYNC` with `mailboxIncluded = false` keeps the replica's existing mailbox, and the replica ignores it when the mailbox version does not match. Every state sync carries a unique `snapshotId`, echoed by `STATE_ACK`; a flush completes only when the ack names the snapshot that included its mailbox.
 

@@ -50,19 +50,24 @@ class FailedMoveAfterPushAckTest {
 
                 a.tell(actor, CounterActor.delta(2));
                 b.send(new WireMessage.TransferAck(actor, epoch));
+                WireMessage.MailboxPush firstPush;
                 do {
                     message = b.receive();
                 } while (!(message instanceof WireMessage.MailboxPush));
+                firstPush = (WireMessage.MailboxPush) message;
 
                 // Make the source build a second push: this message arrives after the first
                 // push was taken but before it is acknowledged.
                 a.tell(actor, CounterActor.delta(3));
                 TestSupport.await(TestSupport.WAIT,
                         () -> a.health().mailboxDepth() >= 1, "the late message to arrive");
-                b.send(new WireMessage.MailboxPushAck(actor, epoch));
+                b.send(new WireMessage.MailboxPushAck(actor, epoch, firstPush.pushId()));
                 do {
                     message = b.receive();
                 } while (!(message instanceof WireMessage.MailboxPush));
+                // A late duplicate of the first ack must not acknowledge the second push.
+                b.send(new WireMessage.MailboxPushAck(actor, epoch, firstPush.pushId()));
+                Thread.sleep(100);
                 // Leave the second push unacknowledged: the move must fail.
             }
 
@@ -75,6 +80,8 @@ class FailedMoveAfterPushAckTest {
                     "the source to unwind the move");
             assertEquals(1, a.localCellCount(), "the source actor must not be disposed");
 
+            assertEquals(6, CounterValue.value(a, actor),
+                    "messages acknowledged before the failed push must survive on the source");
             long before = CounterValue.value(a, actor);
             a.tell(actor, CounterActor.delta(9));
             long expected = before + 9;

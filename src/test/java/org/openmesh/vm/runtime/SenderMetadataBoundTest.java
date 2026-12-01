@@ -51,7 +51,7 @@ class SenderMetadataBoundTest {
                         "counter", 1, true, 1, new byte[0], List.of(message), 1),
                 new org.openmesh.vm.transport.WireMessage.Transfer(actor, 2, true, "counter", 1,
                         new byte[0], List.of(message)),
-                new org.openmesh.vm.transport.WireMessage.MailboxPush(actor, 2,
+                new org.openmesh.vm.transport.WireMessage.MailboxPush(actor, 2, 7,
                         List.of(message)));
         for (org.openmesh.vm.transport.WireMessage frame : frames) {
             org.openmesh.vm.transport.WireMessage decoded =

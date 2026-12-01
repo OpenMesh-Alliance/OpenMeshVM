@@ -89,7 +89,7 @@ class MovePushDeadlineTest {
                             transfer.epoch()));
                 } else if (message instanceof WireMessage.MailboxPush push) {
                     sleep(800); // longer than the 300 ms callTimeout, inside the 3 s move
-                    writeFrame(out, new WireMessage.MailboxPushAck(push.actor(), push.epoch()));
+                    writeFrame(out, new WireMessage.MailboxPushAck(push.actor(), push.epoch(), push.pushId()));
                 }
             }
         } catch (IOException e) {

@@ -62,7 +62,7 @@ public final class NodeLogging {
                     .append(' ')
                     .append(record.getLevel().getName())
                     .append(' ')
-                    .append(record.getMessage())
+                    .append(formatMessage(record))
                     .append(System.lineSeparator());
             if (record.getThrown() != null) {
                 StringWriter trace = new StringWriter();

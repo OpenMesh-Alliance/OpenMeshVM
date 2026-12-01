@@ -688,6 +688,7 @@ public final class OpenMeshNode implements AutoCloseable {
             }
             cancel(context.timeout);
             List<Message> restore = new ArrayList<>(snapshot.mailbox());
+            restore.addAll(context.delivered);
             PendingPush pending = pendingPushes.get(actor);
             if (pending != null && pending.context == context) {
                 pendingPushes.remove(actor, pending);
@@ -882,18 +883,22 @@ public final class OpenMeshNode implements AutoCloseable {
         for (Map.Entry<ActorId, PendingPush> entry : pendingPushes.entrySet()) {
             PendingPush push = entry.getValue();
             if (now > push.deadline) {
-                if (pendingPushes.remove(entry.getKey(), push)) {
-                    LOG.log(System.Logger.Level.ERROR,
-                            "[" + selfId + "] mailbox push for " + push.actor + " to " + push.targetNode
-                                    + " timed out; " + push.messages.size()
-                                    + " late messages could not be delivered");
-                    failMove(push.actor, "mailbox push timed out for " + push.actor);
+                LOG.log(System.Logger.Level.ERROR,
+                        "[" + selfId + "] mailbox push for " + push.actor + " to " + push.targetNode
+                                + " timed out; " + push.messages.size()
+                                + " late messages could not be delivered");
+                // Let failMove remove the pending entry under the context lock: it must still
+                // see the pushed messages so a closed source cell can be restored with them.
+                failMove(push.actor, "mailbox push timed out for " + push.actor);
+                PendingPush leftover = pendingPushes.get(push.actor);
+                if (leftover != null && leftover.context == push.context) {
+                    pendingPushes.remove(push.actor, leftover);
                 }
             } else if (now >= push.nextAttempt) {
                 long backoff = Math.min(1_000_000_000L,
                         retryInterval.toNanos() << Math.min(push.attempts, 4));
                 PendingPush next = new PendingPush(push.actor, push.targetNode,
-                        push.epoch, push.messages, push.context, push.deadline,
+                        push.epoch, push.pushId, push.messages, push.context, push.deadline,
                         now + backoff, push.attempts + 1, push.mailboxVersion);
                 if (pendingPushes.replace(entry.getKey(), push, next)) {
                     sendPush(push);
@@ -1828,8 +1833,9 @@ public final class OpenMeshNode implements AutoCloseable {
 
     private void queuePush(MoveContext context, List<Message> messages, long mailboxVersion) {
         long now = System.nanoTime();
+        long pushId = ++context.nextPushId;
         PendingPush push = new PendingPush(context.cell.id(), context.targetNode,
-                context.newEpoch, messages, context, context.deadlineNanos,
+                context.newEpoch, pushId, messages, context, context.deadlineNanos,
                 now + retryInterval.toNanos(), 0, mailboxVersion);
         pendingPushes.put(context.cell.id(), push);
         sendPush(push);
@@ -1853,7 +1859,7 @@ public final class OpenMeshNode implements AutoCloseable {
 
     private void sendPush(PendingPush push) {
         if (!send(push.targetNode, new WireMessage.MailboxPush(push.actor, push.epoch,
-                push.messages))) {
+                push.pushId, push.messages))) {
             LOG.log(System.Logger.Level.WARNING,
                     "[" + selfId + "] cannot push " + push.messages.size() + " late messages for "
                             + push.actor + " to " + push.targetNode);
@@ -1875,7 +1881,8 @@ public final class OpenMeshNode implements AutoCloseable {
             accepted &= cell.offer(message);
         }
         if (accepted) {
-            send(from, new WireMessage.MailboxPushAck(push.actor(), push.epoch()));
+            send(from, new WireMessage.MailboxPushAck(push.actor(), push.epoch(),
+                    push.pushId()));
         }
     }
 
@@ -1884,34 +1891,41 @@ public final class OpenMeshNode implements AutoCloseable {
         if (push == null) {
             return;
         }
-        if (!push.targetNode.equals(from) || push.epoch != ack.epoch()) {
+        if (!push.targetNode.equals(from) || push.epoch != ack.epoch()
+                || push.pushId != ack.pushId()) {
             LOG.log(System.Logger.Level.WARNING,
                     "[" + selfId + "] ignoring MAILBOX_PUSH_ACK for " + ack.actor()
-                            + " from " + from + " epoch " + ack.epoch());
+                            + " from " + from + " epoch " + ack.epoch()
+                            + " push " + ack.pushId());
             return;
         }
-        if (pendingPushes.remove(ack.actor(), push)) {
-            synchronized (push.context) {
-                if (moves.get(ack.actor()) != push.context) {
+        synchronized (push.context) {
+            if (moves.get(ack.actor()) != push.context) {
+                return;
+            }
+            // Remove only while holding the context lock: a concurrent failMove must either
+            // see this push (and restore its messages) or see it already acknowledged.
+            if (!pendingPushes.remove(ack.actor(), push)) {
+                return;
+            }
+            ActorCell cell = push.context.cell;
+            // Drop exactly the messages the target acknowledged; the mailbox stays open so
+            // a later failure can still restore it. Keep the acknowledged batch on the
+            // context: if a later push fails, the move is unwound and these messages must
+            // survive on the source (they exist on a target that may be gone).
+            push.context.delivered.addAll(push.messages);
+            ActorCell.MailboxView remaining = cell.removeDelivered(push.messages);
+            if (remaining.messages().isEmpty()) {
+                List<Message> raced = cell.closeAndDrain();
+                if (!raced.isEmpty()) {
+                    queuePush(push.context, raced, cell.mailboxVersion());
                     return;
                 }
-                ActorCell cell = push.context.cell;
-                // Drop exactly the messages the target acknowledged; the mailbox stays open so
-                // a later failure can still restore it. Anything that arrived while the push
-                // was in flight is sent in another round.
-                ActorCell.MailboxView remaining = cell.removeDelivered(push.messages);
-                if (remaining.messages().isEmpty()) {
-                    List<Message> raced = cell.closeAndDrain();
-                    if (!raced.isEmpty()) {
-                        queuePush(push.context, raced, cell.mailboxVersion());
-                        return;
-                    }
-                    if (finishMove(push.context)) {
-                        push.context.done.complete(null);
-                    }
-                } else {
-                    queuePush(push.context, remaining.messages(), remaining.version());
+                if (finishMove(push.context)) {
+                    push.context.done.complete(null);
                 }
+            } else {
+                queuePush(push.context, remaining.messages(), remaining.version());
             }
         }
     }
@@ -2621,6 +2635,9 @@ public final class OpenMeshNode implements AutoCloseable {
         private volatile String failureReason;
         private final CompletableFuture<Void> done = new CompletableFuture<>();
         private volatile ScheduledFuture<?> timeout;
+        /** Late messages already acknowledged by the target but not yet committed. */
+        private final List<Message> delivered = new ArrayList<>();
+        private long nextPushId;
 
         private MoveContext(ActorCell cell, String targetNode, long newEpoch,
                             java.time.Duration timeout) {
@@ -2631,7 +2648,7 @@ public final class OpenMeshNode implements AutoCloseable {
         }
     }
 
-    private record PendingPush(ActorId actor, String targetNode, long epoch,
+    private record PendingPush(ActorId actor, String targetNode, long epoch, long pushId,
                                List<Message> messages, MoveContext context, long deadline,
                                long nextAttempt, int attempts, long mailboxVersion) {
     }
