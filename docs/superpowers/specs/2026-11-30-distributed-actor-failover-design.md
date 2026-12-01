@@ -1,6 +1,6 @@
 # Design: Cluster-wide actor failover with state
 
-Status: implemented on `feature/distributed-failover` (2026-12-01); 98 tests green
+Status: implemented on `feature/distributed-failover` (2026-12-01); 129 tests green
 Related: [`docs/intent/openmesh-vm.md`](../../intent/openmesh-vm.md), [`docs/specs/SPEC-openmesh-vm.md`](../../specs/SPEC-openmesh-vm.md)
 
 ## 1. Intent
@@ -312,5 +312,9 @@ The builder must not change without a new design round:
 
 Implemented on `feature/distributed-failover` in a separate worktree, based on `ec5052c`. The
 working tree also contains the earlier hardening fixes (flush snapshot correlation, state-only
-replication, replica repair). Full suite: **98 tests, 0 failures, 0 errors** (2026-12-01),
+replication, replica repair). The production-readiness audit followed with six lenses and fixed
+BUG-045..050, SEC-016/017, DEBT-022..029, and PERF-014 (move-freeze death, pre-auth memory,
+stdin/SIGTERM, bind address, orphan race, create limits, drop counters, mailbox-ack race,
+lag warning, wire version, rejoin coverage, class split, lifecycle logging, durable cleanup,
+cap docs, paced resync). Full suite: **129 tests, 0 failures, 0 errors** (2026-12-01),
 including the three-JVM `ProcessClusterFailoverIT` (10 actors owned by B, 10 by C after A died).

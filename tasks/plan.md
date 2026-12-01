@@ -157,4 +157,5 @@ Design: [`docs/superpowers/specs/2026-11-30-distributed-actor-failover-design.md
 - 2026-12-01: `.\mvnw.cmd test` → 98 tests, 0 failures, 0 errors (feature branch worktree).
 - 2026-12-01: `DistributedFailoverTest` (2 tests) and `NoSurvivingCopyTest` green.
 - 2026-12-01: `ProcessClusterFailoverIT` green: killed A forcibly, B and C each owned 10 of 20 actors, `unreplicated=0`, `replicas=10` per survivor.
+- 2026-12-01: production-readiness loop fixed BUG-045..050, SEC-016/017, DEBT-022..029, PERF-014; full suite 129 tests, five consecutive green runs after the flake fixes.
 
