@@ -166,6 +166,26 @@ class TcpTransportTest {
     }
 
     @Test
+    void rejectsAnIncompatibleProtocolVersion() throws Exception {
+        try (TcpTransport transport = new TcpTransport("a", 0)
+                .addPeer("b", "127.0.0.1", freePort())) {
+            transport.start();
+            try (Socket socket = new Socket("127.0.0.1", transport.port())) {
+                socket.setSoTimeout(2_000);
+                DataInputStream in = new DataInputStream(socket.getInputStream());
+                DataOutputStream out = new DataOutputStream(socket.getOutputStream());
+                int serverHello = in.readInt();
+                in.readFully(new byte[serverHello]);
+                byte[] hello = Codec.encode(new WireMessage.Hello("b", 999));
+                out.writeInt(hello.length);
+                out.write(hello);
+                out.flush();
+                assertEquals(-1, in.read(), "incompatible protocol version must be rejected");
+            }
+        }
+    }
+
+    @Test
     void rejectsUnknownPeer() throws Exception {
         TcpTransport a = new TcpTransport("a", freePort());
         try {

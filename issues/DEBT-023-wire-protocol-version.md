@@ -3,7 +3,7 @@ id: DEBT-023
 title: "Carry a protocol version in HELLO and reject incompatible peers"
 category: debt
 severity: medium
-status: open
+status: fixed
 labels: [wire-protocol, rolling-upgrade, compatibility]
 files:
   - "src/main/java/org/openmesh/vm/transport/WireMessage.java:10"
@@ -46,4 +46,9 @@ No version is exchanged.
 
 ## Fix
 
-<!-- Filled in the same commit as the fix. -->
+`HELLO` now carries `protocolVersion` (currently 1); the codec writes/reads it and the handshake
+rejects a mismatch with expected vs. actual. SPEC §3.1 documents the field and the requirement
+that rolling upgrades run one version. Added
+`TcpTransportTest.rejectsAnIncompatibleProtocolVersion`.
+
+Verification: `.\mvnw.cmd test` → 128 tests, 0 failures.

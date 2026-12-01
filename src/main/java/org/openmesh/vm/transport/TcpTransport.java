@@ -333,6 +333,12 @@ public final class TcpTransport implements Transport {
             closeQuietly(socket);
             throw new ProtocolException("expected HELLO, got " + first);
         }
+        if (hello.protocolVersion() != WireMessage.Hello.PROTOCOL_VERSION) {
+            closeQuietly(socket);
+            throw new ProtocolException("peer " + hello.nodeId() + " protocol version "
+                    + hello.protocolVersion() + ", expected "
+                    + WireMessage.Hello.PROTOCOL_VERSION);
+        }
         if (!allowedIds.contains(hello.nodeId()) || hello.nodeId().equals(selfId)) {
             closeQuietly(socket);
             throw new ProtocolException(

@@ -7,7 +7,12 @@ import org.openmesh.vm.api.Message;
 /** Every frame that travels between nodes. The codec assigns one byte per variant. */
 public sealed interface WireMessage {
 
-    record Hello(String nodeId) implements WireMessage {
+    record Hello(String nodeId, int protocolVersion) implements WireMessage {
+        public static final int PROTOCOL_VERSION = 1;
+
+        public Hello(String nodeId) {
+            this(nodeId, PROTOCOL_VERSION);
+        }
     }
 
     record Heartbeat(String nodeId, long incarnation) implements WireMessage {

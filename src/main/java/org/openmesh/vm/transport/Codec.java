@@ -88,6 +88,7 @@ public final class Codec {
                     case WireMessage.Hello hello -> {
                         out.writeByte(HELLO);
                         writeString(out, hello.nodeId());
+                        out.writeInt(hello.protocolVersion());
                     }
                     case WireMessage.Heartbeat heartbeat -> {
                         out.writeByte(HEARTBEAT);
@@ -225,7 +226,7 @@ public final class Codec {
         try {
             int type = in.readUnsignedByte();
             WireMessage message = switch (type) {
-                case HELLO -> new WireMessage.Hello(readString(in));
+                case HELLO -> new WireMessage.Hello(readString(in), in.readInt());
                 case HEARTBEAT -> new WireMessage.Heartbeat(readString(in), in.readLong());
                 case LEAVE -> new WireMessage.Leave(readString(in));
                 case PLACEMENT -> new WireMessage.Placement(
