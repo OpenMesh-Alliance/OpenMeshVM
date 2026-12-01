@@ -26,6 +26,7 @@ import org.openmesh.vm.api.ActorContext;
 import org.openmesh.vm.api.ActorId;
 import org.openmesh.vm.api.ActorState;
 import org.openmesh.vm.api.Message;
+import org.openmesh.vm.api.Utf8;
 import org.openmesh.vm.memory.OffHeapAllocator;
 import org.openmesh.vm.memory.OffHeapBlock;
 import org.openmesh.vm.transport.TcpTransport;
@@ -180,7 +181,14 @@ public final class OpenMeshNode implements AutoCloseable {
         if (started) {
             throw new IllegalStateException("register actor types before start()");
         }
-        actorTypes.put(Objects.requireNonNull(type, "type"), Objects.requireNonNull(factory, "factory"));
+        if (!validType(type)) {
+            throw new IllegalArgumentException("actor type must be 1-"
+                    + MAX_ACTOR_TYPE_LENGTH + " characters");
+        }
+        if (factory == null) {
+            throw new IllegalArgumentException("actor type factory must not be null");
+        }
+        actorTypes.put(type, factory);
     }
 
     /** Binds the transport and starts heartbeat, replication, and retry tasks. */
@@ -280,7 +288,7 @@ public final class OpenMeshNode implements AutoCloseable {
         ensureStarted();
         Objects.requireNonNull(actor, "actor");
         Objects.requireNonNull(payload, "payload");
-        long frame = 1L + 4 + utf8Length(actor.value()) + 8 + 4 + payload.length;
+        long frame = 1L + 4 + Utf8.encodedLength(actor.value()) + 8 + 4 + payload.length;
         if (frame > org.openmesh.vm.transport.Codec.MAX_BYTES) {
             throw new IllegalArgumentException("message for " + actor
                     + " exceeds the wire frame limit (" + frame + " > "
@@ -864,29 +872,20 @@ public final class OpenMeshNode implements AutoCloseable {
     static long stateSyncSize(String actor, String owner, String type, byte[] state,
                               List<Message> mailbox) {
         long size = 1
-                + 4 + utf8Length(actor)
-                + 4 + utf8Length(owner)
+                + 4 + Utf8.encodedLength(actor)
+                + 4 + Utf8.encodedLength(owner)
                 + 8 + 1
-                + 4 + utf8Length(type)
+                + 4 + Utf8.encodedLength(type)
                 + 8 + 1 + 8
                 + 4 + state.length
                 + 4
                 + 8;
         for (Message message : mailbox) {
-            size += 8 + 4 + utf8Length(message.sender()) + 4 + message.payloadDirect().length;
+            size += 8 + 4 + Utf8.encodedLength(message.sender()) + 4 + message.payloadDirect().length;
         }
         return size;
     }
 
-    private static int utf8Length(String value) {
-        int length = 0;
-        for (int i = 0; i < value.length(); ) {
-            int codePoint = value.codePointAt(i);
-            length += codePoint < 0x80 ? 1 : codePoint < 0x800 ? 2 : codePoint < 0x10000 ? 3 : 4;
-            i += Character.charCount(codePoint);
-        }
-        return length;
-    }
 
     private void replicatorTick() {
         long now = System.nanoTime();

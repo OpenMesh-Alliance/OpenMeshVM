@@ -7,9 +7,10 @@ import java.util.Objects;
  * An opaque message delivered to an actor.
  *
  * <p>The sender is part of the message identity: two nodes may legitimately use the same numeric
- * id, so deduplication must never key on the id alone. The payload is owned by the runtime;
- * {@link #payload()} returns a defensive copy so actor code cannot mutate the copy stored in a
- * replicated mailbox.</p>
+ * id, so deduplication must never key on the id alone. {@link #payload()} returns a defensive
+ * copy, so actor code that uses it cannot mutate the copy stored in a replicated mailbox.
+ * {@link #payloadDirect()} is an internal fast path for the codec and the runtime: its caller
+ * must not mutate or retain the array.</p>
  */
 public final class Message {
 
@@ -21,6 +22,10 @@ public final class Message {
     private final byte[] payload;
     private final int senderBytes;
 
+    /**
+     * Creates a message, copying the payload. Use this from actor code: the caller keeps its
+     * array and the stored copy cannot change.
+     */
     public Message(long id, String sender, byte[] payload) {
         this(id, sender, payload, false);
     }
@@ -41,7 +46,7 @@ public final class Message {
             throw new IllegalArgumentException(
                     "sender must be 1-" + MAX_SENDER_LENGTH + " characters");
         }
-        this.senderBytes = utf8Length(sender);
+        this.senderBytes = Utf8.encodedLength(sender);
         this.payload = owned
                 ? Objects.requireNonNull(payload, "payload")
                 : Objects.requireNonNull(payload, "payload").clone();
@@ -68,15 +73,6 @@ public final class Message {
         return payload.length + senderBytes;
     }
 
-    private static int utf8Length(String value) {
-        int length = 0;
-        for (int i = 0; i < value.length(); ) {
-            int codePoint = value.codePointAt(i);
-            length += codePoint < 0x80 ? 1 : codePoint < 0x800 ? 2 : codePoint < 0x10000 ? 3 : 4;
-            i += Character.charCount(codePoint);
-        }
-        return length;
-    }
 
     public byte[] payload() {
         return payload.clone();

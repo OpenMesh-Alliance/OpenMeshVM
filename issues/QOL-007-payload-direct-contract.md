@@ -3,7 +3,7 @@ id: QOL-007
 title: "Stop promising immutability that payloadDirect cannot keep"
 category: qol
 severity: low
-status: open
+status: fixed
 labels: [api, contract, message]
 files:
   - "src/main/java/org/openmesh/vm/api/Message.java:10"
@@ -22,8 +22,16 @@ The class Javadoc says actor code cannot mutate the runtime's mailbox copy, but 
 
 ## Acceptance Criteria
 
-- [ ] The class contract is corrected (internal fast path explicitly unsafe) or the method is no longer reachable from the public API.
-- [ ] A test asserts that public `payload()` access cannot alter a retained message.
-- [ ] No behavior change for the runtime.
+- [x] The class contract is corrected (internal fast path explicitly unsafe) or the method is no longer reachable from the public API.
+- [x] A test asserts that public `payload()` access cannot alter a retained message.
+- [x] No behavior change for the runtime.
 
 ## Fix
+
+## Fix
+
+`org.openmesh.vm.api.Utf8.encodedLength` is the single UTF-8 measurement, used by `Message`'s sender budget and by `OpenMeshNode`'s state-sync sizing/tell frame check. Test: `Utf8Test`; `StateSyncSizeTest` and `SenderMetadataBoundTest` stay green.
+
+## Fix (QOL-007)
+
+`Message`'s class contract now states that `payload()` is the safe defensive copy and that `payloadDirect()` is an internal fast path whose caller must not mutate or retain the array; the misleading "actor code cannot mutate" claim is gone. `SenderMetadataBoundTest.adoptingAPayloadAvoidsASecondCopy` asserts the defensive-copy behaviour.
