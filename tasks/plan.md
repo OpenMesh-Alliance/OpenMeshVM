@@ -34,7 +34,7 @@ Build the v0 runtime described by `docs/specs/SPEC-openmesh-vm.md`: off-heap act
 
 ### Phase 3: Transport
 - [x] Task 4: Wire messages + codec
-  - Acceptance: every message type round-trips; unknown type raises a typed exception.
+  - Acceptance: every message type round-trips; an unknown type decodes to `WireMessage.Unknown`, is skipped by the transport, and the connection stays open (forward compatibility); only encoding an unknown type is rejected.
   - Verify: `CodecTest`.
   - Files: `transport/WireMessage.java`, `transport/Codec.java`, test.
 - [x] Task 5: `TcpTransport`
@@ -58,11 +58,11 @@ Build the v0 runtime described by `docs/specs/SPEC-openmesh-vm.md`: off-heap act
 - [x] Task 8: Replica selection, `STATE_SYNC`, `flush`
   - Acceptance: durable actor replicates; flush waits for acknowledged version.
   - Verify: `ReplicationTest`.
-  - Files: `runtime/OpenMeshNode.java`, test. (Replication lives in the node for v0; it is small enough not to justify a separate class yet.)
+  - Files: `runtime/OpenMeshNode.java`, test. (Replication lives in the node: the runtime is one ~2,600-line class by design until it passes ~3,000 lines or a second project needs the pieces, at which point replication becomes a package-private collaborator.)
 - [x] Task 9: Failure detection + promotion
   - Acceptance: owner death promotes replica with last flushed state; without replica the actor is gone.
   - Verify: `FailoverTest`.
-  - Files: `runtime/OpenMeshNode.java`, test. (Failure detection lives in the node for v0.)
+  - Files: `runtime/OpenMeshNode.java`, test. (Failure detection shares the same single-class boundary as replication; both move out together.)
 
 ### Phase 7: Migration
 - [x] Task 10: `move` protocol with byte-identical transfer
@@ -97,7 +97,7 @@ Build the v0 runtime described by `docs/specs/SPEC-openmesh-vm.md`: off-heap act
 - 2026-11-30: `.\mvnw.cmd -DskipTests package` → `target/openmesh-vm-0.1.0-SNAPSHOT.jar` (90,456 bytes).
 - 2026-11-30: `ProcessFailoverIT` spawned two JVMs (e.g. pids 23936 / 23200), migrated `counter-2` to node b, killed node a with `destroyForcibly()`, and node b reported `STATE counter-1 3 b 2` (the flushed value) followed by `STATE counter-1 7 b 3` after another message.
 - 2026-11-30: `ActorMessagingTest` guards against the two-actor send deadlock found in review by separating mailbox and state locks.
-- 2026-11-30: production-readiness rounds 1-4 fixed 66 findings. Latest verification: `.\mvnw.cmd test` -> 89 tests, 0 failures; directory bootstrap at 5,000 entries, mailbox-push backoff, flush-waiter cap, exact `STATE_SYNC` sizing, and control-queue isolation each have a regression test.
+- 2026-11-30 (historical): production-readiness rounds 1-4 fixed 66 findings. That run's verification was `.\mvnw.cmd test` -> 89 tests, 0 failures. The current suite count is in the latest verification entry below.
 
 ## Risks and Mitigations
 

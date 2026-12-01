@@ -47,7 +47,7 @@ The first user is the author. The product target is a platform third parties bui
 - Durability is **opt-in per actor** at creation time.
 - A durable actor gets one replica on another live node, chosen deterministically by rendezvous hashing over the actor id.
 - Replication is **asynchronous** and coalesced:
-  - Continuous replication is **state-only**: after processing, the owner marks the actor dirty; a tick (default 50 ms) sends `(version, state bytes)` without copying the mailbox.
+  - Continuous replication is **coalesced**: after processing, the owner marks the actor dirty; a tick (default 50 ms) sends `(version, state bytes, empty mailbox)` once the mailbox has drained, and never copies a non-empty mailbox.
   - The **mailbox** is shipped in full on the initial sync, on `flush`, and on migration. It is not re-sent every tick, so a draining backlog does not amplify replication.
   - The replica stores state when its version is newer; a snapshot from a different owner/epoch replaces the old replica even at the same version. It replies `STATE_ACK(version)`.
   - A sync carries the owner, epoch, durability, and type, so a replica can repair a missed placement broadcast.
@@ -109,32 +109,34 @@ The first user is the author. The product target is a platform third parties bui
    TcpTransport      (tests) direct localhost sockets
 ```
 
+The boxes are responsibilities, not classes. For v0 they all live in `OpenMeshNode` (about 2,600 lines); the class stays a single unit until it passes roughly 3,000 lines or a second project needs its replication/failure-detection pieces. Splitting those two into package-private collaborators is the first structural step when that boundary is reached. `ActorCell` owns per-actor state and locks; `Directory` owns placement convergence.
+
 ### 3.1 Wire protocol
 
 One frame = `int length` + payload. The first frame on every connection is `HELLO(nodeId)`. Payload starts with a message type byte. All strings are `int length + UTF-8`; byte arrays are `int length + bytes`.
 
 Message types:
 
-| Type | Fields | Direction |
-|---|---|---|
-| `HELLO` | nodeId | connect |
-| `HEARTBEAT` | nodeId, incarnation | broadcast |
-| `LEAVE` | nodeId | broadcast |
-| `PLACEMENT` | actorId, nodeId, epoch, durable, type | broadcast |
-| `TELL` | actorId, messageId, payload | sender → owner |
-| `TELL_ACK` | actorId, messageId | owner → sender |
-| `STATE_SYNC` | actorId, ownerNode, epoch, durable, type, version, mailboxIncluded, mailboxVersion, stateBytes, mailbox, snapshotId | owner → replica |
-| `STATE_ACK` | actorId, version, snapshotId | replica → owner |
-| `TRANSFER` | actorId, epoch, durable, type, version, stateBytes, mailbox | owner → target |
-| `TRANSFER_ACK` | actorId, epoch | target → owner |
-| `MAILBOX_PUSH` | actorId, epoch, mailbox | owner → target |
-| `MAILBOX_PUSH_ACK` | actorId, epoch | target → owner |
-| `MOVE` | actorId, targetNode, requestId | any → owner |
-| `MOVE_REPLY` | requestId, ok, error | owner → requester |
-| `QUERY` | actorId, requestId | any → owner |
-| `QUERY_REPLY` | requestId, found, actorId, ownerNode, version, stateBytes, mailboxSize | owner → requester |
-| `FLUSH` | actorId, requestId | any → owner |
-| `FLUSH_REPLY` | requestId, ok, version, error | owner → requester |
+| Byte | Type | Fields | Direction |
+|---|---|---|---|
+| 1 | `HELLO` | nodeId | connect |
+| 2 | `HEARTBEAT` | nodeId, incarnation | broadcast |
+| 3 | `LEAVE` | nodeId | broadcast |
+| 4 | `PLACEMENT` | actorId, nodeId, epoch, durable, type | broadcast |
+| 5 | `TELL` | actorId, messageId, payload | sender → owner |
+| 6 | `TELL_ACK` | actorId, messageId | owner → sender |
+| 7 | `STATE_SYNC` | actorId, ownerNode, epoch, durable, type, version, mailboxIncluded, mailboxVersion, stateBytes, mailbox, snapshotId | owner → replica |
+| 8 | `STATE_ACK` | actorId, version, snapshotId | replica → owner |
+| 9 | `TRANSFER` | actorId, epoch, durable, type, version, stateBytes, mailbox | owner → target |
+| 10 | `TRANSFER_ACK` | actorId, epoch | target → owner |
+| 11 | `MAILBOX_PUSH` | actorId, epoch, mailbox | owner → target |
+| 12 | `MOVE` | actorId, targetNode, requestId | any → owner |
+| 13 | `MOVE_REPLY` | requestId, ok, error | owner → requester |
+| 14 | `QUERY` | actorId, requestId | any → owner |
+| 15 | `QUERY_REPLY` | requestId, found, actorId, ownerNode, version, stateBytes, mailboxSize | owner → requester |
+| 16 | `FLUSH` | actorId, requestId | any → owner |
+| 17 | `FLUSH_REPLY` | requestId, ok, version, error | owner → requester |
+| 18 | `MAILBOX_PUSH_ACK` | actorId, epoch | target → owner |
 
 A mailbox is encoded as `int count`, then per message: `long messageId`, `string sender`, `bytes payload`. Sender ids are limited to 128 characters and their UTF-8 bytes count toward the mailbox byte budget alongside the payload, both for a live mailbox and for a stored replica. Continuous replication is skipped while the mailbox is non-empty, so it cannot erase a flushed mailbox; once the mailbox drains, the owner sends the new state with an empty mailbox. A `STATE_SYNC` with `mailboxIncluded = false` keeps the replica's existing mailbox, and the replica ignores it when the mailbox version does not match. Every state sync carries a unique `snapshotId`, echoed by `STATE_ACK`; a flush completes only when the ack names the snapshot that included its mailbox.
 
@@ -146,7 +148,7 @@ There are 18 message types in v0, as listed above.
 
 ### 3.2 Threading
 
-- Transport: virtual threads for accept/read; one serial outbound writer per peer with three bounded queues drained in order - liveness (heartbeat/`LEAVE`), control (queries, moves, and their replies, acknowledgements), and data (tells, flush requests, state snapshots, transfers, mailbox pushes). A flush request stays on the data queue because it is the barrier for earlier tells; its reply is prioritized. Inbound frames other than liveness/placement are serialized per peer on the actor executor so a handler waiting on an actor lock cannot block heartbeats. A remote `FLUSH` is handled on the peer's control queue but first waits until every data frame received earlier from that peer has been handled, so a tell sent before a flush is included in the flushed snapshot. Each peer has two inbound queues (data and control), each bounded by `maxInboundQueue` frames and `maxInboundQueueBytes` retained bytes (default 64 MiB), so up to twice those bounds per peer can be in flight. Both nodes may connect to each other at once: the socket initiated by the lexicographically smaller node id wins, and session registration is serialized per peer so both sides keep the same socket. A writer that stays blocked for more than 5 s closes its session, so a peer that stops reading cannot starve heartbeats indefinitely.
+- Transport: accept, inbound handshake, and the write watchdog run on virtual threads; each peer's socket reader and outbound writer are platform daemon threads (two per peer) because JDK 25 can lose a wakeup when a virtual reader and writer park on the same socket. One serial outbound writer per peer with three bounded queues drained in order - liveness (heartbeat/`LEAVE`), control (queries, moves, and their replies, acknowledgements), and data (tells, flush requests, state snapshots, transfers, mailbox pushes). A flush request stays on the data queue because it is the barrier for earlier tells; its reply is prioritized. Inbound frames other than liveness/placement are serialized per peer on the actor executor so a handler waiting on an actor lock cannot block heartbeats. A remote `FLUSH` is handled on the peer's control queue but first waits until every data frame received earlier from that peer has been handled, so a tell sent before a flush is included in the flushed snapshot. Each peer has two inbound queues (data and control), each bounded by `maxInboundQueue` frames and `maxInboundQueueBytes` retained bytes (default 64 MiB), so up to twice those bounds per peer can be in flight. Both nodes may connect to each other at once: the socket initiated by the lexicographically smaller node id wins, and session registration is serialized per peer so both sides keep the same socket. A writer that stays blocked for more than 5 s closes its session, so a peer that stops reading cannot starve heartbeats indefinitely.
 - Actors: a shared `ExecutorService` of virtual threads; per-actor `scheduled` flag guarantees serial execution and ordering.
 - Snapshots pair state (under `stateLock`) and mailbox (under `mailboxLock`); queries use a state-only view plus the volatile mailbox depth. `HEARTBEAT`, `LEAVE`, `PLACEMENT`, and `HELLO` bypass the per-peer inbound queue.
 - Timers: heartbeat/tell-retry and replication each have their own single-thread scheduled executor. The split is deliberate: a replication snapshot waiting on a slow actor must not starve heartbeats. Neither timer mutates actor state without the actor lock.

@@ -3,7 +3,7 @@ id: DEBT-025
 title: "Record the single-class node design and its size boundary"
 category: debt
 severity: medium
-status: open
+status: fixed
 labels: [architecture, documentation, maintainability]
 files:
   - "src/main/java/org/openmesh/vm/runtime/OpenMeshNode.java:1"
@@ -36,3 +36,9 @@ The rationale is stale and the diagram implies structure that does not exist.
 - [ ] No behavior change.
 
 ## Fix
+
+## Fix
+
+Documentation-only: SPEC §3 now states that the runtime is one class by design up to about 3,000 lines, `tasks/plan.md` uses the same boundary, the `ProtocolException` contract and Task 4 acceptance match decode-to-`Unknown`, the wire table carries numeric type bytes in order, §2.3 matches the empty-mailbox tick, and §3.2 names the platform reader/writer threads.
+
+Verification: `.\mvnw.cmd test`; no code behavior changed.
