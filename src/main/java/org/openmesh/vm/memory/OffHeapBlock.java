@@ -26,6 +26,10 @@ public final class OffHeapBlock {
         return buffer.capacity();
     }
 
+    OffHeapAllocator owner() {
+        return owner;
+    }
+
     /** Number of bytes currently considered part of the state. */
     public int usedBytes() {
         return usedBytes;

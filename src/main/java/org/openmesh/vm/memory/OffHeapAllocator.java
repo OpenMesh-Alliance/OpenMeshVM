@@ -66,7 +66,7 @@ public final class OffHeapAllocator implements AutoCloseable {
         if (block.isFreed()) {
             throw new IllegalStateException("block was already freed");
         }
-        if (block.capacity() != blockSize) {
+        if (block.capacity() != blockSize || block.owner() != this) {
             throw new IllegalArgumentException("block does not belong to this allocator");
         }
         block.markFreed();
