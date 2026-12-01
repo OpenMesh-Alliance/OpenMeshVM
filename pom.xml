@@ -64,6 +64,9 @@
                             <Implementation-Build>${openmesh.build}</Implementation-Build>
                         </manifestEntries>
                     </archive>
+                    <!-- Always rewrite the manifest: otherwise an up-to-date jar keeps the
+                         previous stamp when only -Dopenmesh.build changed. -->
+                    <forceCreation>true</forceCreation>
                 </configuration>
             </plugin>
         </plugins>

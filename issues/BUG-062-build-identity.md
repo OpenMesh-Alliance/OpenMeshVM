@@ -23,3 +23,8 @@ The jar manifest now carries `Implementation-Build` (default `dev`). CI packages
 Verified manually: `READY stamp 7392 build=0.1.0-SNAPSHOT+deadbeef1234`.
 
 Verification: `.\mvnw.cmd test` and a packaged-jar smoke start.
+
+## Round-5 follow-up (2026-12-01)
+
+The jar plugin has `forceCreation=true`: an up-to-date jar otherwise kept the previous `Implementation-Build` when only `-Dopenmesh.build` changed. Verified: `READY stamp 7395 build=0.1.0-SNAPSHOT+cmdstamp` after a package with an unchanged tree.
+
