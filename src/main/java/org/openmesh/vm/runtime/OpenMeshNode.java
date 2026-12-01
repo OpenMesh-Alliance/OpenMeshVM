@@ -59,6 +59,7 @@ public final class OpenMeshNode implements AutoCloseable {
     private final Duration replicationInterval;
     private final Duration retryInterval;
     private final Duration callTimeout;
+    private final Duration directorySyncInterval;
     private final int maxMailboxSize;
     private final int maxMailboxBytes;
     private final int maxInboundQueue;
@@ -96,6 +97,7 @@ public final class OpenMeshNode implements AutoCloseable {
     private final Set<String> contacted = ConcurrentHashMap.newKeySet();
     private final Set<String> left = ConcurrentHashMap.newKeySet();
     private final Set<String> directorySyncing = ConcurrentHashMap.newKeySet();
+    private final Map<String, Long> lastDirectorySync = new ConcurrentHashMap<>();
     private final Map<String, SerialExecutor> controlQueues = new ConcurrentHashMap<>();
     private final AtomicLong messageIds = new AtomicLong(ThreadLocalRandom.current().nextLong(1 << 20));
     private final AtomicLong requestIds = new AtomicLong(1);
@@ -112,6 +114,7 @@ public final class OpenMeshNode implements AutoCloseable {
         this.replicationInterval = builder.replicationInterval;
         this.retryInterval = builder.retryInterval;
         this.callTimeout = builder.callTimeout;
+        this.directorySyncInterval = builder.directorySyncInterval;
         this.maxMailboxSize = builder.maxMailboxSize;
         this.maxMailboxBytes = builder.maxMailboxBytes;
         this.maxInboundQueue = builder.maxInboundQueue;
@@ -845,6 +848,19 @@ public final class OpenMeshNode implements AutoCloseable {
                 markDead(peer);
             }
         }
+        // Periodic directory anti-entropy. A placement written while a peer's queue was full
+        // is dropped and never retried, and a reconnect does not exchange the directory, so a
+        // stale entry could otherwise persist forever without new actor traffic.
+        long syncInterval = directorySyncInterval.toNanos();
+        for (String peer : peerIds) {
+            if (!alive.contains(peer)) {
+                continue;
+            }
+            Long last = lastDirectorySync.get(peer);
+            if (last == null || now - last >= syncInterval) {
+                sendDirectoryTo(peer);
+            }
+        }
     }
 
     private void onMessage(Transport.Envelope envelope) {
@@ -1105,6 +1121,7 @@ public final class OpenMeshNode implements AutoCloseable {
         if (!directorySyncing.add(peer)) {
             return;
         }
+        lastDirectorySync.put(peer, System.nanoTime());
         sendDirectoryChunk(peer, directory.snapshot(), 0);
     }
 
@@ -2243,6 +2260,7 @@ public final class OpenMeshNode implements AutoCloseable {
         private Duration replicationInterval = Duration.ofMillis(50);
         private Duration retryInterval = Duration.ofMillis(200);
         private Duration callTimeout = Duration.ofSeconds(5);
+        private Duration directorySyncInterval = Duration.ofSeconds(10);
 
         private Builder(String nodeId, int port) {
             if (!TcpTransport.validNodeId(nodeId)) {
@@ -2417,6 +2435,12 @@ public final class OpenMeshNode implements AutoCloseable {
         /** Deadline for queries, flushes, moves, and tell redelivery (default 5 s). */
         public Builder callTimeout(Duration timeout) {
             this.callTimeout = requirePositive(timeout, "callTimeout");
+            return this;
+        }
+
+        /** Interval of periodic directory anti-entropy per live peer (default 10 s). */
+        public Builder directorySyncInterval(Duration interval) {
+            this.directorySyncInterval = requirePositive(interval, "directorySyncInterval");
             return this;
         }
 
