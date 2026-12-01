@@ -4,8 +4,6 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.time.Duration;
 import java.util.List;
-import java.util.concurrent.CopyOnWriteArrayList;
-import java.util.logging.Handler;
 import java.util.logging.Level;
 import java.util.logging.LogRecord;
 import java.util.logging.Logger;
@@ -25,21 +23,8 @@ class PlacementLogInjectionTest {
     @Test
     void rejectedPlacementMetadataIsBoundedAndSingleLine() throws Exception {
         Logger logger = Logger.getLogger(OpenMeshNode.class.getName());
-        List<LogRecord> records = new CopyOnWriteArrayList<>();
-        Handler handler = new Handler() {
-            @Override
-            public void publish(LogRecord record) {
-                records.add(record);
-            }
-
-            @Override
-            public void flush() {
-            }
-
-            @Override
-            public void close() {
-            }
-        };
+        org.openmesh.vm.TestLogs.CapturingHandler handler =
+                new org.openmesh.vm.TestLogs.CapturingHandler();
         Level previous = logger.getLevel();
         logger.setLevel(Level.ALL);
         logger.addHandler(handler);
@@ -54,15 +39,15 @@ class PlacementLogInjectionTest {
                         CounterActor.TYPE));
                 evil.send(new WireMessage.StateSync(actor, forged, 1, false, CounterActor.TYPE,
                         0, true, 0, new byte[0], List.of(), 1));
-                TestSupport.await(Duration.ofSeconds(10), () -> !records.isEmpty(),
+                TestSupport.await(Duration.ofSeconds(10), () -> !handler.records.isEmpty(),
                         "a rejection to be logged");
             }
-            for (LogRecord record : records) {
+            for (LogRecord record : handler.records) {
                 String message = record.getMessage();
                 assertTrue(message == null || !message.contains("\n"),
-                        "records must stay on one line: " + describe(message));
+                        "handler.records must stay on one line: " + describe(message));
                 assertTrue(message == null || message.length() < 512,
-                        "records must be bounded, was " + (message == null ? 0
+                        "handler.records must be bounded, was " + (message == null ? 0
                                 : message.length()));
             }
         } finally {

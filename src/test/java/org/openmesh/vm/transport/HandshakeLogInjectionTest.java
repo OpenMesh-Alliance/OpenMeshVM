@@ -1,5 +1,7 @@
 package org.openmesh.vm.transport;
 
+import org.openmesh.vm.TestFrames;
+
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.BufferedInputStream;
@@ -8,9 +10,6 @@ import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
 import java.net.Socket;
-import java.util.List;
-import java.util.concurrent.CopyOnWriteArrayList;
-import java.util.logging.Handler;
 import java.util.logging.Level;
 import java.util.logging.LogRecord;
 import java.util.logging.Logger;
@@ -26,21 +25,8 @@ class HandshakeLogInjectionTest {
     @Test
     void rejectedHandshakeIdentitiesAreBoundedAndSingleLine() throws Exception {
         Logger logger = Logger.getLogger(TcpTransport.class.getName());
-        List<LogRecord> records = new CopyOnWriteArrayList<>();
-        Handler handler = new Handler() {
-            @Override
-            public void publish(LogRecord record) {
-                records.add(record);
-            }
-
-            @Override
-            public void flush() {
-            }
-
-            @Override
-            public void close() {
-            }
-        };
+        org.openmesh.vm.TestLogs.CapturingHandler handler =
+                new org.openmesh.vm.TestLogs.CapturingHandler();
         Level previous = logger.getLevel();
         logger.setLevel(Level.ALL);
         logger.addHandler(handler);
@@ -52,15 +38,15 @@ class HandshakeLogInjectionTest {
             sendHandshake(transport.port(), "x".repeat(1_000_000));
             sendHandshake(transport.port(), "evil\u0085SEVERE forged\u2028line\u2029end");
 
-            assertTrue(!records.isEmpty(), "a rejected handshake should be logged");
-            for (LogRecord record : records) {
+            assertTrue(!handler.records.isEmpty(), "a rejected handshake should be logged");
+            for (LogRecord record : handler.records) {
                 String message = record.getMessage();
                 assertTrue(message != null && !message.contains("\n") && !message.contains("\r")
                                 && !message.contains("\u0085") && !message.contains("\u2028")
                                 && !message.contains("\u2029"),
-                        "log records must stay on one line: " + describe(message));
+                        "log handler.records must stay on one line: " + describe(message));
                 assertTrue(message == null || message.length() < 512,
-                        "log records must be bounded, was " + (message == null ? 0
+                        "log handler.records must be bounded, was " + (message == null ? 0
                                 : message.length()) + " chars");
                 assertTrue(message == null || !message.contains("SEVERE injected"),
                         "attacker text must not be logged verbatim: " + describe(message));
@@ -105,9 +91,6 @@ class HandshakeLogInjectionTest {
     }
 
     private static WireMessage readFrame(DataInputStream in) throws IOException {
-        int length = in.readInt();
-        byte[] payload = new byte[length];
-        in.readFully(payload);
-        return Codec.decode(payload);
+        return TestFrames.readFrame(in);
     }
 }

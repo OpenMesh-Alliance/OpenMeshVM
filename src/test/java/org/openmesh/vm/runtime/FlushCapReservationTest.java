@@ -1,5 +1,7 @@
 package org.openmesh.vm.runtime;
 
+import org.openmesh.vm.TestFrames;
+
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -102,9 +104,6 @@ class FlushCapReservationTest {
     }
 
     private static WireMessage readFrame(DataInputStream in) throws IOException {
-        int length = in.readInt();
-        byte[] payload = new byte[length];
-        in.readFully(payload);
-        return Codec.decode(payload);
+        return TestFrames.readFrame(in);
     }
 }

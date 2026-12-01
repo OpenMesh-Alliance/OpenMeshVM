@@ -1,5 +1,7 @@
 package org.openmesh.vm.transport;
 
+import org.openmesh.vm.TestFrames;
+
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.BufferedInputStream;
@@ -49,9 +51,6 @@ class HandshakeFrameBoundTest {
     }
 
     private static WireMessage readFrame(DataInputStream in) throws IOException {
-        int length = in.readInt();
-        byte[] payload = new byte[length];
-        in.readFully(payload);
-        return Codec.decode(payload);
+        return TestFrames.readFrame(in);
     }
 }

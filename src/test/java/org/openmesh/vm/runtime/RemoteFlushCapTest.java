@@ -1,5 +1,7 @@
 package org.openmesh.vm.runtime;
 
+import org.openmesh.vm.TestFrames;
+
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -85,18 +87,10 @@ class RemoteFlushCapTest {
     }
 
     private static void writeFrame(DataOutputStream out, WireMessage message) throws IOException {
-        byte[] payload = Codec.encode(message);
-        synchronized (out) {
-            out.writeInt(payload.length);
-            out.write(payload);
-            out.flush();
-        }
+        TestFrames.writeFrame(out, message);
     }
 
     private static WireMessage readFrame(DataInputStream in) throws IOException {
-        int length = in.readInt();
-        byte[] payload = new byte[length];
-        in.readFully(payload);
-        return Codec.decode(payload);
+        return TestFrames.readFrame(in);
     }
 }

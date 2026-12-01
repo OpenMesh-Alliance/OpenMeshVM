@@ -6,13 +6,31 @@ public final class Utf8 {
     private Utf8() {
     }
 
-    /** Number of UTF-8 bytes the string encodes to, without allocating the array. */
+    /**
+     * Number of UTF-8 bytes the string encodes to, without allocating the array. An unpaired
+     * surrogate encodes as a single replacement byte, matching {@code String.getBytes(UTF_8)}.
+     */
     public static int encodedLength(String value) {
         int length = 0;
         for (int i = 0; i < value.length(); ) {
-            int codePoint = value.codePointAt(i);
-            length += codePoint < 0x80 ? 1 : codePoint < 0x800 ? 2 : codePoint < 0x10000 ? 3 : 4;
-            i += Character.charCount(codePoint);
+            char c = value.charAt(i);
+            if (c < 0x80) {
+                length += 1;
+                i++;
+            } else if (c < 0x800) {
+                length += 2;
+                i++;
+            } else if (Character.isHighSurrogate(c) && i + 1 < value.length()
+                    && Character.isLowSurrogate(value.charAt(i + 1))) {
+                length += 4;
+                i += 2;
+            } else if (Character.isSurrogate(c)) {
+                length += 1;
+                i++;
+            } else {
+                length += 3;
+                i++;
+            }
         }
         return length;
     }
