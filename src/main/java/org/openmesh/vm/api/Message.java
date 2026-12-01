@@ -17,6 +17,9 @@ public final class Message {
     /** Longest accepted sender id in characters. */
     public static final int MAX_SENDER_LENGTH = 128;
 
+    /** Upper bound on the UTF-8 bytes of a sender id (four bytes per character). */
+    public static final int MAX_SENDER_BYTES = MAX_SENDER_LENGTH * 4;
+
     private final long id;
     private final String sender;
     private final byte[] payload;

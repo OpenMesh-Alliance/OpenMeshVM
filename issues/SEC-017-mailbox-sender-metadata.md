@@ -47,3 +47,16 @@ Sender metadata bypasses the byte cap.
 `Message` caps the sender at 128 characters and precomputes its UTF-8 size; `Codec.readMailbox` reads the sender with that bound and rejects an oversized one before allocating a `Message`. Mailbox accounting in `ActorCell` (offer, full check, drain, restore), replica sync validation, and the pending-tell byte budget now use `Message.retainedBytes()` (payload plus sender metadata). The actor-failure log already prints the bounded sender.
 
 Tests: `SenderMetadataBoundTest` (constructor cap, 1,000,000-character sender rejected at decode, 40-byte sender + 30-byte payload rejected by a 64-byte mailbox budget). Verification: `.\mvnw.cmd test` (124 tests, 0 failures).
+
+## Regression (2026-12-01, final scan)
+
+The decode bound was applied in bytes while `Message` enforces characters. A node id within the character limit but above 128 UTF-8 bytes (e.g. 65 `ä`) is valid for `validNodeId` and the `Message` constructor, yet `Codec.readMailbox` rejected it: any `STATE_SYNC`/`TRANSFER`/`MAILBOX_PUSH` containing a message from that sender closed the peer session and stalled flush/replication.
+
+- `src/main/java/org/openmesh/vm/transport/Codec.java:394` - byte bound set to `MAX_SENDER_LENGTH`.
+- `src/main/java/org/openmesh/vm/api/Message.java:17` - character bound.
+
+## Fix (2026-12-01, final scan)
+
+`Message.MAX_SENDER_BYTES` is `MAX_SENDER_LENGTH * 4` and `Codec.readMailbox` uses it; `Message` still enforces 128 characters. `SenderMetadataBoundTest.aNonAsciiSenderRoundTripsThroughEveryMailboxFrame` round-trips a 65 × `ä` sender (130 bytes) through `STATE_SYNC`, `TRANSFER`, and `MAILBOX_PUSH`, and the oversized-sender rejection stays green.
+
+Verification: `.\mvnw.cmd test`.

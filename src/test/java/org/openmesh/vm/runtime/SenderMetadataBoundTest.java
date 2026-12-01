@@ -8,6 +8,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.util.List;
 import org.junit.jupiter.api.Test;
 import org.openmesh.vm.api.ActorContext;
 import org.openmesh.vm.api.ActorId;
@@ -34,6 +35,36 @@ class SenderMetadataBoundTest {
         returned[0] = 9;
         org.junit.jupiter.api.Assertions.assertEquals(1, copied.payloadDirect()[0],
                 "payload() must stay a defensive copy");
+    }
+
+    @Test
+    void aNonAsciiSenderRoundTripsThroughEveryMailboxFrame() {
+        // 65 characters, 130 UTF-8 bytes: valid per the character contract and per validNodeId.
+        String sender = "ä".repeat(65);
+        org.junit.jupiter.api.Assertions.assertTrue(
+                org.openmesh.vm.transport.TcpTransport.validNodeId(sender),
+                "a non-ASCII node id within the character limit is valid");
+        Message message = new Message(1, sender, new byte[] {7});
+        ActorId actor = ActorId.of("actor");
+        List<org.openmesh.vm.transport.WireMessage> frames = List.of(
+                new org.openmesh.vm.transport.WireMessage.StateSync(actor, "owner", 1, true,
+                        "counter", 1, true, 1, new byte[0], List.of(message), 1),
+                new org.openmesh.vm.transport.WireMessage.Transfer(actor, 2, true, "counter", 1,
+                        new byte[0], List.of(message)),
+                new org.openmesh.vm.transport.WireMessage.MailboxPush(actor, 2,
+                        List.of(message)));
+        for (org.openmesh.vm.transport.WireMessage frame : frames) {
+            org.openmesh.vm.transport.WireMessage decoded =
+                    Codec.decode(Codec.encode(frame));
+            List<Message> mailbox = switch (decoded) {
+                case org.openmesh.vm.transport.WireMessage.StateSync sync -> sync.mailbox();
+                case org.openmesh.vm.transport.WireMessage.Transfer transfer ->
+                        transfer.mailbox();
+                case org.openmesh.vm.transport.WireMessage.MailboxPush push -> push.mailbox();
+                default -> throw new IllegalStateException("unexpected frame " + decoded);
+            };
+            org.junit.jupiter.api.Assertions.assertEquals(sender, mailbox.get(0).sender());
+        }
     }
 
     @Test
