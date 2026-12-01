@@ -420,6 +420,12 @@ public final class OpenMeshNode implements AutoCloseable {
         return replicationDispatches.get();
     }
 
+    /** Diagnostic: the in-flight full snapshot for a local actor, or 0. */
+    long inFlightFlushSnapshot(ActorId actor) {
+        ActorCell cell = cells.get(actor);
+        return cell == null ? 0 : cell.inFlightFullSnapshotId();
+    }
+
     boolean isReplicated(ActorId actor) {
         ActorCell cell = cells.get(actor);
         return cell != null && cell.replicaNode() != null;
@@ -684,6 +690,12 @@ public final class OpenMeshNode implements AutoCloseable {
         FlushWaiter waiter = new FlushWaiter(version, replyTo, requestId, future,
                 System.nanoTime(), reservation.snapshotId());
         if (!addFlushWaiter(actor, waiter, timeout)) {
+            if (reservation.send()) {
+                // This snapshot was never handed to the transport; release it so a later flush
+                // does not wait for an acknowledgement that can never arrive. A reused
+                // in-flight reservation belongs to another waiter and must stay.
+                cell.abortFullSnapshot(reservation.snapshotId());
+            }
             throw new IllegalStateException("too many pending flushes");
         }
         if (reservation.send()) {

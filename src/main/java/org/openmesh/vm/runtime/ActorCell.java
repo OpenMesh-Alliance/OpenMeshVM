@@ -231,6 +231,11 @@ final class ActorCell {
         return syncIds.incrementAndGet();
     }
 
+    /** Diagnostic: the snapshot id the next flush would reuse, or 0 when none is in flight. */
+    long inFlightFullSnapshotId() {
+        return inFlightFullSnapshotId;
+    }
+
     void markSyncSent(long stateVersion, long mailboxVersion, boolean included, long snapshotId) {
         lastSentStateVersion = stateVersion;
         lastSentMailboxVersion = mailboxVersion;
