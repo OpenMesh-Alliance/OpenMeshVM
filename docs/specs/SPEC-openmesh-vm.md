@@ -148,16 +148,41 @@ There are 18 message types in v0, as listed above.
 
 ### 3.2 Threading
 
-- Transport: accept, inbound handshake, and the write watchdog run on virtual threads; each peer's socket reader and outbound writer are platform daemon threads (two per peer) because JDK 25 can lose a wakeup when a virtual reader and writer park on the same socket. One serial outbound writer per peer with three bounded queues drained in order - liveness (heartbeat/`LEAVE`), control (queries, moves, and their replies, acknowledgements), and data (tells, flush requests, state snapshots, transfers, mailbox pushes). Liveness and control are normally served first, but after 32 consecutive control frames one queued data frame is written so a sustained control stream cannot starve tells, state syncs, transfers, or flush barriers. A flush request stays on the data queue because it is the barrier for earlier tells; its reply is prioritized. Inbound frames other than liveness/placement are serialized per peer on the actor executor so a handler waiting on an actor lock cannot block heartbeats. A remote `FLUSH` is handled on the peer's control queue but first waits until every data frame received earlier from that peer has been handled, so a tell sent before a flush is included in the flushed snapshot. Each peer has two inbound queues (data and control), each bounded by `maxInboundQueue` frames and `maxInboundQueueBytes` retained bytes (default 64 MiB), so up to twice those bounds per peer can be in flight. Both nodes may connect to each other at once: the socket initiated by the lexicographically smaller node id wins, and session registration is serialized per peer so both sides keep the same socket. A writer that makes no write progress for more than 5 s closes its session, so a peer that keeps reading is not disconnected mid-transfer while a peer that stops reading cannot starve heartbeats indefinitely.
+- Transport: the listener is owned by `org.openmesh.vm.socket` (§3.3): accept, inbound admission
+  limits, drain, and listener lifecycle live there, and each accepted socket is handed to the
+  transport as a `Connection` whose thread runs that peer's read loop. The write watchdog runs on a
+  virtual thread; each peer's outbound writer is a platform daemon thread. A peer's inbound reader
+  is the socket layer's platform daemon thread: JDK 25 can lose a wakeup when a virtual reader and
+  writer park on the same socket (`BUG-048`). One serial outbound writer per peer with three bounded queues drained in order - liveness (heartbeat/`LEAVE`), control (queries, moves, and their replies, acknowledgements), and data (tells, flush requests, state snapshots, transfers, mailbox pushes). Liveness and control are normally served first, but after 32 consecutive control frames one queued data frame is written so a sustained control stream cannot starve tells, state syncs, transfers, or flush barriers. A flush request stays on the data queue because it is the barrier for earlier tells; its reply is prioritized. Inbound frames other than liveness/placement are serialized per peer on the actor executor so a handler waiting on an actor lock cannot block heartbeats. A remote `FLUSH` is handled on the peer's control queue but first waits until every data frame received earlier from that peer has been handled, so a tell sent before a flush is included in the flushed snapshot. Each peer has two inbound queues (data and control), each bounded by `maxInboundQueue` frames and `maxInboundQueueBytes` retained bytes (default 64 MiB), so up to twice those bounds per peer can be in flight. Both nodes may connect to each other at once: the socket initiated by the lexicographically smaller node id wins, and session registration is serialized per peer so both sides keep the same socket. A writer that makes no write progress for more than 5 s closes its session, so a peer that keeps reading is not disconnected mid-transfer while a peer that stops reading cannot starve heartbeats indefinitely.
 - Actors: a shared `ExecutorService` of virtual threads; per-actor `scheduled` flag guarantees serial execution and ordering.
 - Snapshots pair state (under `stateLock`) and mailbox (under `mailboxLock`); `snapshotLock` serializes snapshot copies and is taken before either of those locks, so a slow actor cannot interleave two copies. Queries use a state-only view plus the volatile mailbox depth. `HEARTBEAT`, `LEAVE`, `PLACEMENT`, and `HELLO` bypass the per-peer inbound queue.
 - Timers: heartbeat/tell-retry and replication each have their own single-thread scheduled executor. The split is deliberate: a replication snapshot waiting on a slow actor must not starve heartbeats. Neither timer mutates actor state without the actor lock.
+
+### 3.3 Socket layer
+
+`org.openmesh.vm.socket` is the accepted-connection foundation: one listener per server,
+`start`/`suspend`/`resume`/`stop(grace)` with drain and quiescent stop, per-acceptor admission
+limits with throttling on a separate admission thread, read/handshake timeouts, connection
+accounting, and a `ServerEvents` seam. It has no logging and no dependency on any other VM package
+(`PackageBoundaryTest` enforces that).
+
+The application contract is `ConnectionHandler.onConnection(Connection)`: it runs on the
+connection's thread and owns the protocol. `Connection` is retainable, thread-safe, and closable
+from any thread (the transport closes session sockets from its registry, its watchdog, and its
+simultaneous-connect arbitration). The close reason is derived from what escapes the handler, so a
+reader that wants a truthful reason lets `EOFException` and `SocketTimeoutException` propagate.
+
+The transport keeps everything protocol-shaped: `HELLO`, member validation, session arbitration,
+per-peer queues, the serial writer, and the write watchdog. It configures the library with
+`maxConnectionsRetryCount(0)` so `maxInboundConnections` stays a hard cap, and it runs the peer's
+read loop on the library's connection thread so a quiescent stop joins it.
 
 ## 4. Tech Stack
 
 - Java 21 (LTS) language level; built with JDK 21 and JDK 25 via `--release 21`. CI runs both.
 - Maven 3.9+, wrapped in the repo (`mvnw.cmd` / `mvnw`).
-- Runtime dependencies: **none**.
+- Runtime dependencies: **none**. The socket layer is first-party and lives in the same module;
+  "none" means no third-party artifact, and it stays that way when the layer is extracted.
 - Test dependencies: JUnit 5 (Jupiter), Maven Surefire.
 - Logging: `java.util.logging` or a tiny internal logger; no SLF4J. Embedders call `org.openmesh.vm.runtime.NodeLogging.install(level)` to get the same deterministic format as the CLI; without it JUL's default formatter applies.
 
@@ -216,6 +241,7 @@ OpenMeshVM/                 (repository root)
     │   ├── memory/     OffHeapAllocator, OffHeapBlock
     │   ├── runtime/    OpenMeshNode (routing, replication, failure detection), ActorCell, Directory, Placement
     │   ├── transport/  Transport, TcpTransport, WireMessage, Codec
+    │   ├── socket/     SocketServer, Connection, ConnectionHandler, ServerEvents, Transport seam
     │   ├── demo/       CounterActor
     │   └── cli/        NodeMain
     └── test/java/org/openmesh/vm/

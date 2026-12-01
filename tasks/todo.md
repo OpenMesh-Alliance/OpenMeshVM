@@ -32,3 +32,13 @@ Plan: [plan.md](plan.md) · Spec: [../docs/specs/SPEC-openmesh-vm.md](../docs/sp
 ## Phase 9: Wrap-up
 - [x] 12. README, spec sync, full suite — verify `.\mvnw.cmd test`
 
+## Phase 10: Socket layer
+- [x] 13. `SocketServer` config, events, value types — verify `SocketServerConfigTest`
+- [x] 14. Listener lifecycle and accept handoff — verify `SocketServerAcceptTest`
+- [x] 15. Close reasons and read timeout — verify `ReadTimeoutTest`, `HandlerFailureTest`
+- [x] 16. Admission limits off the acceptor thread — verify `ConnectionLimitTest`
+- [x] 17. Drain and quiescent stop — verify `DrainTest`, `QuiescentStopTest`
+- [x] 18. Suspend/resume — verify `SuspendResumeTest`
+- [x] 19. External close, package boundary — verify `ExternalCloseTest`, `PackageBoundaryTest`
+- [x] 20. Adopt the layer in `TcpTransport` — verify `TcpTransportTest`, `ProcessFailoverIT`, full suite
+
