@@ -465,6 +465,15 @@ public final class OpenMeshNode implements AutoCloseable {
         transport.dropConnection(peer);
     }
 
+    private volatile Runnable flushWaiterHook = () -> {
+    };
+
+    /** Test hook: runs between reserving a flush snapshot and registering its waiter. */
+    void setFlushWaiterHook(Runnable hook) {
+        this.flushWaiterHook = hook == null ? () -> {
+        } : hook;
+    }
+
     private void shutdown(boolean graceful) {
         if (closed) {
             return;
@@ -564,13 +573,13 @@ public final class OpenMeshNode implements AutoCloseable {
         if (cell.replicaNode() == null) {
             throw new IllegalStateException("actor has no replica yet: " + actor);
         }
-        if (cell.replicaSynced() && cell.lastAckedVersion() >= version
-                && !cell.hasUnsyncedMailbox()) {
+        if (flushIsDurable(cell, version)) {
             return version;
         }
         CompletableFuture<Long> future = new CompletableFuture<>();
         ActorCell.FlushReservation reservation =
                 cell.reserveFlushSnapshot(version, cell.mailboxVersion());
+        flushWaiterHook.run();
         FlushWaiter waiter = new FlushWaiter(version, null, 0, future, System.nanoTime(),
                 reservation.snapshotId());
         if (!addFlushWaiter(actor, waiter)) {
@@ -580,6 +589,12 @@ public final class OpenMeshNode implements AutoCloseable {
             // Snapshotting may wait on a busy actor; do it off the caller thread so the
             // caller's timeout is real.
             actorExecutor.execute(() -> sendSync(cell, true, reservation.snapshotId()));
+        }
+        // The acknowledgement may have arrived before the waiter was registered; the event
+        // that would complete it has already happened, so do not wait for it again.
+        if (flushIsDurable(cell, version)) {
+            removeFlushWaiter(actor, waiter);
+            return version;
         }
         try {
             return future.get(timeout.toMillis(), TimeUnit.MILLISECONDS);
@@ -1489,6 +1504,17 @@ public final class OpenMeshNode implements AutoCloseable {
         if (reservation.send()) {
             actorExecutor.execute(() -> sendSync(cell, true, reservation.snapshotId()));
         }
+        // Same window as the local path: complete immediately when the reserved snapshot was
+        // acknowledged before the waiter existed.
+        if (flushIsDurable(cell, version)) {
+            removeFlushWaiter(flush.actor(), waiter);
+            send(from, new WireMessage.FlushReply(flush.requestId(), true, version, ""));
+        }
+    }
+
+    private static boolean flushIsDurable(ActorCell cell, long version) {
+        return cell.replicaSynced() && cell.lastAckedVersion() >= version
+                && !cell.hasUnsyncedMailbox();
     }
 
     private void completeReply(long requestId, String from, WireMessage reply) {
