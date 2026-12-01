@@ -2025,6 +2025,10 @@ public final class OpenMeshNode implements AutoCloseable {
             if (bytes < 64) {
                 throw new IllegalArgumentException("stateCapacity must be at least 64");
             }
+            if (bytes >= org.openmesh.vm.transport.Codec.MAX_BYTES - 8_192) {
+                throw new IllegalArgumentException(
+                        "stateCapacity must leave room for the wire frame overhead");
+            }
             this.stateCapacity = bytes;
             return this;
         }
@@ -2155,6 +2159,11 @@ public final class OpenMeshNode implements AutoCloseable {
                     >= org.openmesh.vm.transport.Codec.MAX_BYTES) {
                 throw new IllegalArgumentException(
                         "mailbox byte/count limits leave no room for the wire frame");
+            }
+            if (stateCapacity + (long) maxMailboxBytes + 8_192
+                    >= org.openmesh.vm.transport.Codec.MAX_BYTES) {
+                throw new IllegalArgumentException(
+                        "state and mailbox budgets leave no room for the wire frame");
             }
             return new OpenMeshNode(this);
         }
