@@ -439,17 +439,14 @@ final class ActorCell {
 
     /**
      * Puts a drained mailbox snapshot back in front of anything that arrived during the freeze.
-     * Used when a move fails after {@link #freezeAndDrain()}.
+     * Used when a move fails after {@link #freezeAndDrain()}. A failed move may have already
+     * closed the cell while its last push was outstanding, so this also reopens it: the caller
+     * holds the move-context lock and is the only writer.
      */
     void restoreMailbox(List<Message> messages) {
-        if (messages.isEmpty()) {
-            return;
-        }
         boolean schedule;
         synchronized (mailboxLock) {
-            if (closed) {
-                return;
-            }
+            closed = false;
             List<Message> late = new ArrayList<>(mailbox);
             mailbox.clear();
             mailboxBytes = 0;

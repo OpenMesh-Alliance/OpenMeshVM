@@ -123,6 +123,7 @@ public final class OpenMeshNode implements AutoCloseable {
     private final Set<String> resyncPending = ConcurrentHashMap.newKeySet();
     private final Map<String, Long> lastEventResyncNanos = new ConcurrentHashMap<>();
     private final Map<String, Long> lastRestartReconcileNanos = new ConcurrentHashMap<>();
+    private final Set<String> restartPending = ConcurrentHashMap.newKeySet();
     private final Map<String, Long> left = new ConcurrentHashMap<>();
     private final Set<String> directorySyncing = ConcurrentHashMap.newKeySet();
     private final Map<String, Long> directorySyncGeneration = new ConcurrentHashMap<>();
@@ -260,7 +261,8 @@ public final class OpenMeshNode implements AutoCloseable {
     private static boolean debugDue(AtomicLong lastLogNanos) {
         long now = System.nanoTime();
         long previous = lastLogNanos.get();
-        return now - previous > 1_000_000_000L && lastLogNanos.compareAndSet(previous, now);
+        return (previous == 0 || now - previous > 1_000_000_000L)
+                && lastLogNanos.compareAndSet(previous, now);
     }
 
     /**
@@ -685,11 +687,15 @@ public final class OpenMeshNode implements AutoCloseable {
                 return;
             }
             cancel(context.timeout);
+            List<Message> restore = new ArrayList<>(snapshot.mailbox());
             PendingPush pending = pendingPushes.get(actor);
             if (pending != null && pending.context == context) {
                 pendingPushes.remove(actor, pending);
+                // These were drained from the mailbox for the last push; if it was not
+                // acknowledged they exist only here and must not be dropped.
+                restore.addAll(pending.messages);
             }
-            context.cell.restoreMailbox(snapshot.mailbox());
+            context.cell.restoreMailbox(restore);
             context.cell.unfreezeAndSchedule();
             context.done.completeExceptionally(new IllegalStateException(reason));
         }
@@ -1142,7 +1148,8 @@ public final class OpenMeshNode implements AutoCloseable {
                         ignored -> new java.util.concurrent.atomic.AtomicLong());
         long now = System.nanoTime();
         long previous = lastLog.get();
-        if (now - previous >= 1_000_000_000L && lastLog.compareAndSet(previous, now)) {
+        if ((previous == 0 || now - previous >= 1_000_000_000L)
+                && lastLog.compareAndSet(previous, now)) {
             LOG.log(System.Logger.Level.WARNING,
                     "[" + selfId + "] inbound queue for " + peer + " is full; dropped "
                             + dropped.getAndSet(0) + " frame(s) since the last record, latest "
@@ -1272,6 +1279,11 @@ public final class OpenMeshNode implements AutoCloseable {
 
     private void onHeartbeat(WireMessage.Heartbeat heartbeat) {
         String peer = heartbeat.nodeId();
+        if (!dead.contains(peer) && restartPending.contains(peer)
+                && claimRestartReconcile(peer)) {
+            restartPending.remove(peer);
+            reconcileRestart(peer);
+        }
         if (dead.contains(peer)) {
             Long previous = lastIncarnation.get(peer);
             // Equal incarnation is a resuming live node (e.g. GC pause/partition); a higher
@@ -1294,6 +1306,7 @@ public final class OpenMeshNode implements AutoCloseable {
                 lastIncarnation.put(peer, heartbeat.incarnation());
                 contacted.add(peer);
                 resyncPending.remove(peer);
+                restartPending.remove(peer);
                 LOG.log(System.Logger.Level.INFO,
                         "[" + selfId + "] node " + peer + " rejoined with incarnation "
                                 + heartbeat.incarnation());
@@ -1323,6 +1336,10 @@ public final class OpenMeshNode implements AutoCloseable {
                         "[" + selfId + "] node " + peer + " restarted with incarnation "
                                 + heartbeat.incarnation());
                 reconcileRestart(peer);
+            } else {
+                // Keep the most recent bump pending: the next heartbeat after the rate window
+                // reconciles, so a genuine second restart is delayed, never ignored.
+                restartPending.add(peer);
             }
             return;
         }

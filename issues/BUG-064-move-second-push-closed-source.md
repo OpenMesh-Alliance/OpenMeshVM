@@ -23,3 +23,8 @@ The source stays open until a push acknowledgement proves the mailbox is empty. 
 Tests: `FailedMoveAfterPushAckTest.aFailedSecondPushLeavesTheSourceActorProcessing`, `FailedMoveMailboxTest`.
 
 Verification: `.\mvnw.cmd test`.
+
+## Round-5 hardening (2026-12-01)
+
+The source cell is also reopened by `restoreMailbox` if a push had already closed it, and `failMove` restores the messages held by the cancelled pending push, so every accepted message survives a failed move even on the close/drain race path.
+

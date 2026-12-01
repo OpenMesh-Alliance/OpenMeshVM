@@ -22,3 +22,8 @@ created: 2026-12-01
 Test: `QueryCopyBudgetTest.aQueryStormDoesNotCopyStateForRepliesThatCannotBeQueued`.
 
 Verification: `.\mvnw.cmd test`.
+
+## Round-5 hardening (2026-12-01)
+
+The capacity guard counts the in-flight control frame separately from data, so a large state sync does not reject otherwise admissible query replies.
+

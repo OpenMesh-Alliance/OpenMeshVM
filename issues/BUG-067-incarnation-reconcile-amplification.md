@@ -22,3 +22,8 @@ Any higher heartbeat incarnation was treated as a restart and ran the full promo
 Test: `IncarnationRateTest.repeatedIncarnationBumpsDoNotResnapshotEveryHeartbeat` (five bumps, at most two syncs including the normal retry); `FastRestartTest` stays green.
 
 Verification: `.\mvnw.cmd test`.
+
+## Round-5 hardening (2026-12-01)
+
+A rate-limited restart reconciliation is kept in `restartPending` and retried on a later heartbeat instead of being ignored; a dead/rejoin path clears it. Control capacity counts only the control frame currently being written, not a large data frame.
+

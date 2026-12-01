@@ -668,6 +668,8 @@ public final class TcpTransport implements Transport {
         private long controlBytes;
         /** Bytes of the single frame currently being written; still retained until it returns. */
         private long writingBytes;
+        /** Portion of {@code writingBytes} that is a control frame. */
+        private long writingControlBytes;
 
         private OutboundQueue(String peerId) {            this.peerId = peerId;
             this.worker = Thread.ofPlatform()
@@ -679,7 +681,7 @@ public final class TcpTransport implements Transport {
         private boolean hasControlCapacity(long bytes) {
             synchronized (this) {
                 return control.size() < MAX_CONTROL_FRAMES
-                        && controlBytes + writingBytes + bytes <= MAX_CONTROL_BYTES;
+                        && controlBytes + writingControlBytes + bytes <= MAX_CONTROL_BYTES;
             }
         }
 
@@ -761,6 +763,7 @@ public final class TcpTransport implements Transport {
                 synchronized (this) {
                     if (frame.kind == OutboundClass.CONTROL) {
                         controlBytes -= frame.bytes;
+                        writingControlBytes += frame.bytes;
                         controlBurst++;
                     } else if (frame.kind == OutboundClass.DATA) {
                         dataBytes -= frame.bytes;
@@ -804,6 +807,9 @@ public final class TcpTransport implements Transport {
                 } finally {
                     synchronized (this) {
                         writingBytes -= frame.bytes;
+                        if (frame.kind == OutboundClass.CONTROL) {
+                            writingControlBytes -= frame.bytes;
+                        }
                         inFlight--;
                         notifyAll();
                     }
