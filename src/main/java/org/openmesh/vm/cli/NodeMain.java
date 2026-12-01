@@ -48,17 +48,21 @@ public final class NodeMain {
             node.close();
             stopped.countDown();
         }, "openmesh-shutdown"));
+        boolean stoppedByCommand = false;
         try (BufferedReader reader = new BufferedReader(
                 new InputStreamReader(System.in, StandardCharsets.UTF_8))) {
             String line;
             while ((line = reader.readLine()) != null) {
                 if (!handle(node, line.trim())) {
+                    stoppedByCommand = true;
                     break;
                 }
             }
             // A service manager often starts the node with stdin at /dev/null. Do not treat EOF
             // as STOP; keep serving until the process is signalled or STOP is read.
-            stopped.await();
+            if (!stoppedByCommand) {
+                stopped.await();
+            }
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         } finally {
