@@ -4,6 +4,7 @@ import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
@@ -28,6 +29,8 @@ public final class SocketServer implements AutoCloseable {
     private final ServerSocket listener;
     private final List<Acceptor> acceptors = new ArrayList<>();
     private final List<Thread> acceptorThreads = new ArrayList<>();
+    private final Object stopLock = new Object();
+    private volatile DrainResult lastResult;
 
     private SocketServer(SocketServerConfig config, ConnectionHandler handler,
                          Transport transport, ServerSocket listener) {
@@ -194,17 +197,49 @@ public final class SocketServer implements AutoCloseable {
 
     // --- shutdown ----------------------------------------------------------
 
+    /**
+     * Closes the listener, drains active connections until the deadline, cuts the rest, and joins
+     * the handler threads before returning.
+     *
+     * <p>Quiescent by contract: after this returns, no handler thread runs and no connection is
+     * usable. Idempotent.</p>
+     */
+    public DrainResult stop(Duration grace) {
+        synchronized (stopLock) {
+            DrainResult previous = lastResult;
+            if (previous != null) {
+                return previous;
+            }
+            status.set(ServerStatus.STOPPING);
+            for (Acceptor acceptor : acceptors) {
+                acceptor.stop();
+            }
+            transport.close(listener);
+            for (Thread thread : acceptorThreads) {
+                joinQuietly(thread, 200);
+            }
+            config.events().draining(registry.activeCount());
+            long graceNanos = grace == null ? 0 : Math.max(0, grace.toNanos());
+            boolean finished = registry.awaitEmpty(System.nanoTime() + graceNanos);
+            int cut = finished ? 0 : registry.closeAll(CloseReason.DRAIN_TIMEOUT);
+            int stuck = 0;
+            for (Thread thread : List.copyOf(connectionThreads)) {
+                joinQuietly(thread, 100);
+                if (thread.isAlive()) {
+                    stuck++;
+                }
+            }
+            DrainResult result = new DrainResult(finished, cut, stuck);
+            lastResult = result;
+            status.set(ServerStatus.STOPPED);
+            config.events().drained(finished, cut, stuck);
+            return result;
+        }
+    }
+
     @Override
     public void close() {
-        status.set(ServerStatus.STOPPED);
-        for (Acceptor acceptor : acceptors) {
-            acceptor.stop();
-        }
-        transport.close(listener);
-        for (Thread thread : acceptorThreads) {
-            joinQuietly(thread, 200);
-        }
-        registry.closeAll(CloseReason.CLOSED_BY_APP);
+        stop(Duration.ZERO);
     }
 
     private static void joinQuietly(Thread thread, long millis) {
