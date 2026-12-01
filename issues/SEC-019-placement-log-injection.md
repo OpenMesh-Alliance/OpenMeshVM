@@ -3,7 +3,7 @@ id: SEC-019
 title: "Sanitize placement and state-sync metadata before logging it"
 category: bug
 severity: medium
-status: open
+status: fixed
 labels: [security, logging, placement]
 files:
   - "src/main/java/org/openmesh/vm/runtime/OpenMeshNode.java:1196"
@@ -36,9 +36,13 @@ Raw attacker strings and full records reach the log.
 
 ## Acceptance Criteria
 
-- [ ] Placement `nodeId` and sync `ownerNode` are bounded and sanitized in every log line.
-- [ ] Handler failures never serialize the full frame.
-- [ ] A regression sends a 1 MiB id with a newline and asserts bounded single-line records.
-- [ ] The project's build and test suite pass.
+- [x] Placement `nodeId` and sync `ownerNode` are bounded and sanitized in every log line.
+- [x] Handler failures never serialize the full frame.
+- [x] A regression sends a 1 MiB id with a newline and asserts bounded single-line records.
+- [x] The project's build and test suite pass.
 
 ## Fix
+
+Placement `nodeId` and state-sync `ownerNode` are rendered through `TcpTransport.displayId` (64 characters, line-breaking characters replaced) before logging, and handler failures log the message class instead of the full record. `PlacementLogInjectionTest` sends a 1,000,000-character id containing a newline in both a `PLACEMENT` and a `STATE_SYNC` and asserts every record is single-line and shorter than 512 characters.
+
+Verification: `.\mvnw.cmd test`.

@@ -942,7 +942,7 @@ public final class OpenMeshNode implements AutoCloseable {
                 onPlacement(placement);
             } catch (RuntimeException e) {
                 LOG.log(System.Logger.Level.ERROR,
-                        "[" + selfId + "] failed to handle " + message + ": " + e, e);
+                        "[" + selfId + "] failed to handle " + message.getClass().getSimpleName() + ": " + e, e);
             }
             return;
         }
@@ -1087,7 +1087,7 @@ public final class OpenMeshNode implements AutoCloseable {
                         "ignoring unknown wire type " + unknown.type());
             }
         } catch (RuntimeException e) {
-            LOG.log(System.Logger.Level.ERROR, "[" + selfId + "] failed to handle " + message + ": " + e, e);
+            LOG.log(System.Logger.Level.ERROR, "[" + selfId + "] failed to handle " + message.getClass().getSimpleName() + ": " + e, e);
         }
     }
 
@@ -1219,7 +1219,7 @@ public final class OpenMeshNode implements AutoCloseable {
         if (!isMember(placement.nodeId())) {
             LOG.log(System.Logger.Level.WARNING,
                     "[" + selfId + "] rejecting placement for " + placement.actor()
-                            + " to unknown node " + placement.nodeId());
+                            + " to unknown node " + TcpTransport.displayId(placement.nodeId()));
             return;
         }
         if (directory.get(placement.actor()).isEmpty()
@@ -1284,7 +1284,7 @@ public final class OpenMeshNode implements AutoCloseable {
         if (!sync.ownerNode().equals(from)) {
             LOG.log(System.Logger.Level.WARNING,
                     "[" + selfId + "] rejecting replica sync for " + sync.actor()
-                            + " from " + from + " claiming owner " + sync.ownerNode());
+                            + " from " + from + " claiming owner " + TcpTransport.displayId(sync.ownerNode()));
             return;
         }
         if (sync.ownerNode().equals(selfId)) {
@@ -1377,7 +1377,7 @@ public final class OpenMeshNode implements AutoCloseable {
             }
         } else if (effective != null) {
             LOG.log(System.Logger.Level.WARNING,
-                    "[" + selfId + "] discarding sync for " + sync.actor() + " from " + sync.ownerNode()
+                    "[" + selfId + "] discarding sync for " + sync.actor() + " from " + TcpTransport.displayId(sync.ownerNode())
                             + " epoch " + sync.epoch() + "; current owner is "
                             + effective.nodeId() + " epoch " + effective.epoch());
         }
