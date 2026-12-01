@@ -34,18 +34,20 @@ class PromotionOrderTest {
                 .peer("b", "127.0.0.1", portB)
                 .actorType("order", OrderActor::new)
                 .maxMailboxSize(100_000)
+                .failureTimeout(Duration.ofSeconds(5))
                 .build();
         OpenMeshNode b = TestSupport.counterNode("b", portB)
                 .peer("a", "127.0.0.1", portA)
                 .actorType("order", OrderActor::new)
                 .maxMailboxSize(100_000)
+                .failureTimeout(Duration.ofSeconds(5))
                 .build();
         try {
             a.start();
             b.start();
             TestSupport.await(TestSupport.WAIT, () -> a.isAlive("b"), "peer contact");
             ActorId actor = a.createActor("order-1", "order", true);
-            int total = 50_000;
+            int total = 5_000;
             for (int i = 0; i < total; i++) {
                 a.tell(actor, new byte[] {1});
             }

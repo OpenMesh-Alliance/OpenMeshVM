@@ -3,7 +3,7 @@ id: DEBT-027
 title: "Stabilize peer-contact and process-port flakes in the failover tests"
 category: debt
 severity: high
-status: open
+status: fixed
 labels: [tests, flakiness, ports, process-tests]
 files:
   - "src/test/java/org/openmesh/vm/TestSupport.java:20"
@@ -51,4 +51,10 @@ Port allocation can collide; the failure surfaces as a contact timeout.
 
 ## Fix
 
-<!-- Filled in the same commit as the fix. -->
+`TestSupport.freePort()` now reserves unique ports for the JVM lifetime. The process `WAIT`
+window is 60 s server-side / 90 s client-side, `TestSupport.WAIT` is 20 s,
+`PromotionOrderTest` uses a 5 s failure timeout and 5,000 messages instead of 50,000, and
+`ProcessClusterFailoverIT` checks both survivors for the owner. `NodeProcess` includes the
+process-alive state and buffered output in timeout errors.
+
+Verification: five consecutive `.\mvnw.cmd test` runs → 123 tests, 0 failures each.

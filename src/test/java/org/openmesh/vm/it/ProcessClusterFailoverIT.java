@@ -81,12 +81,15 @@ class ProcessClusterFailoverIT {
         long deadline = System.nanoTime() + WAIT.toNanos();
         String last = "";
         while (System.nanoTime() < deadline) {
-            String where = b.command("WHERE " + actor);
-            last = where;
-            if (where.startsWith("WHERE ")) {
-                String owner = where.split("\\s+")[2];
-                if (owner.equals("b") || owner.equals("c")) {
-                    return owner;
+            String whereB = b.command("WHERE " + actor);
+            String whereC = c.command("WHERE " + actor);
+            last = whereB + " / " + whereC;
+            for (String where : List.of(whereB, whereC)) {
+                if (where.startsWith("WHERE ")) {
+                    String owner = where.split("\\s+")[2];
+                    if (owner.equals("b") || owner.equals("c")) {
+                        return owner;
+                    }
                 }
             }
             sleepPoll();

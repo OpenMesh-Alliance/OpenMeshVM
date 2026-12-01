@@ -12,16 +12,24 @@ import org.openmesh.vm.runtime.StateSnapshot;
 /** Shared helpers for tests. Integration tests may sleep; unit tests may not. */
 public final class TestSupport {
 
-    public static final Duration WAIT = Duration.ofSeconds(10);
+    public static final Duration WAIT = Duration.ofSeconds(20);
 
     private TestSupport() {
     }
 
+    private static final java.util.Set<Integer> RESERVED_PORTS =
+            java.util.concurrent.ConcurrentHashMap.newKeySet();
+
     public static int freePort() {
-        try (ServerSocket socket = new ServerSocket(0)) {
-            return socket.getLocalPort();
-        } catch (IOException e) {
-            throw new IllegalStateException("cannot allocate a free port", e);
+        while (true) {
+            try (ServerSocket socket = new ServerSocket(0)) {
+                int port = socket.getLocalPort();
+                if (RESERVED_PORTS.add(port)) {
+                    return port;
+                }
+            } catch (IOException e) {
+                throw new IllegalStateException("cannot allocate a free port", e);
+            }
         }
     }
 

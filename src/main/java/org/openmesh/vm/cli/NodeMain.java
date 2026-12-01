@@ -118,7 +118,7 @@ public final class NodeMain {
                 case "STATUS" -> reply(formatHealth(node.health()));
                 case "WAIT" -> {
                     String peer = parts[1];
-                    long deadline = System.nanoTime() + 15_000_000_000L;
+                    long deadline = System.nanoTime() + 60_000_000_000L;
                     while (!node.isAlive(peer) && System.nanoTime() < deadline) {
                         Thread.sleep(20);
                     }

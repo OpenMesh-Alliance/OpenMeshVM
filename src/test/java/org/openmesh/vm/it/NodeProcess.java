@@ -19,7 +19,7 @@ import java.util.concurrent.TimeUnit;
 /** A real NodeMain JVM driven through stdin/stdout, for process-level tests. */
 final class NodeProcess implements AutoCloseable {
 
-    static final Duration WAIT = Duration.ofSeconds(20);
+    static final Duration WAIT = Duration.ofSeconds(90);
 
     private final String id;
     private final Process process;
@@ -131,7 +131,8 @@ final class NodeProcess implements AutoCloseable {
                 return line;
             }
         }
-        throw new IllegalStateException("timed out waiting for output from node " + id);
+        throw new IllegalStateException("timed out waiting for output from node " + id
+                + " (alive=" + process.isAlive() + ", buffered=" + lines + ")");
     }
 
     String id() {
