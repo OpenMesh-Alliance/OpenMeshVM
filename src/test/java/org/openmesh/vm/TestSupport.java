@@ -34,6 +34,11 @@ public final class TestSupport {
                 .callTimeout(Duration.ofSeconds(5));
     }
 
+    public static void awaitContact(OpenMeshNode node, String peer) {
+        await(WAIT, () -> node.isAlive(peer),
+                "peer " + peer + " to contact " + node.nodeId());
+    }
+
     public static void awaitValue(OpenMeshNode node, ActorId actor, long expected) {
         awaitValue(node, actor, expected, WAIT);
     }

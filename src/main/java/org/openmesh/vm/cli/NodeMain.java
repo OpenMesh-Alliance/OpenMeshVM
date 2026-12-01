@@ -94,6 +94,17 @@ public final class NodeMain {
                     reply("WHERE " + actor + " " + where);
                 }
                 case "STATUS" -> reply(formatHealth(node.health()));
+                case "WAIT" -> {
+                    String peer = parts[1];
+                    long deadline = System.nanoTime() + 5_000_000_000L;
+                    while (!node.isAlive(peer) && System.nanoTime() < deadline) {
+                        Thread.sleep(20);
+                    }
+                    if (!node.isAlive(peer)) {
+                        throw new IllegalStateException("peer did not contact us: " + peer);
+                    }
+                    reply("OK wait " + peer);
+                }
                 case "SLEEP" -> Thread.sleep(Long.parseLong(parts[1]));
                 case "STOP", "QUIT" -> {
                     return false;

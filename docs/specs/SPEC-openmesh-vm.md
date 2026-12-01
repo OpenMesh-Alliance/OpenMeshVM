@@ -10,7 +10,7 @@ OpenMeshVM is a Java runtime for distributed actors. It must make three things t
 
 1. An actor's mutable state lives in **off-heap memory** owned by the runtime, never in a Java object graph. State is a contiguous byte region with an explicit layout; it can be exported as `byte[]` and imported losslessly.
 2. Actors are **location transparent**. A caller addresses an actor by id; the runtime routes the message to whichever node currently owns it.
-3. An actor can be **moved** to another node, and a **durable** actor survives the abrupt death of its owner node by being promoted on a replica node, with the last acknowledged replicated state.
+3. An actor can be **moved** to another node, and **every** actor survives the abrupt death of its owner node by being promoted on a replica node, with the last acknowledged replicated state. Actors from a dead node are spread over the surviving nodes.
 
 The first user is the author. The product target is a platform third parties build on, so the public API and wire format must be documented, versioned, and free of accidental heap-state leaks.
 
@@ -24,6 +24,8 @@ The first user is the author. The product target is a platform third parties bui
 - Cross-language actors.
 - Rebalancing beyond an explicit `move` command.
 - Automatic replica re-placement when nodes join.
+- More than one replica per actor; a replicated outbox for outgoing tells.
+- Surviving the simultaneous loss of an actor's owner and its replica holder.
 
 ## 2. Semantics
 
@@ -44,16 +46,19 @@ The first user is the author. The product target is a platform third parties bui
 
 ### 2.3 Durability and replication
 
-- Durability is **opt-in per actor** at creation time.
-- A durable actor gets one replica on another live node, chosen deterministically by rendezvous hashing over the actor id.
+- **Every actor is replicated.** The `durable`/`volatile` flag is retained in the API for source compatibility but no longer opts out; both values create a replicated actor.
+- An actor gets one replica on another live node, chosen deterministically by rendezvous hashing over the actor id. "Live" means a heartbeat has been received; a configured-but-uncontacted peer is not selected. The first contact assigns missing replicas.
 - Replication is **asynchronous** and coalesced:
   - Continuous replication is **state-only**: after processing, the owner marks the actor dirty; a tick (default 50 ms) sends `(version, state bytes)` without copying the mailbox.
   - The **mailbox** is shipped in full on the initial sync, on `flush`, and on migration. It is not re-sent every tick, so a draining backlog does not amplify replication.
   - The replica stores state when its version is newer; a snapshot from a different owner/epoch replaces the old replica even at the same version. It replies `STATE_ACK(version)`.
   - A sync carries the owner, epoch, durability, and type, so a replica can repair a missed placement broadcast.
-- `flush(actorId)` sends state **plus the current mailbox** and completes when the replica acknowledges that snapshot. It is the only state+mailbox durability barrier.
-- On owner death the replica promotes with the last acknowledged state and mailbox. Messages enqueued after the last flush are not covered by that barrier and may be lost; they are never replayed on top of a newer state.
+- `flush(actorId)` sends state **plus the current mailbox** and completes when the replica acknowledges that snapshot. It is the only state+mailbox durability barrier. If the actor has no replica, `flush` throws `IllegalStateException`; it never reports success without a copy.
+- On owner death the replica promotes with the last acknowledged state and mailbox, using `max(directory epoch, replica epoch) + 1` so the new placement dominates a stale one. Messages enqueued after the last flush are not covered by that barrier and may be lost; they are never replayed on top of a newer state.
+- After promotion, the new owner immediately chooses a new replica. A surviving actor whose replica died also chooses a replacement. This returns the cluster to one replica per actor after a single failure.
+- An actor survives a failure **iff at least one node holding a copy (owner cell or replica) survives**. With one replica, losing the owner and the replica holder together is fatal even if another node lives. If no node survives, the state is gone.
 - Durability is **best effort**. State and mailbox changes after the last acknowledged `flush` can be lost. This is a deliberate v0 trade-off.
+- Replica snapshots are held as `byte[]` on the heap; actor state remains off-heap.
 
 ### 2.4 Migration
 
@@ -72,19 +77,22 @@ The first user is the author. The product target is a platform third parties bui
   - The receiver deduplicates best effort by `(sender, messageId)`. Duplicates are allowed by the contract.
 - Continuous replication is state-only. The mailbox reaches a replica on the initial sync, on `flush`, and on migration. A message acknowledged by an owner that dies before the next `flush` can be lost. `flush` sends state plus the current mailbox but does not drain or process pending messages.
 - Local `tell` enqueues directly. If the owner cell is closing during a move, the message is kept pending and retried against the new owner instead of being dropped.
+- When a node dies, placements that point at it and have no local replica are kept for a grace period (`failureTimeout`) so tells arriving in the gap become pending instead of being dropped as "unknown actor". They are removed after the grace if no new owner appears.
 - Messages sent to an unknown actor are dropped after resolution fails; callers can use `query`/`flush` to observe state.
+- Outgoing tells are not replicated. If an actor sends a tell and its node dies before delivery, that tell is lost even though the actor's state survives. This is an accepted v0 limitation (no outbox).
 
 ### 2.6 Failure detection
 
 - Nodes exchange heartbeats every 200 ms (configurable).
 - A peer that has not been heard from for `failureTimeout` (default 1500 ms) is marked dead once.
-- On death, every locally held replica whose owner is the dead node is promoted.
-- v0 has no quorum: a partitioned but alive owner can continue writing, and promotion can create two owners. This is documented, not solved.
+- On death, every locally held replica whose owner is the dead node is promoted, and every local actor whose replica was the dead node gets a replacement. Promotion and repair run off the heartbeat thread.
+- v0 has no quorum: a partitioned but alive owner can continue writing, and promotion can create two owners. This is documented, not solved. A promoted cell that loses the directory race is not fenced in v0.
 - A node that is stopped gracefully announces `LEAVE`; peers treat it as dead immediately.
 
 ### 2.7 Cluster membership
 
 - Static membership for v0: every node is started with its own id/port and the full peer list.
+- A configured peer is not reported alive and is not selected as a replica until a heartbeat has been received. The first contact also assigns replicas to actors that were created while no peer was reachable.
 - Node ids are stable strings. Ports may be ephemeral (useful for tests), but peers need the real port, so process-level tests pick free ports up front.
 - Placement directory is replicated by broadcast; conflicts are resolved by `(epoch, nodeId)` with the higher epoch winning.
 - On first contact a node bootstraps the peer from a directory snapshot in paced chunks. It defers while the outbound queue is under pressure instead of dropping placements beyond the queue bound.
@@ -175,13 +183,14 @@ Node:    java -cp target/classes org.openmesh.vm.cli.NodeMain --id a --port 7001
 Node CLI (stdin, one command per line; stdout, ASCII lines):
 
 ```
-CREATE <actorId> durable|volatile
+CREATE <actorId> durable|volatile     (both create a replicated actor; flag kept for compatibility)
 TELL <actorId> <long>
 STATE <actorId>
 MOVE <actorId> <nodeId>
-FLUSH <actorId>
+FLUSH <actorId>                        (ERR if the actor has no replica yet)
 WHERE <actorId>
 STATUS
+WAIT <peerId>                          (block until the peer's first heartbeat, max 5 s)
 SLEEP <millis>
 STOP | QUIT
 ```
@@ -196,7 +205,8 @@ OpenMeshVM/                 (repository root)
 ├── pom.xml, mvnw, mvnw.cmd, .mvn/
 ├── docs/
 │   ├── intent/openmesh-vm.md
-│   └── specs/SPEC-openmesh-vm.md
+│   ├── specs/SPEC-openmesh-vm.md
+│   └── superpowers/specs/2026-11-30-distributed-actor-failover-design.md
 ├── tasks/plan.md, tasks/todo.md
 ├── issues/                 production-readiness findings
 ├── .github/workflows/ci.yml
@@ -248,8 +258,11 @@ Conventions:
   - two nodes, route across nodes;
   - explicit migration preserves state byte-for-byte and continues processing;
   - flush + abrupt stop of owner → replica promotes, state equals flushed state, pending mailbox processed;
-  - durable actor without replica → after owner death, actor does not exist.
-- Process-level test (`ProcessFailoverIT`): spawn two JVMs from `target/classes`, create durable actor on A, tell, flush, `destroyForcibly()` A (Windows equivalent of `kill -9`), wait for B to promote, assert state and continued processing on B. Also assert migration across processes.
+  - three nodes, every actor (including the old `volatile` form) is replicated, the owner is killed, all actors continue on the survivors, are spread over them, and get replacement replicas;
+  - a second single-node failure after re-replication still preserves the actors;
+  - owner and replica both gone → the actor is removed after the grace period and not resurrected;
+  - an uncontacted configured peer is not alive and is not selected as a replica.
+- Process-level test (`ProcessFailoverIT`): spawn two JVMs from `target/classes`, create an actor on A, tell, flush, `destroyForcibly()` A (Windows equivalent of `kill -9`), wait for B to promote, assert state and continued processing on B. Also assert migration across processes.
 - Every test names the behavior it protects. No test depends on wall-clock ordering beyond explicit polling with a deadline.
 
 ### Acceptance matrix
@@ -261,9 +274,14 @@ Conventions:
 | A3 | Messages route between two nodes | `ClusterRoutingTest` |
 | A4 | Migration preserves state byte-for-byte | `MigrationTest` |
 | A5 | Failover promotes replica with last flushed state | `FailoverTest` |
-| A6 | No replica means state is lost | `FailoverTest.actorWithoutReplicaIsGoneAfterNodeDeath` |
+| A6 | Owner and replica both gone means the actor is gone | `NoSurvivingCopyTest` |
 | A7 | Real `kill -9` of a JVM triggers promotion | `ProcessFailoverIT` |
 | A8 | Node CLI drives all of the above | `ProcessFailoverIT` |
+| A9 | Every actor has one replica on another live node | `DistributedFailoverTest` |
+| A10 | Killing a node promotes all its actors on the survivors, with the last flushed state | `DistributedFailoverTest` |
+| A11 | Replacement replicas make a second single-node failure survivable | `DistributedFailoverTest.secondNodeDeathSurvivesAfterReReplication` |
+| A12 | An actor with no surviving copy is gone and not resurrected | `NoSurvivingCopyTest` |
+| A13 | An uncontacted peer is not alive or selected as a replica | `StartupLivenessTest` |
 
 ## 9. Boundaries
 
@@ -277,17 +295,22 @@ v0 is done when `.\mvnw.cmd test` is green and the following are demonstrated wi
 
 1. Two nodes exchange messages over TCP.
 2. An actor moves A → B; `STATE` before and after is identical, and further messages update it on B.
-3. A durable actor on A is flushed, A is killed with `destroyForcibly()`, and B serves the actor with the flushed value, then accepts new messages.
-4. A durable actor with no peer is gone after its node is killed.
+3. An actor on A is flushed, A is killed with `destroyForcibly()`, and B serves the actor with the flushed value, then accepts new messages.
+4. In a three-node cluster, killing A leaves every actor on B or C, spread over both, with its flushed state; the survivors install replacement replicas.
+5. An actor whose owner and replica holder both die is gone, even if a third node survives.
+6. An actor with no peer is gone after its node is killed.
 
 ## 11. Known v0 Limitations
 
 - No quorum: partitions can produce two owners (split brain).
 - Replication lag loses the newest state on failover.
 - Fixed state capacity; no growth or compaction.
-- One replica per actor; no replica rebalancing when nodes join. If the replica node dies, the owner switches to another live node when one exists; otherwise the actor is no longer replicated, that is logged at `WARN`, and `flush` returns the current version instead of waiting for a dead replica.
+- One replica per actor; no replica rebalancing when nodes join. If the replica node dies, the owner switches to another live node when one exists; otherwise the actor is no longer replicated, that is logged at `WARN`, and `flush` throws instead of claiming durability.
+- Losing an actor's owner and its replica holder together loses the actor, even if other nodes survive.
+- Outgoing tells are not replicated; a tell that has not been delivered when its sender's node dies is lost (no outbox).
 - Best-effort dedup; duplicates are possible after failover.
 - Actor behavior classes must be registered on every node before promotion.
+- A promoted cell that loses a directory race is not fenced; the no-quorum split-brain caveat still applies.
 - Move does not transfer in-flight transport messages; they are retried by the sender.
 - A move that times out after the target already installed the actor can leave two copies. There is no rollback protocol in v0.
 - Creating the same actor id concurrently on two nodes is not prevented; the directory converges on one owner but both cells exist.

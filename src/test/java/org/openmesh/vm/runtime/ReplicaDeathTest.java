@@ -2,6 +2,7 @@ package org.openmesh.vm.runtime;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.time.Duration;
@@ -23,6 +24,7 @@ class ReplicaDeathTest {
         try {
             a.start();
             b.start();
+            TestSupport.awaitContact(a, "b");
             ActorId actor = a.createActor("counter-1", CounterActor.TYPE, true);
             a.tell(actor, CounterActor.delta(1));
             TestSupport.awaitValue(a, actor, 1);
@@ -37,7 +39,8 @@ class ReplicaDeathTest {
             assertFalse(a.isReplicated(actor));
 
             long started = System.nanoTime();
-            assertEquals(1, a.flush(actor, Duration.ofSeconds(3)));
+            assertThrows(IllegalStateException.class,
+                    () -> a.flush(actor, Duration.ofSeconds(3)));
             long elapsedMs = Duration.ofNanos(System.nanoTime() - started).toMillis();
             assertTrue(elapsedMs < 500, "flush should fail fast, took " + elapsedMs + " ms");
             assertEquals(1, CounterActor.value(a.queryState(actor).state()));

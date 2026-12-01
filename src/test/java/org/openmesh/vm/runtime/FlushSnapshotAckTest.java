@@ -17,6 +17,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import org.junit.jupiter.api.Test;
+import org.openmesh.vm.TestSupport;
 import org.openmesh.vm.api.Actor;
 import org.openmesh.vm.api.ActorContext;
 import org.openmesh.vm.api.ActorId;
@@ -45,6 +46,7 @@ class FlushSnapshotAckTest {
                     .callTimeout(Duration.ofSeconds(5))
                     .build()) {
                 node.start();
+                TestSupport.awaitContact(node, "b");
                 ActorId actor = node.createActor("slow-1", "slow", true);
                 node.flush(actor, Duration.ofSeconds(2));
 
@@ -86,6 +88,8 @@ class FlushSnapshotAckTest {
                     new BufferedOutputStream(socket.getOutputStream()));
             readFrame(in);
             writeFrame(out, new WireMessage.Hello("b"));
+            // One heartbeat is enough: the node's failure timeout is 5 s and the test is short.
+            writeFrame(out, new WireMessage.Heartbeat("b", 1));
             while (true) {
                 WireMessage message = readFrame(in);
                 if (message instanceof WireMessage.StateSync sync) {

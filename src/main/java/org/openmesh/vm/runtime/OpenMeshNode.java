@@ -81,6 +81,7 @@ public final class OpenMeshNode implements AutoCloseable {
     private final Map<ActorId, List<FlushWaiter>> flushWaiters = new ConcurrentHashMap<>();
     private final Set<String> alive = ConcurrentHashMap.newKeySet();
     private final Set<String> dead = ConcurrentHashMap.newKeySet();
+    private final Map<ActorId, Long> orphanedUntil = new ConcurrentHashMap<>();
     private final Map<String, Long> lastSeen = new ConcurrentHashMap<>();
     private final Map<String, Long> lastIncarnation = new ConcurrentHashMap<>();
     private final Set<String> contacted = ConcurrentHashMap.newKeySet();
@@ -167,11 +168,6 @@ public final class OpenMeshNode implements AutoCloseable {
         transport.setReadProgressHandler(this::onReadProgress);
         transport.start();
         try {
-            long now = System.nanoTime();
-            for (String peer : peerIds) {
-                alive.add(peer);
-                lastSeen.put(peer, now);
-            }
             timer.scheduleAtFixedRate(() -> safeTick("heartbeat", this::heartbeatTick),
                     heartbeatInterval.toMillis(), heartbeatInterval.toMillis(),
                     TimeUnit.MILLISECONDS);
@@ -207,13 +203,19 @@ public final class OpenMeshNode implements AutoCloseable {
     }
 
     /**
-     * Creates an actor on this node. {@code durable} opts into asynchronous replication.
+     * Creates an actor on this node. Every actor is replicated; the {@code durable} parameter is
+     * retained for source compatibility and no longer opts out of replication.
      *
      * @throws IllegalArgumentException if the id is invalid or the type is unknown
      * @throws IllegalStateException if the node is not running or the actor already exists
      */
     public ActorId createActor(String actorId, String type, boolean durable) {
         return createActor(ActorId.of(actorId), type, durable);
+    }
+
+    /** Creates an actor that is replicated to another live node. */
+    public ActorId createActor(String actorId, String type) {
+        return createActor(ActorId.of(actorId), type, true);
     }
 
     /** Creates an actor on this node using an already validated {@link ActorId}. */
@@ -227,28 +229,31 @@ public final class OpenMeshNode implements AutoCloseable {
             throw new IllegalStateException("actor already exists: " + id);
         }
         OffHeapBlock block = allocator.allocate();
-        ActorCell cell = newCell(id, type, selfId, 1, durable, factory, block);
+        ActorCell cell = newCell(id, type, selfId, 1, true, factory, block);
         if (cells.putIfAbsent(id, cell) != null) {
             allocator.free(block);
             throw new IllegalStateException("actor already exists: " + id);
         }
         replicas.remove(id);
         pushSources.remove(id);
-        Placement placement = new Placement(id, selfId, 1, durable, type);
+        Placement placement = new Placement(id, selfId, 1, true, type);
         directory.apply(placement);
         broadcast(placementMessage(placement));
-        if (durable) {
-            String replica = chooseReplica(id);
-            cell.replicaNode(replica);
-            if (replica != null) {
-                sendSync(cell, true);
-            } else {
-                LOG.log(System.Logger.Level.WARNING,
-                        "[" + selfId + "] durable actor " + id
-                                + " has no replica; it is not protected by failover");
-            }
+        String replica = chooseReplica(id);
+        cell.replicaNode(replica);
+        if (replica != null) {
+            sendSync(cell, true);
+        } else {
+            LOG.log(System.Logger.Level.WARNING,
+                    "[" + selfId + "] actor " + id
+                            + " has no replica; it is not protected by failover");
         }
         return id;
+    }
+
+    /** Creates an actor on this node using an already validated {@link ActorId}. */
+    public ActorId createActor(ActorId id, String type) {
+        return createActor(id, type, true);
     }
 
     /**
@@ -291,8 +296,8 @@ public final class OpenMeshNode implements AutoCloseable {
     /**
      * Forces replication and returns the acknowledged version using the default timeout.
      *
-     * <p>For a volatile actor, or a durable actor with no replica, this returns the current
-     * version immediately. That is not a durability guarantee.</p>
+     * <p>Every actor is replicated, but a replica only exists after another node has been
+     * contacted. If there is no replica yet, this throws instead of claiming durability.</p>
      */
     public long flush(ActorId actor) {
         return flush(actor, callTimeout);
@@ -555,10 +560,7 @@ public final class OpenMeshNode implements AutoCloseable {
             return version;
         }
         if (cell.replicaNode() == null) {
-            LOG.log(System.Logger.Level.WARNING,
-                    "[" + selfId + "] flush of durable actor " + actor
-                            + " returned without a replica; this is not a durability guarantee");
-            return version;
+            throw new IllegalStateException("actor has no replica yet: " + actor);
         }
         if (cell.replicaSynced() && cell.lastAckedVersion() >= version
                 && !cell.hasUnsyncedMailbox()) {
@@ -716,7 +718,7 @@ public final class OpenMeshNode implements AutoCloseable {
 
     private void replicatorTick() {
         for (ActorCell cell : cells.values()) {
-            if (cell.durable() && cell.replicaNode() != null
+            if (cell.replicaNode() != null
                     && cell.isDirty()
                     && cell.beginSync()) {
                 actorExecutor.execute(() -> {
@@ -787,6 +789,31 @@ public final class OpenMeshNode implements AutoCloseable {
             if (seen != null && alive.contains(peer) && now - seen > timeout) {
                 markDead(peer);
             }
+        }
+        expireOrphans();
+    }
+
+    /**
+     * Keeps a dead owner's placement visible for a short grace period so tells and queries can
+     * wait for the promotion broadcast instead of being dropped as "unknown actor". If no new
+     * owner appears, the actor is genuinely gone and the entry is removed.
+     */
+    private void expireOrphans() {
+        long now = System.nanoTime();
+        for (Map.Entry<ActorId, Long> entry : orphanedUntil.entrySet()) {
+            if (now < entry.getValue()) {
+                continue;
+            }
+            ActorId actor = entry.getKey();
+            Placement placement = directory.get(actor).orElse(null);
+            if (placement != null && !dead.contains(placement.nodeId())) {
+                orphanedUntil.remove(actor, entry.getValue());
+                continue;
+            }
+            if (placement != null && !replicas.containsKey(actor)) {
+                directory.remove(actor);
+            }
+            orphanedUntil.remove(actor, entry.getValue());
         }
     }
 
@@ -932,6 +959,7 @@ public final class OpenMeshNode implements AutoCloseable {
                         "[" + selfId + "] node " + peer + " rejoined with incarnation "
                                 + heartbeat.incarnation());
                 sendDirectoryTo(peer);
+                scheduleMissingReplicas();
             }
             return;
         }
@@ -941,6 +969,7 @@ public final class OpenMeshNode implements AutoCloseable {
         lastIncarnation.put(peer, heartbeat.incarnation());
         if (firstContact) {
             sendDirectoryTo(peer);
+            scheduleMissingReplicas();
         }
         if (LOG.isLoggable(System.Logger.Level.DEBUG)) {
             LOG.log(System.Logger.Level.DEBUG, "[" + selfId + "] heartbeat from " + peer);
@@ -1007,6 +1036,9 @@ public final class OpenMeshNode implements AutoCloseable {
         Placement effective = directory.get(placement.actor()).orElse(null);
         if (effective == null) {
             return;
+        }
+        if (!dead.contains(effective.nodeId())) {
+            orphanedUntil.remove(placement.actor());
         }
         ReplicaData replica = replicas.get(placement.actor());
         if (replica == null) {
@@ -1228,7 +1260,7 @@ public final class OpenMeshNode implements AutoCloseable {
         ActorCell cell = null;
         try {
             cell = newCell(transfer.actor(), transfer.type(), selfId, transfer.epoch(),
-                    transfer.durable(), factory);
+                    true, factory);
             cell.restoreState(transfer.state());
             cell.restoreVersion(transfer.version());
         } catch (RuntimeException e) {
@@ -1259,13 +1291,12 @@ public final class OpenMeshNode implements AutoCloseable {
         replicas.remove(transfer.actor());
         pushSources.put(transfer.actor(), new PushSource(from, transfer.epoch()));
         Placement placement = new Placement(transfer.actor(), selfId, transfer.epoch(),
-                transfer.durable(), transfer.type());
+                true, transfer.type());
         directory.apply(placement);
+        orphanedUntil.remove(transfer.actor());
         // The source announces the placement after the late mailbox is acknowledged.
-        if (transfer.durable()) {
-            String replica = chooseReplica(transfer.actor());
-            cell.replicaNode(replica);
-        }
+        String replica = chooseReplica(transfer.actor());
+        cell.replicaNode(replica);
         cell.unfreezeAndSchedule();
         if (cell.replicaNode() != null) {
             sendSync(cell, true);
@@ -1415,9 +1446,13 @@ public final class OpenMeshNode implements AutoCloseable {
             return;
         }
         long version = cell.version();
-        if (!cell.durable() || cell.replicaNode() == null
-                || (cell.replicaSynced() && cell.lastAckedVersion() >= version
-                    && !cell.hasUnsyncedMailbox())) {
+        if (cell.replicaNode() == null) {
+            send(from, new WireMessage.FlushReply(flush.requestId(), false, version,
+                    "actor has no replica yet"));
+            return;
+        }
+        if (cell.replicaSynced() && cell.lastAckedVersion() >= version
+                && !cell.hasUnsyncedMailbox()) {
             send(from, new WireMessage.FlushReply(flush.requestId(), true, version, ""));
             return;
         }
@@ -1481,6 +1516,30 @@ public final class OpenMeshNode implements AutoCloseable {
             });
         } catch (RejectedExecutionException e) {
             LOG.log(System.Logger.Level.DEBUG, "repair skipped during shutdown");
+        }
+    }
+
+    private void scheduleMissingReplicas() {
+        try {
+            actorExecutor.execute(this::assignMissingReplicas);
+        } catch (RejectedExecutionException e) {
+            LOG.log(System.Logger.Level.DEBUG, "replica assignment skipped during shutdown");
+        }
+    }
+
+    private void assignMissingReplicas() {
+        for (ActorCell cell : cells.values()) {
+            if (cell.replicaNode() != null || closed) {
+                continue;
+            }
+            String replica = chooseReplica(cell.id());
+            if (replica == null) {
+                continue;
+            }
+            cell.replicaNode(replica);
+            LOG.log(System.Logger.Level.INFO,
+                    "[" + selfId + "] assigned replica " + replica + " to " + cell.id());
+            sendSync(cell, true);
         }
     }
 
@@ -1587,16 +1646,19 @@ public final class OpenMeshNode implements AutoCloseable {
             replicas.remove(data.actor());
             return;
         }
-        ActorCell cell = newCell(data.actor(), data.type(), selfId, data.epoch() + 1,
-                data.durable(), factory);
+        long currentEpoch = directory.get(data.actor())
+                .map(Placement::epoch)
+                .orElse(0L);
+        long nextEpoch = Math.max(data.epoch(), currentEpoch) + 1;
+        ActorCell cell = newCell(data.actor(), data.type(), selfId, nextEpoch, true, factory);
         cell.restoreState(data.state());
         cell.restoreVersion(data.version());
         cells.put(data.actor(), cell);
-        Placement placement = new Placement(data.actor(), selfId, data.epoch() + 1,
-                data.durable(), data.type());
+        Placement placement = new Placement(data.actor(), selfId, nextEpoch, true, data.type());
         directory.apply(placement);
+        orphanedUntil.remove(data.actor());
         broadcast(placementMessage(placement));
-        String replica = data.durable() ? chooseReplica(data.actor()) : null;
+        String replica = chooseReplica(data.actor());
         cell.replicaNode(replica);
         data.mailbox().forEach(cell::offer);
         if (replica != null) {
@@ -1609,9 +1671,13 @@ public final class OpenMeshNode implements AutoCloseable {
     }
 
     private void removePlacementsWithoutReplica(String deadNode) {
+        long grace = failureTimeout.toNanos();
         for (Placement placement : directory.snapshot()) {
             if (placement.nodeId().equals(deadNode) && !replicas.containsKey(placement.actor())) {
-                directory.remove(placement.actor());
+                // The replica holder promotes and broadcasts immediately. Keeping the entry for
+                // a short grace period lets tells that arrive in the gap become pending instead
+                // of being dropped as "unknown actor".
+                orphanedUntil.putIfAbsent(placement.actor(), System.nanoTime() + grace);
             }
         }
     }

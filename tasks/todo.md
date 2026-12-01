@@ -32,3 +32,13 @@ Plan: [plan.md](plan.md) · Spec: [../docs/specs/SPEC-openmesh-vm.md](../docs/sp
 ## Phase 9: Wrap-up
 - [x] 12. README, spec sync, full suite — verify `.\mvnw.cmd test`
 
+## Post-v0: Cluster-wide failover
+- [x] 13. Replicate every actor; old flag is a compatibility no-op — verify `DistributedFailoverTest`
+- [x] 14. No false-alive peers; assign replicas on first contact; `flush` throws while unreplicated — verify `StartupLivenessTest`
+- [x] 15. Promote all replicas from a dead node, spread over survivors, install replacements — verify `DistributedFailoverTest`
+- [x] 16. Dominating promotion epoch + failover grace for orphaned placements — verify `NoSurvivingCopyTest`
+- [x] 17. Second failure after re-replication — verify `DistributedFailoverTest.secondNodeDeathSurvivesAfterReReplication`
+- [x] 18. CLI `WAIT <peer>` for process-test readiness — verify `ProcessFailoverIT`
+- [x] 19. Three-JVM `ProcessClusterFailoverIT`
+- [x] 20. Spec, intent, README, plan/todo sync — verify full suite
+

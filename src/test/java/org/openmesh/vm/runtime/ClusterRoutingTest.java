@@ -19,6 +19,7 @@ class ClusterRoutingTest {
                      .peer("a", "127.0.0.1", portA).build()) {
             a.start();
             b.start();
+            TestSupport.awaitContact(a, "b");
             ActorId actor = a.createActor("counter-1", CounterActor.TYPE, false);
 
             TestSupport.await(TestSupport.WAIT,

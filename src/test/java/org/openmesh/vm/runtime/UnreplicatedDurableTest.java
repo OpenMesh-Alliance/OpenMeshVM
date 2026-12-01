@@ -1,6 +1,7 @@
 package org.openmesh.vm.runtime;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.List;
@@ -49,7 +50,7 @@ class UnreplicatedDurableTest {
                                     && record.getMessage().contains("no replica")),
                     "creation without a replica should warn");
             assertEquals(1, node.health().unreplicatedDurableActors());
-            assertEquals(0, node.flush(actor));
+            assertThrows(IllegalStateException.class, () -> node.flush(actor));
         } finally {
             logger.removeHandler(handler);
             logger.setLevel(previous);
