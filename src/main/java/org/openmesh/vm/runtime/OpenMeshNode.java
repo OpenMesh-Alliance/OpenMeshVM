@@ -1076,7 +1076,21 @@ public final class OpenMeshNode implements AutoCloseable {
         boolean firstContact = contacted.add(peer);
         alive.add(peer);
         lastSeen.put(peer, System.nanoTime());
-        lastIncarnation.put(peer, heartbeat.incarnation());
+        Long previous = lastIncarnation.get(peer);
+        boolean restarted = previous != null && heartbeat.incarnation() > previous;
+        if (previous == null || restarted) {
+            lastIncarnation.put(peer, heartbeat.incarnation());
+        }
+        if (restarted) {
+            // A restart faster than the failure timeout keeps the peer in `alive`. Its memory
+            // is gone, so the state we replicate to it and the actors it owned must be
+            // reconciled even though it never looked dead.
+            LOG.log(System.Logger.Level.INFO,
+                    "[" + selfId + "] node " + peer + " restarted with incarnation "
+                            + heartbeat.incarnation());
+            reconcileRestart(peer);
+            return;
+        }
         if (firstContact) {
             sendDirectoryTo(peer);
             scheduleMissingReplicas();
@@ -1699,6 +1713,47 @@ public final class OpenMeshNode implements AutoCloseable {
             actorExecutor.execute(this::assignMissingReplicas);
         } catch (RejectedExecutionException e) {
             LOG.log(System.Logger.Level.DEBUG, "replica assignment skipped during shutdown");
+        }
+    }
+
+    /**
+     * Repairs the cluster view after a live peer restarted (new incarnation, no death observed).
+     *
+     * <p>The peer lost its directory and every replica it held. Our replicas of its actors are
+     * the only copy left, so promote them; our own durable actors must send it a fresh full
+     * snapshot; and the restarted node needs the current directory.</p>
+     */
+    private void reconcileRestart(String peer) {
+        try {
+            actorExecutor.execute(() -> {
+                try {
+                    promoteReplicas(peer);
+                    removePlacementsWithoutReplica(peer);
+                    resendReplicaSnapshots(peer);
+                    assignMissingReplicas();
+                    // A sync for the previous session may never have finished; start again.
+                    directorySyncing.remove(peer);
+                    sendDirectoryTo(peer);
+                } catch (RuntimeException e) {
+                    LOG.log(System.Logger.Level.WARNING,
+                            "reconciliation after " + peer + " restarted failed: " + e, e);
+                }
+            });
+        } catch (RejectedExecutionException e) {
+            LOG.log(System.Logger.Level.DEBUG, "restart reconciliation skipped during shutdown");
+        }
+    }
+
+    /** A restarted peer lost every replica it held; send each one a fresh full snapshot. */
+    private void resendReplicaSnapshots(String peer) {
+        for (ActorCell cell : cells.values()) {
+            if (peer.equals(cell.replicaNode())) {
+                cell.replicaRestarted();
+                LOG.log(System.Logger.Level.INFO,
+                        "[" + selfId + "] resending replica snapshot for " + cell.id()
+                                + " to restarted node " + peer);
+                sendSync(cell, true);
+            }
         }
     }
 

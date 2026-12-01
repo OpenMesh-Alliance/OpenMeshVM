@@ -171,6 +171,13 @@ final class ActorCell {
         }
     }
 
+    /** The replica node restarted and lost its copy; force a fresh full snapshot. */
+    void replicaRestarted() {
+        replicaSynced = false;
+        lastAckedVersion = 0;
+        lastSyncedMailboxVersion = -1;
+    }
+
     boolean replicaSynced() {
         return replicaSynced;
     }

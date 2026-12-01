@@ -81,6 +81,7 @@ The first user is the author. The product target is a platform third parties bui
 - On death, every locally held replica whose owner is the dead node is promoted.
 - v0 has no quorum: a partitioned but alive owner can continue writing, and promotion can create two owners. This is documented, not solved.
 - A node that is stopped gracefully announces `LEAVE`; peers treat it as dead immediately.
+- A heartbeat with a higher incarnation than the one already recorded means the peer restarted, even if it was never marked dead (a restart faster than `failureTimeout`). The surviving peers then reconcile: replicas of that peer's actors are promoted, durable actors it held a replica for send a fresh full snapshot, and the restarted node receives the current directory.
 
 ### 2.7 Cluster membership
 
