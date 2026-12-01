@@ -76,7 +76,7 @@ public final class OpenMeshNode implements AutoCloseable {
     private final Map<ActorId, ActorCell> cells = new ConcurrentHashMap<>();
     private final Map<ActorId, ReplicaData> replicas = new ConcurrentHashMap<>();
     private final Map<Long, PendingReply> pendingReplies = new ConcurrentHashMap<>();
-    private final Map<String, PendingTell> pendingTells = new ConcurrentHashMap<>();
+    private final Map<TellKey, PendingTell> pendingTells = new ConcurrentHashMap<>();
     private final Map<ActorId, MoveContext> moves = new ConcurrentHashMap<>();
     private final Map<ActorId, PendingPush> pendingPushes = new ConcurrentHashMap<>();
     private final Map<ActorId, PushSource> pushSources = new ConcurrentHashMap<>();
@@ -638,7 +638,7 @@ public final class OpenMeshNode implements AutoCloseable {
 
     private void retryTells() {
         long now = System.nanoTime();
-        for (Map.Entry<String, PendingTell> entry : pendingTells.entrySet()) {
+        for (Map.Entry<TellKey, PendingTell> entry : pendingTells.entrySet()) {
             PendingTell pending = entry.getValue();
             if (now > pending.deadline) {
                 if (pendingTells.remove(entry.getKey(), pending)) {
@@ -1910,8 +1910,8 @@ public final class OpenMeshNode implements AutoCloseable {
                 placement.epoch(), placement.durable(), placement.type());
     }
 
-    private static String tellKey(ActorId actor, long messageId) {
-        return actor.value() + "#" + messageId;
+    private static TellKey tellKey(ActorId actor, long messageId) {
+        return new TellKey(actor, messageId);
     }
 
     private void ensureStarted() {
@@ -1949,6 +1949,9 @@ public final class OpenMeshNode implements AutoCloseable {
 
     private record PendingTell(ActorId actor, Message message, long deadline, long nextAttempt,
                                int attempts) {
+    }
+
+    private record TellKey(ActorId actor, long messageId) {
     }
 
     private record PendingReply(CompletableFuture<WireMessage> future, String expectedNode) {

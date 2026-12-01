@@ -34,6 +34,9 @@ final class ActorCell {
     private static final System.Logger LOG = System.getLogger(ActorCell.class.getName());
     private static final int DEDUP_WINDOW = 256;
 
+    private record MessageKey(String sender, long messageId) {
+    }
+
     record Snapshot(long version, long mailboxVersion, byte[] state, List<Message> mailbox) {
     }
 
@@ -62,7 +65,7 @@ final class ActorCell {
     private final Object mailboxLock = new Object();
     private final Object stateLock = new Object();
     private final ArrayDeque<Message> mailbox = new ArrayDeque<>();
-    private final LinkedHashSet<String> recentMessageIds = new LinkedHashSet<>();
+    private final LinkedHashSet<MessageKey> recentMessageIds = new LinkedHashSet<>();
 
     private volatile long epoch;
     private volatile long version;
@@ -290,7 +293,7 @@ final class ActorCell {
             if (closed) {
                 return false;
             }
-            String dedupKey = message.sender() + "#" + message.id();
+            MessageKey dedupKey = new MessageKey(message.sender(), message.id());
             if (recentMessageIds.contains(dedupKey)) {
                 return true;
             }
