@@ -31,6 +31,9 @@ class FreshDurableFlushTest {
                 b.start();
                 TestSupport.await(TestSupport.WAIT, () -> a.isAlive("b"),
                         "replica node to join");
+                TestSupport.await(TestSupport.WAIT,
+                        () -> a.health().unreplicatedDurableActors() == 0,
+                        "replica assignment to the joined node");
                 a.flush(actor, Duration.ofSeconds(5));
                 TestSupport.await(TestSupport.WAIT,
                         () -> b.replicaData(actor).isPresent(),

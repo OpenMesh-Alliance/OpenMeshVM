@@ -42,6 +42,7 @@ public final class OpenMeshNode implements AutoCloseable {
 
     private static final System.Logger LOG = System.getLogger(OpenMeshNode.class.getName());
     private static final int MAX_ACTOR_TYPE_LENGTH = 128;
+    private static final long MAX_EPOCH = Long.MAX_VALUE - 1_000_000L;
 
     private final String selfId;
     private final int requestedPort;
@@ -495,6 +496,10 @@ public final class OpenMeshNode implements AutoCloseable {
         if (dead.contains(targetNode)) {
             return CompletableFuture.failedFuture(
                     new IllegalStateException("target node " + targetNode + " is dead"));
+        }
+        if (cell.epoch() >= MAX_EPOCH) {
+            return CompletableFuture.failedFuture(
+                    new IllegalStateException("epoch limit reached for " + actor));
         }
         long newEpoch = cell.epoch() + 1;
         MoveContext context = new MoveContext(cell, targetNode, newEpoch);
@@ -988,10 +993,10 @@ public final class OpenMeshNode implements AutoCloseable {
 
     private void onPlacement(WireMessage.Placement message) {
         Placement placement = toPlacement(message);
-        if (!validType(placement.type())) {
+        if (!validType(placement.type()) || !validEpoch(placement.epoch())) {
             LOG.log(System.Logger.Level.WARNING,
                     "[" + selfId + "] rejecting placement for " + placement.actor()
-                            + ": invalid type metadata");
+                            + ": invalid type or epoch metadata");
             return;
         }
         if (!isMember(placement.nodeId())) {
@@ -1046,10 +1051,10 @@ public final class OpenMeshNode implements AutoCloseable {
     }
 
     private void onStateSync(String from, WireMessage.StateSync sync) {
-        if (!validType(sync.type())) {
+        if (!validType(sync.type()) || !validEpoch(sync.epoch())) {
             LOG.log(System.Logger.Level.WARNING,
                     "[" + selfId + "] rejecting replica sync for " + sync.actor()
-                            + ": invalid type metadata");
+                            + ": invalid type or epoch metadata");
             return;
         }
         if (!sync.ownerNode().equals(from)) {
@@ -1224,6 +1229,9 @@ public final class OpenMeshNode implements AutoCloseable {
         }
         Placement knownOwner = directory.get(transfer.actor()).orElse(null);
         if (knownOwner == null || !knownOwner.nodeId().equals(from)
+                || !validEpoch(knownOwner.epoch())
+                || !validEpoch(transfer.epoch())
+                || knownOwner.epoch() >= MAX_EPOCH
                 || transfer.epoch() != knownOwner.epoch() + 1) {
             LOG.log(System.Logger.Level.WARNING,
                     "[" + selfId + "] rejecting unsolicited transfer of " + transfer.actor()
@@ -1847,6 +1855,10 @@ public final class OpenMeshNode implements AutoCloseable {
 
     private static boolean validType(String type) {
         return type != null && !type.isBlank() && type.length() <= MAX_ACTOR_TYPE_LENGTH;
+    }
+
+    private static boolean validEpoch(long epoch) {
+        return epoch > 0 && epoch <= MAX_EPOCH;
     }
 
     private static Placement toPlacement(WireMessage.Placement placement) {
