@@ -16,6 +16,11 @@ import java.util.Objects;
  * an early insert leaves room on both sides; deeper digits bias toward the lower bound, which
  * keeps positions short while successive appends stay strictly increasing.</p>
  *
+ * <p>A reserved virtual head sentinel {@code [0x00]} sits strictly below every element position.
+ * Prepending ({@code left == null}) prefixes a {@code 0x00} byte, so before {@code [0x80]} comes
+ * {@code [0x00, 0x80]}, before that {@code [0x00, 0x00, 0x80]}, and so on: an unbounded descending
+ * chain that never reaches the sentinel. The sentinel itself is never emitted.</p>
+ *
  * <p>{@link #between} is a pure function of its bounds, so two concurrent inserts into the same
  * gap produce the same position. The element id — carried outside the position — is the
  * deterministic tie-break, not part of the position. When no position exists between the given
@@ -26,6 +31,9 @@ final class LseqPosition {
     private static final int BASE = 256;
     private static final int MIN_DIGIT = -1;
     private static final int MAX_DIGIT = BASE;
+
+    /** Reserved virtual head position; strictly below every element position. */
+    private static final byte HEAD_SENTINEL = 0x00;
 
     private LseqPosition() {
     }
@@ -38,9 +46,10 @@ final class LseqPosition {
     /**
      * Returns a position strictly between {@code left} and {@code right}.
      *
-     * <p>A {@code null} {@code left} means prepend (no lower bound); a {@code null} {@code right}
-     * means append (no upper bound); both {@code null} returns {@link #initial()}. When both are
-     * given, {@code left} must sort strictly before {@code right}.</p>
+     * <p>A {@code null} {@code left} means prepend, bounded below by the reserved head sentinel
+     * {@code [0x00]}; a {@code null} {@code right} means append (no upper bound); both
+     * {@code null} returns {@link #initial()}. When both are given, {@code left} must sort
+     * strictly before {@code right}.</p>
      */
     static byte[] between(byte[] left, byte[] right) {
         if (left == null && right == null) {
@@ -48,6 +57,9 @@ final class LseqPosition {
         }
         if (left != null && right != null && compare(left, right) >= 0) {
             throw new IllegalArgumentException("left must sort before right");
+        }
+        if (left == null) {
+            return prepend(right);
         }
 
         boolean lowerTight = left != null;
@@ -91,6 +103,22 @@ final class LseqPosition {
         Objects.requireNonNull(left, "left");
         Objects.requireNonNull(right, "right");
         return Arrays.compareUnsigned(left, right);
+    }
+
+    /**
+     * Returns a position strictly below {@code right} and strictly above the head sentinel
+     * {@code [0x00]}, by prefixing a {@code 0x00} byte. Repeated prepends extend the leading run
+     * of zeros, an unbounded descending chain that never reaches the sentinel.
+     */
+    private static byte[] prepend(byte[] right) {
+        Objects.requireNonNull(right, "right");
+        if (right.length == 0) {
+            throw new IllegalArgumentException("no position before an empty position");
+        }
+        byte[] result = new byte[right.length + 1];
+        result[0] = HEAD_SENTINEL;
+        System.arraycopy(right, 0, result, 1, right.length);
+        return result;
     }
 
     private static int lowerDigit(byte[] left, boolean lowerTight, int depth) {

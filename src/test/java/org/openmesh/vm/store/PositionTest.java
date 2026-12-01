@@ -161,4 +161,38 @@ class PositionTest {
         assertTrue(LseqPosition.compare(mid, upper) < 0);
         assertTrue(LseqPosition.compare(upper, right) < 0);
     }
+
+    @Test
+    void prependIsUnbounded() {
+        byte[] sentinel = new byte[] {0x00};
+        byte[] position = LseqPosition.initial();
+        for (int i = 0; i < 1000; i++) {
+            byte[] before = LseqPosition.between(null, position);
+            assertTrue(LseqPosition.compare(before, position) < 0,
+                    "prepend " + i + " did not decrease");
+            assertTrue(LseqPosition.compare(sentinel, before) < 0,
+                    "prepend " + i + " did not stay above the head sentinel");
+            position = before;
+        }
+    }
+
+    @Test
+    void prependThenAppendAndMiddleStillOrder() {
+        byte[] position = LseqPosition.initial();
+        for (int i = 0; i < 50; i++) {
+            byte[] before = LseqPosition.between(null, position);
+            assertTrue(LseqPosition.compare(before, position) < 0);
+            position = before;
+        }
+
+        byte[] appended = LseqPosition.between(position, null);
+        assertTrue(LseqPosition.compare(position, appended) < 0);
+
+        byte[] middle = LseqPosition.between(position, appended);
+        assertTrue(LseqPosition.compare(position, middle) < 0);
+        assertTrue(LseqPosition.compare(middle, appended) < 0);
+
+        byte[] appended2 = LseqPosition.between(appended, null);
+        assertTrue(LseqPosition.compare(appended, appended2) < 0);
+    }
 }
