@@ -3,7 +3,7 @@ id: BUG-045
 title: "Do not wedge an actor when its move target dies during freeze"
 category: bug
 severity: critical
-status: open
+status: fixed
 labels: [migration, failover, race, liveness]
 files:
   - "src/main/java/org/openmesh/vm/runtime/OpenMeshNode.java:522"
@@ -55,4 +55,10 @@ The repair chain aborts on a null snapshot; the actor stays frozen.
 
 ## Fix
 
-<!-- Filled in the same commit as the fix. -->
+`failMove` now records the failure and defers cell cleanup while `context.snapshot` is null, so
+`initiateMove` can finish `freezeAndDrain` and then restore the mailbox/unfreeze. `initiateMove`
+also re-checks `dead.contains(targetNode)` and the context state after the freeze; `failMovesTo`
+catches per-move failures so promotion and replica repair still run. Added
+`MoveTargetDeathDuringFreezeTest`.
+
+Verification: `.\mvnw.cmd test` → 117 tests, 0 failures.

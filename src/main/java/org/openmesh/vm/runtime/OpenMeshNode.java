@@ -528,9 +528,21 @@ public final class OpenMeshNode implements AutoCloseable {
             snapshot = cell.freezeAndDrain(timeout);
         } catch (RuntimeException e) {
             moves.remove(actor, context);
+            cell.unfreezeAndSchedule();
             return CompletableFuture.failedFuture(e);
         }
         context.snapshot = snapshot;
+        if (context.failure != null || dead.contains(targetNode)
+                || moves.get(actor) != context) {
+            String reason = context.failure != null ? context.failure
+                    : "target node " + targetNode + " died during the freeze";
+            if (moves.remove(actor, context)) {
+                cell.restoreMailbox(snapshot.mailbox());
+                cell.unfreezeAndSchedule();
+                context.done.completeExceptionally(new IllegalStateException(reason));
+            }
+            return context.done;
+        }
         context.timeout = timer.schedule(() -> failMove(actor, "move timed out"),
                 timeout.toMillis(), TimeUnit.MILLISECONDS);
         boolean sent = send(targetNode, new WireMessage.Transfer(actor, newEpoch, cell.durable(),
@@ -549,7 +561,19 @@ public final class OpenMeshNode implements AutoCloseable {
 
     private void failMove(ActorId actor, String reason) {
         MoveContext context = moves.get(actor);
-        if (context == null || !moves.remove(actor, context)) {
+        if (context == null) {
+            return;
+        }
+        if (context.snapshot == null) {
+            // The target died while the actor was still freezing. Let initiateMove finish the
+            // freeze, then fail and restore the cell; touching the cell here would unfreeze it
+            // while freezeAndDrain is still running.
+            context.failure = reason;
+            LOG.log(System.Logger.Level.DEBUG,
+                    "deferring failed move of " + actor + ": " + reason);
+            return;
+        }
+        if (!moves.remove(actor, context)) {
             return;
         }
         cancel(context.timeout);
@@ -1621,7 +1645,13 @@ public final class OpenMeshNode implements AutoCloseable {
     private void failMovesTo(String peer) {
         for (MoveContext context : moves.values()) {
             if (context.targetNode.equals(peer)) {
-                failMove(context.cell.id(), "move target " + peer + " died");
+                try {
+                    failMove(context.cell.id(), "move target " + peer + " died");
+                } catch (RuntimeException e) {
+                    // One broken move must not abort promotion/replica repair for the peer.
+                    LOG.log(System.Logger.Level.ERROR,
+                            "failed to abort move of " + context.cell.id() + ": " + e, e);
+                }
             }
         }
     }
@@ -2023,6 +2053,7 @@ public final class OpenMeshNode implements AutoCloseable {
         private final String targetNode;
         private final long newEpoch;
         private volatile ActorCell.Snapshot snapshot;
+        private volatile String failure;
         private final CompletableFuture<Void> done = new CompletableFuture<>();
         private volatile ScheduledFuture<?> timeout;
 
