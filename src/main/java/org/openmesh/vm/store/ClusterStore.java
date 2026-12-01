@@ -198,6 +198,34 @@ public final class ClusterStore {
         return backend.stats();
     }
 
+    /**
+     * Returns a {@link CrdtMap} over the collection named {@code collection}, with {@link String}
+     * keys and values encoded by {@code codec}.
+     *
+     * @param collection the collection name, 1 to 256 UTF-8 bytes
+     * @param codec the value codec
+     * @param <V> the value type
+     * @return a map handle
+     */
+    <V> CrdtMap<String, V> map(String collection, ValueCodec<V> codec) {
+        return map(collection, Codecs.utf8Keys(), codec);
+    }
+
+    /**
+     * Returns a {@link CrdtMap} over the collection named {@code collection}, with keys encoded
+     * by {@code keys} and values by {@code codec}.
+     *
+     * @param collection the collection name, 1 to 256 UTF-8 bytes
+     * @param keys the key codec
+     * @param codec the value codec
+     * @param <K> the key type
+     * @param <V> the value type
+     * @return a map handle
+     */
+    <K, V> CrdtMap<K, V> map(String collection, KeyCodec<K> keys, ValueCodec<V> codec) {
+        return new CrdtMap<>(backend, collection, 0L, keys, codec, options);
+    }
+
     private static byte[] encodeKey(String key) {
         Objects.requireNonNull(key, "key");
         byte[] bytes = key.getBytes(StandardCharsets.UTF_8);
