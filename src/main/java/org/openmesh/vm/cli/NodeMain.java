@@ -27,7 +27,19 @@ public final class NodeMain {
     }
 
     public static void main(String[] args) throws Exception {
-        Options options = Options.parse(args);
+        Options options;
+        try {
+            options = Options.parse(args);
+        } catch (RuntimeException invalid) {
+            // A typo in a service unit should not surface as a Java stack trace.
+            String message = invalid.getMessage() == null
+                    ? invalid.getClass().getSimpleName() : invalid.getMessage();
+            System.err.println("ERR " + message);
+            System.err.println("usage: NodeMain --id <node> --port <port>"
+                    + " [--peers a@host:port,...] [--log-level INFO|DEBUG|WARN|ERROR]");
+            System.exit(2);
+            return;
+        }
         configureLogging(options.logLevel);
         OpenMeshNode.Builder builder = OpenMeshNode.builder(options.nodeId, options.port)
                 .actorType(CounterActor.TYPE, CounterActor::new)

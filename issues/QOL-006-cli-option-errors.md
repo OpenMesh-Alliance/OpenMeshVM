@@ -3,7 +3,7 @@ id: QOL-006
 title: "Report invalid CLI option values as usage errors instead of stack traces"
 category: qol
 severity: low
-status: open
+status: fixed
 labels: [cli, usability, errors]
 files:
   - "src/main/java/org/openmesh/vm/cli/NodeMain.java:226"
@@ -24,7 +24,13 @@ Invalid option values escape `main` as raw Java exceptions: `--port abc` throws 
 
 ## Acceptance Criteria
 
-- [ ] An invalid option value prints one actionable usage line to stderr and exits non-zero.
-- [ ] A CLI test covers `--port abc`, `--log-level VERBOSE`, and a malformed `--peers` entry.
+- [x] An invalid option value prints one actionable usage line to stderr and exits non-zero.
+- [x] A CLI test covers `--port abc`, `--log-level VERBOSE`, and a malformed `--peers` entry.
 
 ## Fix
+
+## Fix
+
+`NodeMain.main` catches option-parsing failures, prints one `ERR <message>` line plus the usage line to stderr, and exits with status 2. `NodeOptionErrorIT` covers `--port abc`, `--log-level VERBOSE`, and a malformed `--peers` entry, asserting no stack trace.
+
+Verification: `.\mvnw.cmd test`.
