@@ -310,6 +310,7 @@ v0 is done when `.\mvnw.cmd test` is green and the following are demonstrated wi
 - Outgoing tells are not replicated; a tell that has not been delivered when its sender's node dies is lost (no outbox).
 - Best-effort dedup; duplicates are possible after failover.
 - Actor behavior classes must be registered on every node before promotion.
+- A node retains at most `maxReplicas` (default 10,000) snapshots and `maxDirectoryEntries` (default 100,000) placements. At a cap, new replicas/placements are rejected with a WARN, actors can remain unreplicated, and `flush` times out. Size the cluster so the caps exceed the expected load.
 - A promoted cell that loses a directory race is not fenced; the no-quorum split-brain caveat still applies.
 - Move does not transfer in-flight transport messages; they are retried by the sender.
 - A move that times out after the target already installed the actor can leave two copies. There is no rollback protocol in v0.

@@ -143,6 +143,7 @@ The wire format is documented in the spec (§3.1). Frames are hand-encoded; the 
 - Mailboxes are bounded by configurable message and byte budgets. Messages beyond the bound are rejected (and logged), including during a migration freeze.
 - One replica per actor; no rebalancing when nodes join. If the replica dies, the owner picks another live node or, without one, stays unreplicated (`flush` then throws instead of claiming durability).
 - Losing an actor's owner and its only replica holder together loses the actor, even if other nodes survive.
+- A node retains at most 10,000 replica snapshots and 100,000 directory entries by default. At a cap, new replicas/placements are rejected with a WARN; actors can stay unreplicated and `flush` times out. Both limits are builder options (`maxReplicas`, `maxDirectoryEntries`).
 - Outgoing tells are not replicated; a tell that has not been delivered when its sender's node dies is lost. There is no outbox.
 - A promoted cell that loses a directory race is not fenced; the no-quorum split-brain caveat still applies.
 - Best-effort deduplication; duplicates are allowed after failover.

@@ -2250,6 +2250,11 @@ public final class OpenMeshNode implements AutoCloseable {
             return this;
         }
 
+        /**
+         * Maximum replica snapshots retained from other nodes (default 10,000). At the cap a
+         * new snapshot is rejected and the affected actor stays unreplicated until capacity
+         * frees up; size the cluster so the cap exceeds the replicas this node may hold.
+         */
         public Builder maxReplicas(int replicas) {
             if (replicas < 0) {
                 throw new IllegalArgumentException("maxReplicas must not be negative");

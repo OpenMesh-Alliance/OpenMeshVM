@@ -3,7 +3,7 @@ id: DEBT-029
 title: "Document the replica and directory caps that can silently disable replication"
 category: debt
 severity: medium
-status: open
+status: fixed
 labels: [docs, resource-limits, replication]
 files:
   - "src/main/java/org/openmesh/vm/runtime/OpenMeshNode.java:2075"
@@ -49,4 +49,9 @@ The caps are invisible to operators and the public API docs.
 
 ## Fix
 
-<!-- Filled in the same commit as the fix. -->
+Documented both defaults and the rejection behavior in README and SPEC §11, and added Javadoc to
+`maxReplicas`. The directory-cap behavior is covered by
+`ResourceLimitTest.createActorRespectsTheDirectoryLimit`; the replica cap is exercised by the
+existing `ResourceLimitTest` replica-limit case.
+
+Verification: `.\mvnw.cmd test` → 124 tests, 0 failures.
