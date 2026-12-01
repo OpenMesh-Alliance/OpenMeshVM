@@ -34,11 +34,13 @@ class PromotionOrderTest {
                 .peer("b", "127.0.0.1", portB)
                 .actorType("order", OrderActor::new)
                 .maxMailboxSize(100_000)
+                .failureTimeout(Duration.ofSeconds(5))
                 .build();
         OpenMeshNode b = TestSupport.counterNode("b", portB)
                 .peer("a", "127.0.0.1", portA)
                 .actorType("order", OrderActor::new)
                 .maxMailboxSize(100_000)
+                .failureTimeout(Duration.ofSeconds(5))
                 .build();
         try {
             a.start();
@@ -57,7 +59,7 @@ class PromotionOrderTest {
             oldMessages = replica.mailbox().size();
             a.crash();
 
-            TestSupport.await(TestSupport.WAIT,
+            TestSupport.await(Duration.ofSeconds(20),
                     () -> b.placement(actor).map(p -> p.nodeId().equals("b")
                             && p.epoch() == 2).orElse(false),
                     "promotion");

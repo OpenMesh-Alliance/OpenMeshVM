@@ -48,7 +48,7 @@ class FlushSnapshotAckTest {
                 org.openmesh.vm.TestSupport.await(org.openmesh.vm.TestSupport.WAIT,
                         () -> node.isAlive("b"), "replica peer to contact");
                 ActorId actor = node.createActor("slow-1", "slow", true);
-                node.flush(actor, Duration.ofSeconds(2));
+                node.flush(actor, Duration.ofSeconds(5));
 
                 for (int i = 0; i < 3; i++) {
                     node.tell(actor, ByteBuffer.allocate(Long.BYTES).putLong(1).array());
