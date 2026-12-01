@@ -49,3 +49,19 @@ Silent false-green.
 Creating a durable actor with no live replica now logs `WARN` with the actor id; a `flush` on such an actor logs a warning and its Javadoc states that the immediate return is not a durability guarantee. `NodeHealth` already reports `unreplicatedDurableActors`, so `STATUS` shows the condition continuously.
 
 Test: `UnreplicatedDurableTest.aDurableActorWithoutReplicaIsLoudAndVisible`. Verification: `.\mvnw.cmd test` (67 tests, 0 failures).
+
+## Regression (2026-12-01)
+
+The remote `FLUSH` path was missed. `onFlushRequest` still replies `ok=true` when `replicaNode == null`, while local `flush` throws. `RemoteFlushProbe` observes `FlushReply[ok=true, version=0]` with zero replicas. The Javadoc and README still describe a non-throwing return.
+
+- `src/main/java/org/openmesh/vm/runtime/OpenMeshNode.java:1474` — remote false success.
+- `README.md:143`, `src/main/java/org/openmesh/vm/runtime/OpenMeshNode.java:291` — stale contract.
+
+Acceptance: remote and local flush share one documented no-replica contract; remote never returns `ok=true` without a replica; tests cover both paths.
+
+## Fix (2026-12-01)
+
+`onFlushRequest` now mirrors the local contract: a volatile actor echoes its version, a durable actor without a replica replies `ok=false` with `actor has no replica: <id>`. The `flush` Javadoc, README, and SPEC §2.3/§11 describe the shared contract.
+
+Test: `RemoteFlushContractTest.aRemoteFlushWithoutAReplicaReportsFailure`. Verification: `.\mvnw.cmd test`.
+

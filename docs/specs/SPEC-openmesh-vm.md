@@ -51,7 +51,7 @@ The first user is the author. The product target is a platform third parties bui
   - The **mailbox** is shipped in full on the initial sync, on `flush`, and on migration. It is not re-sent every tick, so a draining backlog does not amplify replication.
   - The replica stores state when its version is newer; a snapshot from a different owner/epoch replaces the old replica even at the same version. It replies `STATE_ACK(version)`.
   - A sync carries the owner, epoch, durability, and type, so a replica can repair a missed placement broadcast.
-- `flush(actorId)` sends state **plus the current mailbox** and completes when the replica acknowledges that snapshot. It is the only state+mailbox durability barrier.
+- `flush(actorId)` sends state **plus the current mailbox** and completes when the replica acknowledges that snapshot. It is the only state+mailbox durability barrier. A durable actor without a live replica cannot be flushed: the call fails with `IllegalStateException` locally and the owner answers a remote `FLUSH` with `ok = false`.
 - On owner death the replica promotes with the last acknowledged state and mailbox. Messages enqueued after the last flush are not covered by that barrier and may be lost; they are never replayed on top of a newer state.
 - Durability is **best effort**. State and mailbox changes after the last acknowledged `flush` can be lost. This is a deliberate v0 trade-off.
 
@@ -285,7 +285,7 @@ v0 is done when `.\mvnw.cmd test` is green and the following are demonstrated wi
 - No quorum: partitions can produce two owners (split brain).
 - Replication lag loses the newest state on failover.
 - Fixed state capacity; no growth or compaction.
-- One replica per actor; no replica rebalancing when nodes join. If the replica node dies, the owner switches to another live node when one exists; otherwise the actor is no longer replicated, that is logged at `WARN`, and `flush` returns the current version instead of waiting for a dead replica.
+- One replica per actor; no replica rebalancing when nodes join. If the replica node dies, the owner switches to another live node when one exists; otherwise the actor is no longer replicated, that is logged at `WARN`, and `flush` fails instead of waiting for a dead replica.
 - Best-effort dedup; duplicates are possible after failover.
 - Actor behavior classes must be registered on every node before promotion.
 - Move does not transfer in-flight transport messages; they are retried by the sender.

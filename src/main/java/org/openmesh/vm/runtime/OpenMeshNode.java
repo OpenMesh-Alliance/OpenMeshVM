@@ -290,8 +290,10 @@ public final class OpenMeshNode implements AutoCloseable {
     /**
      * Forces replication and returns the acknowledged version using the default timeout.
      *
-     * <p>For a volatile actor, or a durable actor with no replica, this returns the current
-     * version immediately. That is not a durability guarantee.</p>
+     * <p>For a volatile actor this returns the current version immediately; that is not a
+     * durability guarantee. A durable actor without a live replica cannot be flushed and fails
+     * with {@link IllegalStateException}, both locally and when the request arrives over the
+     * wire.</p>
      */
     public long flush(ActorId actor) {
         return flush(actor, callTimeout);
@@ -1486,9 +1488,20 @@ public final class OpenMeshNode implements AutoCloseable {
             return;
         }
         long version = cell.version();
-        if (!cell.durable() || cell.replicaNode() == null
-                || (cell.replicaSynced() && cell.lastAckedVersion() >= version
-                    && !cell.hasUnsyncedMailbox())) {
+        if (!cell.durable()) {
+            // A volatile actor is never replicated; the version is informational only.
+            send(from, new WireMessage.FlushReply(flush.requestId(), true, version, ""));
+            return;
+        }
+        if (cell.replicaNode() == null) {
+            // Match the local contract: a durable actor without a replica cannot be flushed.
+            // Reporting ok here would let a remote caller believe its state is protected.
+            send(from, new WireMessage.FlushReply(flush.requestId(), false, 0,
+                    "actor has no replica: " + flush.actor()));
+            return;
+        }
+        if (cell.replicaSynced() && cell.lastAckedVersion() >= version
+                && !cell.hasUnsyncedMailbox()) {
             send(from, new WireMessage.FlushReply(flush.requestId(), true, version, ""));
             return;
         }
