@@ -3,15 +3,19 @@ package org.openmesh.vm.store;
 import java.util.Objects;
 
 /**
- * One key's entry in the keyspace: the CRDT type envelope, off-heap state, version vector, and
- * deadline register.
+ * One key's entry in the keyspace: the CRDT type envelope, off-heap state, version vector,
+ * deadline register, and key-level tombstone.
  *
  * <p>The key, type, and type stamp are fixed for the entry's life; the state, version vector,
- * and deadline are mutable. The state is {@code null} until the first {@link #replaceState};
- * once set it lives off-heap in a buffer leased from the allocator. {@link #replaceState} moves
- * the state to a larger size class when it outgrows the current buffer and frees the old one.
- * {@link #retainedBytes()} reports the off-heap bytes this entry currently holds (the state
- * buffer's capacity).</p>
+ * deadline, and tombstone are mutable. The state is {@code null} until the first
+ * {@link #replaceState}; once set it lives off-heap in a buffer leased from the allocator.
+ * {@link #replaceState} moves the state to a larger size class when it outgrows the current
+ * buffer and frees the old one. {@link #retainedBytes()} reports the off-heap bytes this entry
+ * currently holds (the state buffer's capacity).</p>
+ *
+ * <p>The tombstone is key-level and orthogonal to the type and state: {@link #markDeleted} flags
+ * the key as deleted at a stamp while the type and state remain as history, and {@link #markLive}
+ * clears it. Reads treat a tombstoned entry as absent.</p>
  */
 final class StoreEntry {
 
@@ -25,6 +29,8 @@ final class StoreEntry {
     private VersionVector versions;
     private long deadlineMillis;
     private Hlc deadlineHlc;
+    private boolean deleted;
+    private Hlc tombstoneHlc;
 
     StoreEntry(ByteKey key, CrdtType type, Hlc typeHlc) {
         this.key = Objects.requireNonNull(key, "key");
@@ -63,6 +69,28 @@ final class StoreEntry {
     /** Returns the stamp of the deadline, or {@code null} when there is no deadline. */
     Hlc deadlineHlc() {
         return deadlineHlc;
+    }
+
+    /** Returns whether the key is tombstoned (deleted) and therefore reads as absent. */
+    boolean deleted() {
+        return deleted;
+    }
+
+    /** Returns the stamp of the tombstone, or {@code null} when the key is not tombstoned. */
+    Hlc tombstoneHlc() {
+        return tombstoneHlc;
+    }
+
+    /** Marks the key as deleted at the given stamp, retaining the type and state as history. */
+    void markDeleted(Hlc tombstoneHlc) {
+        this.deleted = true;
+        this.tombstoneHlc = Objects.requireNonNull(tombstoneHlc, "tombstoneHlc");
+    }
+
+    /** Clears the tombstone, making the key live again. */
+    void markLive() {
+        this.deleted = false;
+        this.tombstoneHlc = null;
     }
 
     /**

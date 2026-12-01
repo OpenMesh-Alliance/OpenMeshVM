@@ -19,8 +19,9 @@ import java.util.function.LongSupplier;
  * key hash, so the lock set never grows with the keyspace), checks the type envelope, applies the
  * CRDT, and re-encodes the result into the entry's {@link OffHeapBuffer}. {@code BYTES} writes are
  * last-writer-wins by a per-backend {@link Hlc}; {@code COUNTER} and {@code SET} writes mutate a
- * {@link PnCounter} and an {@link OrSet} respectively; {@code delete} writes an LWW tombstone; and
- * expiry is the entry's deadline register.</p>
+ * {@link PnCounter} and an {@link OrSet} respectively; {@code delete} writes a key-level
+ * tombstone (a {@code deleted} flag orthogonal to the type); and expiry is the entry's deadline
+ * register.</p>
  *
  * <p>This backend holds at most one replica, so {@link #awaitReplication} returns immediately for
  * one replica and fails for more. The entry's version vector stays empty until the cluster tasks
@@ -66,15 +67,12 @@ final class KeyspaceBackend implements StoreBackend {
         lock.lock();
         try {
             StoreEntry entry = keyspace.get(key);
-            if (entry == null || isExpired(entry)) {
+            if (entry == null || entry.deleted() || isExpired(entry)) {
                 return null;
             }
             requireType(entry, CrdtType.BYTES);
             LwwRegister.Value value = readRegister(entry);
-            if (value == null || value.tombstone()) {
-                return null;
-            }
-            return value.bytes();
+            return value == null ? null : value.bytes();
         } finally {
             lock.unlock();
         }
@@ -134,6 +132,26 @@ final class KeyspaceBackend implements StoreBackend {
     }
 
     @Override
+    public long getCounter(byte[] key) {
+        Objects.requireNonNull(key, "key");
+        ReentrantLock lock = lockFor(key);
+        lock.lock();
+        try {
+            StoreEntry entry = keyspace.get(key);
+            if (entry == null || entry.deleted() || isExpired(entry)) {
+                return 0L;
+            }
+            requireType(entry, CrdtType.COUNTER);
+            if (entry.state() == null) {
+                return 0L;
+            }
+            return PnCounter.decode(entry.state().toByteArray()).value();
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    @Override
     public void delete(byte[] key) {
         Objects.requireNonNull(key, "key");
         ReentrantLock lock = lockFor(key);
@@ -141,15 +159,12 @@ final class KeyspaceBackend implements StoreBackend {
         try {
             StoreEntry entry = keyspace.get(key);
             if (entry == null) {
+                // Tombstone an absent key so a concurrent older write cannot resurrect it.
+                createEntry(key, CrdtType.BYTES).markDeleted(tick());
                 return;
             }
-            requireType(entry, CrdtType.BYTES);
-            LwwRegister.Value current = readRegister(entry);
-            LwwRegister.Value tombstone = new LwwRegister.Value(new byte[0], tick(), true);
-            if (current != null) {
-                tombstone = LwwRegister.merge(current, tombstone);
-            }
-            writeState(entry, LwwRegister.encode(tombstone));
+            // Key-level tombstone for any type; the deadline, if any, is preserved.
+            entry.markDeleted(tick());
         } finally {
             lock.unlock();
         }
@@ -180,7 +195,7 @@ final class KeyspaceBackend implements StoreBackend {
         lock.lock();
         try {
             StoreEntry entry = keyspace.get(key);
-            if (entry == null) {
+            if (entry == null || entry.deleted()) {
                 return;
             }
             requireType(entry, CrdtType.SET);
@@ -201,7 +216,7 @@ final class KeyspaceBackend implements StoreBackend {
         lock.lock();
         try {
             StoreEntry entry = keyspace.get(key);
-            if (entry == null || isExpired(entry) || entry.state() == null) {
+            if (entry == null || entry.deleted() || isExpired(entry) || entry.state() == null) {
                 return List.of();
             }
             requireType(entry, CrdtType.SET);
@@ -249,7 +264,7 @@ final class KeyspaceBackend implements StoreBackend {
         lock.lock();
         try {
             StoreEntry entry = keyspace.get(key);
-            if (entry == null) {
+            if (entry == null || entry.deleted()) {
                 return null;
             }
             long deadline = entry.deadlineMillis();
@@ -312,31 +327,30 @@ final class KeyspaceBackend implements StoreBackend {
         return deadline != StoreEntry.NO_DEADLINE && now.getAsLong() >= deadline;
     }
 
-    private boolean isTombstone(StoreEntry entry) {
-        if (entry.type() != CrdtType.BYTES || entry.state() == null) {
-            return false;
-        }
-        return LwwRegister.decode(entry.state().toByteArray()).tombstone();
-    }
-
     /**
      * Returns the entry to operate on for a create ({@code put}/{@code incr}/{@code add}),
-     * creating it when absent, recreating it over a tombstone with the new type, or throwing a
-     * type conflict when the key is live with a different type.
+     * creating it when absent, clearing a tombstone of the same type, recreating it over a
+     * tombstone with a new type, or throwing a type conflict when the key is live with a
+     * different type.
      */
     private StoreEntry resolveCreate(byte[] key, CrdtType type) {
         StoreEntry entry = keyspace.get(key);
         if (entry == null) {
             return createEntry(key, type);
         }
-        if (entry.type() == type) {
-            return entry;
-        }
-        if (isTombstone(entry)) {
+        if (entry.deleted()) {
+            if (entry.type() == type) {
+                entry.markLive();
+                return entry;
+            }
+            // A later create with a newer HLC replaces the tombstone with a new type.
             keyspace.remove(key);
             return createEntry(key, type);
         }
-        throw typeMismatch(key, entry.type(), type);
+        if (entry.type() != type) {
+            throw typeMismatch(key, entry.type(), type);
+        }
+        return entry;
     }
 
     private StoreEntry createEntry(byte[] key, CrdtType type) {

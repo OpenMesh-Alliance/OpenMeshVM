@@ -39,6 +39,17 @@ interface StoreBackend {
     List<byte[]> getAll(List<byte[]> keys);
 
     /**
+     * Returns the current {@code COUNTER} value for {@code key}, or {@code 0} when the key is
+     * absent, expired, or tombstoned (an empty counter). A non-{@code COUNTER} key is a type
+     * conflict.
+     *
+     * @param key the internal key
+     * @return the counter value, or {@code 0} when absent
+     * @throws TypeMismatchException if the key holds a non-{@code COUNTER} type
+     */
+    long getCounter(byte[] key);
+
+    /**
      * Writes {@code value} to the {@code BYTES} register, clearing any existing deadline.
      *
      * @param key the internal key
@@ -67,8 +78,9 @@ interface StoreBackend {
     long incr(byte[] key, long delta);
 
     /**
-     * Writes a last-writer-wins tombstone for {@code key}, retaining the entry for later
-     * anti-entropy and GC. The deadline, if any, is preserved.
+     * Writes a key-level tombstone for {@code key}, regardless of its type, retaining the entry
+     * for later anti-entropy and GC. An existing deadline is preserved; a delete of an absent key
+     * writes a tombstone with no deadline so a concurrent older write cannot resurrect it.
      *
      * @param key the internal key
      */

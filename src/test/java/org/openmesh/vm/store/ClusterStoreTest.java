@@ -242,14 +242,50 @@ class ClusterStoreTest {
     }
 
     @Test
-    void deleteOnNonBytesTypeThrows() {
+    void deleteTombstonesCounterAndAllowsTypeChange() {
         ClusterStore store = store(new TestClock(1_000_000));
 
-        store.incr("c", 1);
-        assertThrows(TypeMismatchException.class, () -> store.delete("c"));
+        store.incr("k", 5);
+        assertEquals(5, store.getCounter("k"));
 
-        store.add("s", bytes("m"));
-        assertThrows(TypeMismatchException.class, () -> store.delete("s"));
+        store.delete("k");
+        assertNull(store.get("k"));
+        assertEquals(0, store.getCounter("k"));
+
+        // A recreate with a new type (BYTES) replaces the tombstone.
+        store.put("k", bytes("v"));
+        assertArrayEquals(bytes("v"), store.get("k"));
+    }
+
+    @Test
+    void deleteTombstonesSetAndAllowsRecreate() {
+        ClusterStore store = store(new TestClock(1_000_000));
+
+        store.add("k", bytes("m"));
+        assertMembers(store.members("k"), "m");
+
+        store.delete("k");
+        assertTrue(store.members("k").isEmpty());
+        assertNull(store.get("k"));
+        store.removeMember("k", bytes("m")); // no-op on a tombstoned key
+        assertTrue(store.members("k").isEmpty());
+
+        // A recreate with a new type (COUNTER) replaces the tombstone.
+        assertEquals(1, store.incr("k", 1));
+        assertEquals(1, store.getCounter("k"));
+    }
+
+    @Test
+    void deleteAbsentKeyWritesTombstone() {
+        ClusterStore store = store(new TestClock(1_000_000));
+
+        store.delete("never-existed");
+        assertNull(store.get("never-existed"));
+        assertEquals(1, store.stats().keys()); // tombstone retained
+
+        // A later put is not blocked by the tombstone.
+        store.put("never-existed", bytes("v"));
+        assertArrayEquals(bytes("v"), store.get("never-existed"));
     }
 
     @Test

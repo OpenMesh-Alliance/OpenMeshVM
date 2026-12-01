@@ -88,6 +88,18 @@ public final class ClusterStore {
     }
 
     /**
+     * Returns the current {@code COUNTER} value at {@code key}, or {@code 0} when the key is
+     * absent, expired, or tombstoned (an empty counter).
+     *
+     * @param key the key, 1 to 256 UTF-8 bytes
+     * @return the counter value, or {@code 0} when absent
+     * @throws TypeMismatchException if {@code key} holds a {@code BYTES} or {@code SET}
+     */
+    public long getCounter(String key) {
+        return backend.getCounter(encodeKey(key));
+    }
+
+    /**
      * Adds {@code member} to the {@code SET} at {@code key}, creating it when absent.
      *
      * @param key the key, 1 to 256 UTF-8 bytes
@@ -122,11 +134,11 @@ public final class ClusterStore {
     }
 
     /**
-     * Deletes {@code key} by writing a last-writer-wins tombstone; the entry is retained for later
-     * anti-entropy and GC. A later create with a newer clock may replace the tombstone.
+     * Deletes {@code key} by writing a key-level tombstone, regardless of its type; the entry is
+     * retained for later anti-entropy and GC. A later create with a newer clock may replace the
+     * tombstone.
      *
      * @param key the key, 1 to 256 UTF-8 bytes
-     * @throws TypeMismatchException if {@code key} holds a {@code COUNTER} or {@code SET}
      */
     public void delete(String key) {
         backend.delete(encodeKey(key));
