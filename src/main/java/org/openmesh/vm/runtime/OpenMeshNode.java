@@ -115,6 +115,8 @@ public final class OpenMeshNode implements AutoCloseable {
     private final Map<String, Long> lastDirectoryVersions = new ConcurrentHashMap<>();
     private final Map<String, SerialExecutor> controlQueues = new ConcurrentHashMap<>();
     private final AtomicLong messageIds = new AtomicLong(ThreadLocalRandom.current().nextLong(1 << 20));
+    private final AtomicLong lastHeartbeatSentLogNanos = new AtomicLong();
+    private final AtomicLong lastHeartbeatReceivedLogNanos = new AtomicLong();
     private final AtomicLong requestIds = new AtomicLong(1);
     private final long incarnation = System.currentTimeMillis();
 
@@ -237,6 +239,13 @@ public final class OpenMeshNode implements AutoCloseable {
         if (future != null) {
             future.cancel(false);
         }
+    }
+
+    /** At most one heartbeat debug record per second; heartbeats run every 100 ms. */
+    private static boolean debugDue(AtomicLong lastLogNanos) {
+        long now = System.nanoTime();
+        long previous = lastLogNanos.get();
+        return now - previous > 1_000_000_000L && lastLogNanos.compareAndSet(previous, now);
     }
 
     /**
@@ -960,7 +969,7 @@ public final class OpenMeshNode implements AutoCloseable {
 
     private void heartbeatTick() {
         broadcast(new WireMessage.Heartbeat(selfId, incarnation));
-        if (LOG.isLoggable(System.Logger.Level.DEBUG)) {
+        if (debugDue(lastHeartbeatSentLogNanos)) {
             LOG.log(System.Logger.Level.DEBUG, "[" + selfId + "] heartbeat sent to " + peerIds);
         }
         long now = System.nanoTime();
@@ -1039,7 +1048,8 @@ public final class OpenMeshNode implements AutoCloseable {
             // Control requests may wait on an actor lock. Keep them on their own bounded
             // per-peer queue so they cannot block tells and cannot grow without limit.
             SerialExecutor controls = controlQueues.computeIfAbsent(from,
-                    ignored -> new SerialExecutor(actorExecutor, maxInboundQueue, maxInboundQueueBytes));
+                    ignored -> new SerialExecutor(actorExecutor, maxInboundQueue,
+                            maxInboundQueueBytes, "control:" + from));
             InboundOrder order = inboundOrder(from);
             Runnable task;
             if (message instanceof WireMessage.Flush flush) {
@@ -1070,7 +1080,8 @@ public final class OpenMeshNode implements AutoCloseable {
             return;
         }
         SerialExecutor queue = inboundQueues.computeIfAbsent(from,
-                ignored -> new SerialExecutor(actorExecutor, maxInboundQueue, maxInboundQueueBytes));
+                ignored -> new SerialExecutor(actorExecutor, maxInboundQueue,
+                            maxInboundQueueBytes, "data:" + from));
         InboundOrder order = inboundOrder(from);
         long sequence = order.receivedData();
         if (!queue.submit(() -> {
@@ -1270,7 +1281,7 @@ public final class OpenMeshNode implements AutoCloseable {
             sendDirectoryTo(peer);
             scheduleMissingReplicas();
         }
-        if (LOG.isLoggable(System.Logger.Level.DEBUG)) {
+        if (debugDue(lastHeartbeatReceivedLogNanos)) {
             LOG.log(System.Logger.Level.DEBUG, "[" + selfId + "] heartbeat from " + peer);
         }
     }
@@ -1368,7 +1379,7 @@ public final class OpenMeshNode implements AutoCloseable {
         if (stale) {
             replicas.remove(placement.actor(), replica);
             LOG.log(System.Logger.Level.INFO,
-                    "dropped stale replica for " + placement.actor() + " (was held for "
+                    "[" + selfId + "] dropped stale replica for " + placement.actor() + " (was held for "
                             + replica.ownerNode() + ", owner is now " + effective.nodeId() + ")");
         }
     }
@@ -1546,12 +1557,7 @@ public final class OpenMeshNode implements AutoCloseable {
                     iterator.remove();
                     flushWaiterCount.decrementAndGet();
                     cancel(waiter.timeout);
-                    if (waiter.replyTo != null) {
-                        send(waiter.replyTo, new WireMessage.FlushReply(waiter.requestId, true,
-                                ack.version(), ""));
-                    } else {
-                        waiter.future.complete(ack.version());
-                    }
+                    completeFlush(waiter, ack.version());
                 }
             }
             if (waiters.isEmpty()) {
@@ -2061,7 +2067,7 @@ public final class OpenMeshNode implements AutoCloseable {
             cell.replicaNode(replacement);
             if (replacement != null) {
                 LOG.log(System.Logger.Level.INFO,
-                        "actor " + cell.id() + " switched replica from " + deadNode
+                        "[" + selfId + "] actor " + cell.id() + " switched replica from " + deadNode
                                 + " to " + replacement);
                 scheduleReplicaRepair(cell.id());
             } else {
@@ -2109,7 +2115,7 @@ public final class OpenMeshNode implements AutoCloseable {
                 // message was missed.
                 replicas.remove(data.actor());
                 LOG.log(System.Logger.Level.INFO,
-                        "dropping stale replica for " + data.actor() + " (owner is "
+                        "[" + selfId + "] dropping stale replica for " + data.actor() + " (owner is "
                                 + current.nodeId() + ")");
                 continue;
             }
@@ -2187,7 +2193,7 @@ public final class OpenMeshNode implements AutoCloseable {
         }
         replicas.remove(data.actor());
         LOG.log(System.Logger.Level.INFO,
-                "promoted " + data.actor() + " from " + data.ownerNode() + " at version "
+                "[" + selfId + "] promoted " + data.actor() + " from " + data.ownerNode() + " at version "
                         + data.version());
     }
 
@@ -2752,4 +2758,3 @@ public final class OpenMeshNode implements AutoCloseable {
     private record PeerAddress(String host, int port) {
     }
 }
-

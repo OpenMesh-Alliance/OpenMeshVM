@@ -15,7 +15,7 @@ class SerialExecutorErrorTest {
     @Test
     void anErrorDoesNotStopLaterTasks() {
         try (ExecutorService delegate = Executors.newVirtualThreadPerTaskExecutor()) {
-            SerialExecutor serial = new SerialExecutor(delegate, 10, 1_000_000);
+            SerialExecutor serial = new SerialExecutor(delegate, 10, 1_000_000, "test");
             AtomicInteger ran = new AtomicInteger();
             assertTrue(serial.submit(() -> {
                 throw new AssertionError("boom");

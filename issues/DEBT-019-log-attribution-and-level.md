@@ -62,3 +62,8 @@ Acceptance: the named paths carry `[selfId]`, `NodeLogAttributionTest` covers se
 Every remaining operational WARN/ERROR in `OpenMeshNode` (send failures, replica loss, placement/handler failures, transfer/repair/promotion paths, queue overflow) now starts with `[selfId]`; `TcpTransport` protocol errors and outbound-queue overflow do the same. `NodeLogAttributionTest` adds a lost-replica case and `TransportFailureLogTest` requires `[a]` on the send-failure warning. SPEC §5 and README document `--log-level INFO|DEBUG|WARN|ERROR` (default `INFO`, `DEBUG` maps to JUL `FINE`).
 
 Verification: `.\mvnw.cmd test` (136 tests, 0 failures).
+
+## Fix (2026-12-01, final scan)
+
+ActorCell warnings/errors now start with [ownerNode]; SerialExecutor is labelled (data:peer / control:peer) in its error records; NodeMain's stdin warning names the node; the INFO lifecycle lines for replica promotion/replacement/drop carry [selfId].
+

@@ -64,6 +64,8 @@ public final class TcpTransport implements Transport {
             new java.util.concurrent.atomic.AtomicLong();
     private final java.util.concurrent.atomic.AtomicLong lastDropWarnNanos =
             new java.util.concurrent.atomic.AtomicLong();
+    private final java.util.concurrent.atomic.AtomicLong lastHeartbeatFailureLogNanos =
+            new java.util.concurrent.atomic.AtomicLong();
 
     private volatile ServerSocket server;
     private volatile Consumer<Envelope> messageHandler = envelope -> {
@@ -748,11 +750,21 @@ public final class TcpTransport implements Transport {
                     if (session != null) {
                         closeSession(peerId, session);
                     }
-                    System.Logger.Level level = frame.message instanceof WireMessage.Heartbeat
-                            ? System.Logger.Level.DEBUG : System.Logger.Level.WARNING;
-                    LOG.log(level, "[" + selfId + "] send of "
-                            + frame.message.getClass().getSimpleName() + " to "
-                            + peerId + " failed: " + e.getMessage());
+                    if (frame.message instanceof WireMessage.Heartbeat) {
+                        // Heartbeats fail every tick while a peer is down; log at most once/s.
+                        long now = System.nanoTime();
+                        long previous = lastHeartbeatFailureLogNanos.get();
+                        if (now - previous > 1_000_000_000L
+                                && lastHeartbeatFailureLogNanos.compareAndSet(previous, now)) {
+                            LOG.log(System.Logger.Level.DEBUG,
+                                    "[" + selfId + "] heartbeat send to " + peerId + " failed: "
+                                            + e.getMessage());
+                        }
+                    } else {
+                        LOG.log(System.Logger.Level.WARNING, "[" + selfId + "] send of "
+                                + frame.message.getClass().getSimpleName() + " to "
+                                + peerId + " failed: " + e.getMessage());
+                    }
                 } finally {
                     synchronized (this) {
                         inFlight--;

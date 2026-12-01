@@ -67,7 +67,8 @@ public final class NodeMain {
         Thread shutdownHook = new Thread(close, "openmesh-" + options.nodeId + "-shutdown");
         Runtime.getRuntime().addShutdownHook(shutdownHook);
 
-        System.out.println("READY " + node.nodeId() + " " + node.port());
+        System.out.println("READY " + node.nodeId() + " " + node.port()
+                + " build=" + buildVersion());
         System.out.flush();
 
         Thread.ofVirtual().name("openmesh-stdin").start(() -> readCommands(node, close));
@@ -103,7 +104,8 @@ public final class NodeMain {
             }
         } catch (IOException e) {
             System.getLogger(NodeMain.class.getName()).log(System.Logger.Level.WARNING,
-                    "stdin unavailable; the node keeps serving: " + e.getMessage());
+                    "[" + node.nodeId() + "] stdin unavailable; the node keeps serving: "
+                            + e.getMessage());
         }
     }
 

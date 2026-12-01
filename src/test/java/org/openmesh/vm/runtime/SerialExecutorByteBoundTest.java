@@ -21,7 +21,7 @@ class SerialExecutorByteBoundTest {
         CountDownLatch release = new CountDownLatch(1);
         AtomicInteger ran = new AtomicInteger();
         try (ExecutorService delegate = Executors.newVirtualThreadPerTaskExecutor()) {
-            SerialExecutor serial = new SerialExecutor(delegate, 10, 100);
+            SerialExecutor serial = new SerialExecutor(delegate, 10, 100, "test");
             assertTrue(serial.submit(() -> {
                 started.countDown();
                 try {
@@ -49,7 +49,7 @@ class SerialExecutorByteBoundTest {
     @Test
     void theCountBoundStillApplies() {
         java.util.List<Runnable> drains = new java.util.ArrayList<>();
-        SerialExecutor serial = new SerialExecutor(drains::add, 1, 1_000);
+        SerialExecutor serial = new SerialExecutor(drains::add, 1, 1_000, "test");
         assertTrue(serial.submit(() -> {
         }, 1));
         assertFalse(serial.submit(() -> {

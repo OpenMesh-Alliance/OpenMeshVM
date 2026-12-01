@@ -73,9 +73,6 @@ final class ActorCell {
     private volatile String replicaNode;
     private volatile int mailboxDepth;
     private volatile long mailboxBytes;
-    private volatile long lastSentStateVersion;
-    private volatile long lastSentMailboxVersion;
-    private volatile boolean mailboxSent;
     private volatile long lastMailboxSnapshotId;
     private volatile long lastMailboxSnapshotVersion;
     private volatile long lastMailboxSnapshotMailboxVersion;
@@ -237,9 +234,6 @@ final class ActorCell {
     }
 
     void markSyncSent(long stateVersion, long mailboxVersion, boolean included, long snapshotId) {
-        lastSentStateVersion = stateVersion;
-        lastSentMailboxVersion = mailboxVersion;
-        mailboxSent = included;
         lastSyncSentNanos = System.nanoTime();
         if (included) {
             lastMailboxSnapshotId = snapshotId;
@@ -288,18 +282,6 @@ final class ActorCell {
         return lastMailboxSnapshotMailboxVersion;
     }
 
-    long lastSentStateVersion() {
-        return lastSentStateVersion;
-    }
-
-    long lastSentMailboxVersion() {
-        return lastSentMailboxVersion;
-    }
-
-    boolean wasMailboxSent() {
-        return mailboxSent;
-    }
-
     boolean isFull(int incomingBytes) {
         synchronized (mailboxLock) {
             return mailbox.size() >= maxMailboxSize
@@ -328,7 +310,7 @@ final class ActorCell {
                 if (now - lastFullWarningNanos > 1_000_000_000L) {
                     lastFullWarningNanos = now;
                     LOG.log(System.Logger.Level.WARNING,
-                            "mailbox full for " + id + " (" + maxMailboxSize + " messages, "
+                            "[" + ownerNode + "] mailbox full for " + id + " (" + maxMailboxSize + " messages, "
                                     + maxMailboxBytes + " bytes); rejecting messages");
                 }
                 return false;
@@ -379,7 +361,7 @@ final class ActorCell {
                             behavior.onMessage(context, message);
                         } catch (Throwable e) {
                             LOG.log(System.Logger.Level.ERROR,
-                                    "actor " + id + " failed on message " + message.id()
+                                    "[" + ownerNode + "] actor " + id + " failed on message " + message.id()
                                             + " from " + message.sender(), e);
                         }
                         version++;
@@ -488,7 +470,7 @@ final class ActorCell {
             }
             if (dropped > 0) {
                 LOG.log(System.Logger.Level.WARNING,
-                        "restoring mailbox for " + id + " dropped " + dropped
+                        "[" + ownerNode + "] restoring mailbox for " + id + " dropped " + dropped
                                 + " late messages beyond the configured bound");
             }
             mailboxDepth = mailbox.size();
