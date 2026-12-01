@@ -2,7 +2,12 @@ package org.openmesh.vm.api;
 
 import java.util.Objects;
 
-/** Cluster-wide actor identity. Must be unique and stable across nodes. */
+/**
+ * Cluster-wide actor identity. Must be unique and stable across nodes.
+ *
+ * <p>Ids are 1-255 characters and may contain ASCII letters, digits, {@code -}, {@code _},
+ * {@code .}, and {@code :}. Unsupported characters are rejected at construction.</p>
+ */
 public record ActorId(String value) implements Comparable<ActorId> {
 
     public ActorId {

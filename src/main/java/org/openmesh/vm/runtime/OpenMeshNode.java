@@ -2067,7 +2067,6 @@ public final class OpenMeshNode implements AutoCloseable {
             return this;
         }
 
-        /** Maximum replica snapshots retained from other nodes. */
         /** Maximum queued payload bytes per actor; further offers are rejected. */
         public Builder maxMailboxBytes(int bytes) {
             if (bytes < 1) {
@@ -2126,6 +2125,7 @@ public final class OpenMeshNode implements AutoCloseable {
             return this;
         }
 
+        /** Maximum replica snapshots retained from other nodes. */
         public Builder maxReplicas(int replicas) {
             if (replicas < 0) {
                 throw new IllegalArgumentException("maxReplicas must not be negative");
