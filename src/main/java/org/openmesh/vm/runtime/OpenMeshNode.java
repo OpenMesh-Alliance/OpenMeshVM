@@ -67,6 +67,7 @@ public final class OpenMeshNode implements AutoCloseable {
     private final int maxMailboxSize;
     private final int maxMailboxBytes;
     private final int maxInboundQueue;
+    private final long maxInboundQueueBytes;
     private final int maxPendingTells;
     private final long maxPendingTellBytes;
     private final java.util.concurrent.atomic.AtomicLong pendingTellBytes =
@@ -126,6 +127,7 @@ public final class OpenMeshNode implements AutoCloseable {
         this.maxMailboxSize = builder.maxMailboxSize;
         this.maxMailboxBytes = builder.maxMailboxBytes;
         this.maxInboundQueue = builder.maxInboundQueue;
+        this.maxInboundQueueBytes = builder.maxInboundQueueBytes;
         this.maxPendingTells = builder.maxPendingTells;
         this.maxPendingTellBytes = builder.maxPendingTellBytes;
         this.maxFlushWaiters = builder.maxFlushWaiters;
@@ -711,6 +713,33 @@ public final class OpenMeshNode implements AutoCloseable {
         }
     }
 
+    /**
+     * Approximate bytes a decoded frame retains while it waits in a per-peer queue. The queue
+     * budget is the real bound on memory; the message count alone cannot bound 16 MiB frames.
+     */
+    private static long inboundRetainedBytes(WireMessage message) {
+        return switch (message) {
+            case WireMessage.Tell tell -> 48L + tell.payload().length;
+            case WireMessage.StateSync sync -> 64L + sync.state().length
+                    + mailboxRetainedBytes(sync.mailbox());
+            case WireMessage.Transfer transfer -> 48L + transfer.state().length
+                    + mailboxRetainedBytes(transfer.mailbox());
+            case WireMessage.MailboxPush push -> 32L + mailboxRetainedBytes(push.mailbox());
+            case WireMessage.Query ignored -> 64L;
+            case WireMessage.Flush ignored -> 64L;
+            case WireMessage.Move ignored -> 128L;
+            default -> 128L;
+        };
+    }
+
+    private static long mailboxRetainedBytes(List<Message> mailbox) {
+        long bytes = 0;
+        for (Message message : mailbox) {
+            bytes += message.retainedBytes();
+        }
+        return bytes;
+    }
+
     private void retryTells() {
         long now = System.nanoTime();
         for (Map.Entry<TellKey, PendingTell> entry : pendingTells.entrySet()) {
@@ -963,7 +992,7 @@ public final class OpenMeshNode implements AutoCloseable {
             // Control requests may wait on an actor lock. Keep them on their own bounded
             // per-peer queue so they cannot block tells and cannot grow without limit.
             SerialExecutor controls = controlQueues.computeIfAbsent(from,
-                    ignored -> new SerialExecutor(actorExecutor, maxInboundQueue));
+                    ignored -> new SerialExecutor(actorExecutor, maxInboundQueue, maxInboundQueueBytes));
             InboundOrder order = inboundOrder(from);
             Runnable task;
             if (message instanceof WireMessage.Flush flush) {
@@ -986,7 +1015,7 @@ public final class OpenMeshNode implements AutoCloseable {
             } else {
                 task = () -> handleMessage(from, message);
             }
-            if (!controls.submit(task)) {
+            if (!controls.submit(task, inboundRetainedBytes(message))) {
                 LOG.log(System.Logger.Level.WARNING,
                         "[" + selfId + "] control queue for " + from
                                 + " is full; dropping " + message.getClass().getSimpleName());
@@ -994,7 +1023,7 @@ public final class OpenMeshNode implements AutoCloseable {
             return;
         }
         SerialExecutor queue = inboundQueues.computeIfAbsent(from,
-                ignored -> new SerialExecutor(actorExecutor, maxInboundQueue));
+                ignored -> new SerialExecutor(actorExecutor, maxInboundQueue, maxInboundQueueBytes));
         InboundOrder order = inboundOrder(from);
         long sequence = order.receivedData();
         if (!queue.submit(() -> {
@@ -1003,7 +1032,7 @@ public final class OpenMeshNode implements AutoCloseable {
             } finally {
                 order.completedData(sequence);
             }
-        })) {
+        }, inboundRetainedBytes(message))) {
             order.completedData(sequence);
             LOG.log(System.Logger.Level.WARNING,
                     "[" + selfId + "] inbound queue for " + from
@@ -2369,6 +2398,7 @@ public final class OpenMeshNode implements AutoCloseable {
         private int maxMailboxSize = 10_000;
         private int maxMailboxBytes = 8 * 1024 * 1024;
         private int maxInboundQueue = 4_096;
+        private long maxInboundQueueBytes = 64L * 1024 * 1024;
         private int maxPendingTells = 10_000;
         private long maxPendingTellBytes = 64L * 1024 * 1024;
         private int maxFlushWaiters = 10_000;
@@ -2471,6 +2501,15 @@ public final class OpenMeshNode implements AutoCloseable {
                 throw new IllegalArgumentException("maxInboundQueue must be positive");
             }
             this.maxInboundQueue = frames;
+            return this;
+        }
+
+        /** Maximum decoded-frame bytes retained per inbound queue (default 64 MiB). */
+        public Builder maxInboundQueueBytes(long bytes) {
+            if (bytes < 1) {
+                throw new IllegalArgumentException("maxInboundQueueBytes must be positive");
+            }
+            this.maxInboundQueueBytes = bytes;
             return this;
         }
 

@@ -3,7 +3,7 @@ id: SEC-006
 title: "Apply resource limits to every ingress path"
 category: bug
 severity: medium
-status: open
+status: fixed
 labels: [security, resource-exhaustion, limits]
 files:
   - "src/main/java/org/openmesh/vm/runtime/OpenMeshNode.java:819"
@@ -67,3 +67,9 @@ The inbound-queue fix bounded task count only. `SerialExecutor` still retains de
 - `src/main/java/org/openmesh/vm/runtime/OpenMeshNode.java:2324` - count default 4,096.
 
 Acceptance: per-peer queues enforce a configurable retained-byte budget in addition to the task count; a unit test proves the byte budget rejects and recovers.
+
+## Fix (2026-12-01, round 2)
+
+`SerialExecutor` now tracks the retained bytes of queued frames and refuses a submission that would exceed `maxInboundQueueBytes` (new builder option, default 64 MiB) in addition to the task count. `OpenMeshNode` passes an estimate for tells, state syncs, transfers, and mailbox pushes; a dropped frame releases its barrier slot as before.
+
+Test: `SerialExecutorByteBoundTest.theByteBudgetRejectsAndThenRecovers` (a 60-byte task runs; 50 fits; 60 more is rejected; the budget frees after the drain). `ResourceLimitTest` stays green. Verification: `.\mvnw.cmd test`.

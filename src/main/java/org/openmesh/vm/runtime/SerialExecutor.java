@@ -7,28 +7,45 @@ import java.util.Objects;
  * Runs submitted tasks one after another on a delegate executor.
  *
  * <p>Used per peer so that a handler waiting on an actor lock does not block the transport
- * reader (and therefore heartbeats), while preserving wire order for that peer.</p>
+ * reader (and therefore heartbeats), while preserving wire order for that peer. Both the task
+ * count and the bytes retained by queued frames are bounded: a decoded frame can hold up to
+ * {@code Codec.MAX_BYTES}, so a count-only bound does not bound memory.</p>
  */
 final class SerialExecutor {
 
+    private record Queued(Runnable task, long bytes) {
+    }
+
     private final java.util.concurrent.Executor delegate;
     private final int maxTasks;
-    private final ArrayDeque<Runnable> tasks = new ArrayDeque<>();
+    private final long maxBytes;
+    private final ArrayDeque<Queued> tasks = new ArrayDeque<>();
+    private long queuedBytes;
     private boolean running;
 
-    SerialExecutor(java.util.concurrent.Executor delegate, int maxTasks) {
+    SerialExecutor(java.util.concurrent.Executor delegate, int maxTasks, long maxBytes) {
         this.delegate = Objects.requireNonNull(delegate, "delegate");
         this.maxTasks = maxTasks;
+        this.maxBytes = maxBytes;
     }
 
     /** Returns false when the queue is at its bound; the caller should drop and log. */
     boolean submit(Runnable task) {
+        return submit(task, 0L);
+    }
+
+    /**
+     * Submits a task that retains {@code bytes} of decoded frame data. Returns false when either
+     * the task count or the retained-byte budget would be exceeded.
+     */
+    boolean submit(Runnable task, long bytes) {
         Objects.requireNonNull(task, "task");
         synchronized (this) {
-            if (tasks.size() >= maxTasks) {
+            if (tasks.size() >= maxTasks || queuedBytes + bytes > maxBytes) {
                 return false;
             }
-            tasks.addLast(task);
+            tasks.addLast(new Queued(task, Math.max(0L, bytes)));
+            queuedBytes += Math.max(0L, bytes);
             if (running) {
                 return true;
             }
@@ -40,16 +57,17 @@ final class SerialExecutor {
 
     private void drain() {
         while (true) {
-            Runnable task;
+            Queued queued;
             synchronized (this) {
-                task = tasks.pollFirst();
-                if (task == null) {
+                queued = tasks.pollFirst();
+                if (queued == null) {
                     running = false;
                     return;
                 }
+                queuedBytes -= queued.bytes;
             }
             try {
-                task.run();
+                queued.task.run();
             } catch (RuntimeException e) {
                 // A handler must not stop the per-peer queue.
                 System.getLogger(SerialExecutor.class.getName())
