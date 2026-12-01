@@ -297,7 +297,7 @@ final class ActorCell {
             if (recentMessageIds.contains(dedupKey)) {
                 return true;
             }
-            int messageBytes = message.payloadDirect().length;
+            int messageBytes = message.retainedBytes();
             if (mailbox.size() >= maxMailboxSize
                     || mailboxBytes + messageBytes > maxMailboxBytes) {
                 long now = System.nanoTime();
@@ -343,7 +343,7 @@ final class ActorCell {
                     }
                     message = mailbox.pollFirst();
                     if (message != null) {
-                        mailboxBytes -= message.payloadDirect().length;
+                        mailboxBytes -= message.retainedBytes();
                         mailboxVersion++;
                     }
                     mailboxDepth = mailbox.size();
@@ -444,7 +444,7 @@ final class ActorCell {
             // Messages accepted before the freeze win over messages that arrived while the
             // cell was frozen; only the latter may be shed at the bound.
             for (Message message : messages) {
-                int bytes = message.payloadDirect().length;
+                int bytes = message.retainedBytes();
                 if (mailbox.size() >= maxMailboxSize
                         || mailboxBytes + bytes > maxMailboxBytes) {
                     dropped++;
@@ -454,7 +454,7 @@ final class ActorCell {
                 mailboxBytes += bytes;
             }
             for (Message message : late) {
-                int bytes = message.payloadDirect().length;
+                int bytes = message.retainedBytes();
                 if (mailbox.size() >= maxMailboxSize
                         || mailboxBytes + bytes > maxMailboxBytes) {
                     dropped++;

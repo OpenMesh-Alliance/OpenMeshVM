@@ -134,7 +134,7 @@ Message types:
 | `FLUSH` | actorId, requestId | any → owner |
 | `FLUSH_REPLY` | requestId, ok, version, error | owner → requester |
 
-A mailbox is encoded as `int count`, then per message: `long messageId`, `string sender`, `bytes payload`. Continuous replication is skipped while the mailbox is non-empty, so it cannot erase a flushed mailbox; once the mailbox drains, the owner sends the new state with an empty mailbox. A `STATE_SYNC` with `mailboxIncluded = false` keeps the replica's existing mailbox, and the replica ignores it when the mailbox version does not match. Every state sync carries a unique `snapshotId`, echoed by `STATE_ACK`; a flush completes only when the ack names the snapshot that included its mailbox.
+A mailbox is encoded as `int count`, then per message: `long messageId`, `string sender`, `bytes payload`. Sender ids are limited to 128 characters and their UTF-8 bytes count toward the mailbox byte budget alongside the payload, both for a live mailbox and for a stored replica. Continuous replication is skipped while the mailbox is non-empty, so it cannot erase a flushed mailbox; once the mailbox drains, the owner sends the new state with an empty mailbox. A `STATE_SYNC` with `mailboxIncluded = false` keeps the replica's existing mailbox, and the replica ignores it when the mailbox version does not match. Every state sync carries a unique `snapshotId`, echoed by `STATE_ACK`; a flush completes only when the ack names the snapshot that included its mailbox.
 
 Unknown message types decode to an internal `Unknown` marker, are logged at `DEBUG`, and the frame is skipped; the connection stays open (forward compatibility). Encoding an unknown type is rejected.
 

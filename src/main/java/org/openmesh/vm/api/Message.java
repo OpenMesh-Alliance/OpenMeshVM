@@ -13,13 +13,22 @@ import java.util.Objects;
  */
 public final class Message {
 
+    /** Longest accepted sender id in characters. */
+    public static final int MAX_SENDER_LENGTH = 128;
+
     private final long id;
     private final String sender;
     private final byte[] payload;
+    private final int senderBytes;
 
     public Message(long id, String sender, byte[] payload) {
         this.id = id;
         this.sender = Objects.requireNonNull(sender, "sender");
+        if (sender.isEmpty() || sender.length() > MAX_SENDER_LENGTH) {
+            throw new IllegalArgumentException(
+                    "sender must be 1-" + MAX_SENDER_LENGTH + " characters");
+        }
+        this.senderBytes = utf8Length(sender);
         this.payload = Objects.requireNonNull(payload, "payload").clone();
     }
 
@@ -29,6 +38,29 @@ public final class Message {
 
     public String sender() {
         return sender;
+    }
+
+    /** UTF-8 size of the sender id; part of the message's retained metadata. */
+    public int senderBytes() {
+        return senderBytes;
+    }
+
+    /**
+     * Bytes this message retains in a mailbox or replica: the payload plus its sender metadata.
+     * Mailbox budgets use this so a hostile sender cannot bypass the byte cap.
+     */
+    public int retainedBytes() {
+        return payload.length + senderBytes;
+    }
+
+    private static int utf8Length(String value) {
+        int length = 0;
+        for (int i = 0; i < value.length(); ) {
+            int codePoint = value.codePointAt(i);
+            length += codePoint < 0x80 ? 1 : codePoint < 0x800 ? 2 : codePoint < 0x10000 ? 3 : 4;
+            i += Character.charCount(codePoint);
+        }
+        return length;
     }
 
     public byte[] payload() {

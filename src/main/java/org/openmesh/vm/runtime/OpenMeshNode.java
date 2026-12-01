@@ -641,7 +641,7 @@ public final class OpenMeshNode implements AutoCloseable {
             if (cell != null && cell.offer(message)) {
                 return;
             }
-            if (cell != null && cell.isFull(message.payloadDirect().length)) {
+            if (cell != null && cell.isFull(message.retainedBytes())) {
                 LOG.log(System.Logger.Level.DEBUG,
                         "dropping local tell to " + actor + ": mailbox is full");
                 return;
@@ -651,7 +651,7 @@ public final class OpenMeshNode implements AutoCloseable {
             LOG.log(System.Logger.Level.DEBUG,
                     "deferring tell to " + actor + " while its owner changes");
         }
-        int payloadBytes = message.payloadDirect().length;
+        int payloadBytes = message.retainedBytes();
         long totalBytes = pendingTellBytes.addAndGet(payloadBytes);
         if (pendingTells.size() >= maxPendingTells || totalBytes > maxPendingTellBytes) {
             pendingTellBytes.addAndGet(-payloadBytes);
@@ -676,7 +676,7 @@ public final class OpenMeshNode implements AutoCloseable {
             PendingTell pending = entry.getValue();
             if (now > pending.deadline) {
                 if (pendingTells.remove(entry.getKey(), pending)) {
-                    pendingTellBytes.addAndGet(-pending.message.payloadDirect().length);
+                    pendingTellBytes.addAndGet(-pending.message.retainedBytes());
                 }
                 LOG.log(System.Logger.Level.WARNING,
                         "[" + selfId + "] dropping undelivered tell "
@@ -700,7 +700,7 @@ public final class OpenMeshNode implements AutoCloseable {
                 ActorCell cell = cells.get(pending.actor);
                 if (cell != null && cell.offer(pending.message)) {
                     if (pendingTells.remove(entry.getKey(), pending)) {
-                        pendingTellBytes.addAndGet(-pending.message.payloadDirect().length);
+                        pendingTellBytes.addAndGet(-pending.message.retainedBytes());
                     }
                 } else {
                     pendingTells.replace(entry.getKey(), pending, next);
@@ -1096,7 +1096,7 @@ public final class OpenMeshNode implements AutoCloseable {
     private void onTellAck(WireMessage.TellAck ack) {
         PendingTell pending = pendingTells.remove(tellKey(ack.actor(), ack.messageId()));
         if (pending != null) {
-            pendingTellBytes.addAndGet(-pending.message.payloadDirect().length);
+            pendingTellBytes.addAndGet(-pending.message.retainedBytes());
         }
     }
 
@@ -1138,7 +1138,7 @@ public final class OpenMeshNode implements AutoCloseable {
         }
         long mailboxBytes = 0;
         for (Message message : sync.mailbox()) {
-            mailboxBytes += message.payloadDirect().length;
+            mailboxBytes += message.retainedBytes();
         }
         if (sync.mailbox().size() > maxMailboxSize || mailboxBytes > maxMailboxBytes) {
             LOG.log(System.Logger.Level.WARNING,

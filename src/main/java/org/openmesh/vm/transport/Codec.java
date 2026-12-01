@@ -326,8 +326,15 @@ public final class Codec {
     }
 
     private static String readString(DataInputStream in) throws IOException {
+        return readString(in, MAX_BYTES);
+    }
+
+    private static String readString(DataInputStream in, int maxLength) throws IOException {
         int length = in.readInt();
-        checkLength(length, in.available());
+        if (length < 0 || length > maxLength || length > in.available()) {
+            throw new ProtocolException("invalid string length: " + length
+                    + " (available " + in.available() + ")");
+        }
         byte[] bytes = new byte[length];
         in.readFully(bytes);
         return new String(bytes, StandardCharsets.UTF_8);
@@ -368,7 +375,8 @@ public final class Codec {
         }
         List<Message> mailbox = new ArrayList<>(count);
         for (int i = 0; i < count; i++) {
-            mailbox.add(new Message(in.readLong(), readString(in), readBytes(in)));
+            mailbox.add(new Message(in.readLong(),
+                    readString(in, Message.MAX_SENDER_LENGTH), readBytes(in)));
         }
         return mailbox;
     }
