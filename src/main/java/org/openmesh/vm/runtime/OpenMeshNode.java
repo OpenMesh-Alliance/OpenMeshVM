@@ -102,6 +102,17 @@ public final class OpenMeshNode implements AutoCloseable {
     private final Map<ActorId, List<FlushWaiter>> flushWaiters = new ConcurrentHashMap<>();
     private final java.util.Queue<ActorId> repairQueue = new java.util.concurrent.ConcurrentLinkedQueue<>();
     private final Set<ActorId> repairQueued = ConcurrentHashMap.newKeySet();
+    private final Map<ActorId, Long> repairQueuedAt = new ConcurrentHashMap<>();
+    private final java.util.concurrent.atomic.AtomicLong inboundDroppedFrames =
+            new java.util.concurrent.atomic.AtomicLong();
+    private final java.util.concurrent.atomic.AtomicLong queryStateCopies =
+            new java.util.concurrent.atomic.AtomicLong();
+    private final java.util.concurrent.atomic.AtomicLong directorySnapshots =
+            new java.util.concurrent.atomic.AtomicLong();
+    private final Map<String, java.util.concurrent.atomic.AtomicLong> inboundDroppedByPeer =
+            new ConcurrentHashMap<>();
+    private final Map<String, java.util.concurrent.atomic.AtomicLong> inboundDropLogNanos =
+            new ConcurrentHashMap<>();
     private final java.util.concurrent.atomic.AtomicBoolean repairPumping =
             new java.util.concurrent.atomic.AtomicBoolean();
     private final Set<String> alive = ConcurrentHashMap.newKeySet();
@@ -109,8 +120,12 @@ public final class OpenMeshNode implements AutoCloseable {
     private final Map<String, Long> lastSeen = new ConcurrentHashMap<>();
     private final Map<String, Long> lastIncarnation = new ConcurrentHashMap<>();
     private final Set<String> contacted = ConcurrentHashMap.newKeySet();
+    private final Set<String> resyncPending = ConcurrentHashMap.newKeySet();
+    private final Map<String, Long> lastEventResyncNanos = new ConcurrentHashMap<>();
+    private final Map<String, Long> lastRestartReconcileNanos = new ConcurrentHashMap<>();
     private final Map<String, Long> left = new ConcurrentHashMap<>();
     private final Set<String> directorySyncing = ConcurrentHashMap.newKeySet();
+    private final Map<String, Long> directorySyncGeneration = new ConcurrentHashMap<>();
     private final Map<String, Long> lastDirectorySync = new ConcurrentHashMap<>();
     private final Map<String, Long> lastDirectoryVersions = new ConcurrentHashMap<>();
     private final Map<String, SerialExecutor> controlQueues = new ConcurrentHashMap<>();
@@ -423,6 +438,16 @@ public final class OpenMeshNode implements AutoCloseable {
         return cells.size();
     }
 
+    /** Diagnostic: number of query replies that copied state (the capacity guard admitted). */
+    long queryStateCopies() {
+        return queryStateCopies.get();
+    }
+
+    /** Diagnostic: number of directory snapshots started, one per sendDirectoryTo call. */
+    long directorySnapshots() {
+        return directorySnapshots.get();
+    }
+
     int replicaCount() {
         return replicas.size();
     }
@@ -493,6 +518,11 @@ public final class OpenMeshNode implements AutoCloseable {
         int flushCount = 0;
         long oldestFlushMillis = 0;
         long now = System.nanoTime();
+        int pendingRepairs = repairQueue.size();
+        long oldestRepairMillis = 0;
+        for (Long queuedAt : repairQueuedAt.values()) {
+            oldestRepairMillis = Math.max(oldestRepairMillis, (now - queuedAt) / 1_000_000L);
+        }
         for (List<FlushWaiter> waiters : flushWaiters.values()) {
             synchronized (waiters) {
                 flushCount += waiters.size();
@@ -521,7 +551,8 @@ public final class OpenMeshNode implements AutoCloseable {
                 oldestDeadMillis, pendingTells.size(), oldestTellMillis, pendingPushes.size(),
                 moves.size(), directory.size(), flushCount, oldestFlushMillis, unsynced,
                 lagging, mailboxDepth, transport.outboundQueueDepth(), transport.droppedFrames(),
-                allocator.allocatedBlocks(), allocator.slabCount());
+                inboundDroppedFrames.get(), transport.outboundQueuedBytes(), pendingRepairs,
+                oldestRepairMillis, allocator.allocatedBlocks(), allocator.slabCount());
     }
 
     /** Announces `LEAVE`, stops all tasks, closes the transport, and releases state. */
@@ -762,13 +793,13 @@ public final class OpenMeshNode implements AutoCloseable {
             }
             if (cell != null && cell.isFull(message.retainedBytes())) {
                 LOG.log(System.Logger.Level.DEBUG,
-                        "dropping local tell to " + actor + ": mailbox is full");
+                        "[" + selfId + "] dropping local tell to " + actor + ": mailbox is full");
                 return;
             }
             // The cell may be closing for a move, or the placement may be stale. Keep the
             // message pending so the retry loop can deliver it once the new owner is known.
             LOG.log(System.Logger.Level.DEBUG,
-                    "deferring tell to " + actor + " while its owner changes");
+                    "[" + selfId + "] deferring tell to " + actor + " while its owner changes");
         }
         int payloadBytes = message.retainedBytes();
         long totalBytes = pendingTellBytes.addAndGet(payloadBytes);
@@ -1018,7 +1049,7 @@ public final class OpenMeshNode implements AutoCloseable {
             if (!isMember(heartbeat.nodeId()) || !heartbeat.nodeId().equals(from)) {
                 LOG.log(System.Logger.Level.WARNING,
                         "[" + selfId + "] rejecting heartbeat from " + from
-                                + " claiming " + heartbeat.nodeId());
+                                + " claiming " + TcpTransport.displayId(heartbeat.nodeId()));
                 return;
             }
             onHeartbeat(heartbeat);
@@ -1039,7 +1070,8 @@ public final class OpenMeshNode implements AutoCloseable {
         }
         if (message instanceof WireMessage.Hello hello) {
             LOG.log(System.Logger.Level.DEBUG,
-                    "unexpected HELLO after handshake from " + hello.nodeId());
+                    "[" + selfId + "] unexpected HELLO after handshake from "
+                            + TcpTransport.displayId(hello.nodeId()));
             return;
         }
         if (message instanceof WireMessage.Query
@@ -1049,7 +1081,7 @@ public final class OpenMeshNode implements AutoCloseable {
             // per-peer queue so they cannot block tells and cannot grow without limit.
             SerialExecutor controls = controlQueues.computeIfAbsent(from,
                     ignored -> new SerialExecutor(actorExecutor, maxInboundQueue,
-                            maxInboundQueueBytes, "control:" + from));
+                            maxInboundQueueBytes, "[" + selfId + "] control:" + from + " "));
             InboundOrder order = inboundOrder(from);
             Runnable task;
             if (message instanceof WireMessage.Flush flush) {
@@ -1073,15 +1105,13 @@ public final class OpenMeshNode implements AutoCloseable {
                 task = () -> handleMessage(from, message);
             }
             if (!controls.submit(task, inboundRetainedBytes(message))) {
-                LOG.log(System.Logger.Level.WARNING,
-                        "[" + selfId + "] control queue for " + from
-                                + " is full; dropping " + message.getClass().getSimpleName());
+                recordInboundDrop(from, message);
             }
             return;
         }
         SerialExecutor queue = inboundQueues.computeIfAbsent(from,
                 ignored -> new SerialExecutor(actorExecutor, maxInboundQueue,
-                            maxInboundQueueBytes, "data:" + from));
+                            maxInboundQueueBytes, "[" + selfId + "] data:" + from + " "));
         InboundOrder order = inboundOrder(from);
         long sequence = order.receivedData();
         if (!queue.submit(() -> {
@@ -1092,9 +1122,31 @@ public final class OpenMeshNode implements AutoCloseable {
             }
         }, inboundRetainedBytes(message))) {
             order.completedData(sequence);
+            recordInboundDrop(from, message);
+        }
+    }
+
+    /**
+     * Counts an inbound frame that was not admitted, and logs at most one warning per peer per
+     * second. The queue-full decision runs on the peer's socket-reader thread, so an unthrottled
+     * warning would write to stderr at wire rate once a single peer exceeds its queue bound.
+     */
+    private void recordInboundDrop(String peer, WireMessage message) {
+        inboundDroppedFrames.incrementAndGet();
+        java.util.concurrent.atomic.AtomicLong dropped =
+                inboundDroppedByPeer.computeIfAbsent(peer,
+                        ignored -> new java.util.concurrent.atomic.AtomicLong());
+        dropped.incrementAndGet();
+        java.util.concurrent.atomic.AtomicLong lastLog =
+                inboundDropLogNanos.computeIfAbsent(peer,
+                        ignored -> new java.util.concurrent.atomic.AtomicLong());
+        long now = System.nanoTime();
+        long previous = lastLog.get();
+        if (now - previous >= 1_000_000_000L && lastLog.compareAndSet(previous, now)) {
             LOG.log(System.Logger.Level.WARNING,
-                    "[" + selfId + "] inbound queue for " + from
-                            + " is full; dropping " + message.getClass().getSimpleName());
+                    "[" + selfId + "] inbound queue for " + peer + " is full; dropped "
+                            + dropped.getAndSet(0) + " frame(s) since the last record, latest "
+                            + message.getClass().getSimpleName());
         }
     }
 
@@ -1173,7 +1225,7 @@ public final class OpenMeshNode implements AutoCloseable {
                 case WireMessage.Hello ignored -> {
                 }
                 case WireMessage.Unknown unknown -> LOG.log(System.Logger.Level.DEBUG,
-                        "ignoring unknown wire type " + unknown.type());
+                        "[" + selfId + "] ignoring unknown wire type " + unknown.type());
             }
         } catch (RuntimeException e) {
             LOG.log(System.Logger.Level.ERROR, "[" + selfId + "] failed to handle " + message.getClass().getSimpleName() + ": " + e, e);
@@ -1188,7 +1240,7 @@ public final class OpenMeshNode implements AutoCloseable {
         if (!leave.nodeId().equals(from)) {
             LOG.log(System.Logger.Level.WARNING,
                     "[" + selfId + "] rejecting LEAVE from " + from
-                            + " claiming " + leave.nodeId());
+                            + " claiming " + TcpTransport.displayId(leave.nodeId()));
             return;
         }
         left.put(from, leave.incarnation());
@@ -1211,21 +1263,11 @@ public final class OpenMeshNode implements AutoCloseable {
         if (closed || !isMember(peer)) {
             return;
         }
-        contacted.remove(peer);
-        lastDirectoryVersions.remove(peer);
-        lastDirectorySync.remove(peer);
-        try {
-            actorExecutor.execute(() -> {
-                if (closed) {
-                    return;
-                }
-                directorySyncing.remove(peer);
-                sendDirectoryTo(peer);
-                scheduleMissingReplicas();
-            });
-        } catch (RejectedExecutionException e) {
-            LOG.log(System.Logger.Level.DEBUG, "connect resync skipped during shutdown");
-        }
+        // The next heartbeat performs the resync (the one trigger per session): it also marks
+        // the peer alive before replica assignment, which the connect thread cannot do yet.
+        // Keep the periodic version/sync markers: the reconnect path is rate-limited, while the
+        // periodic path still only sends when the directory actually changed.
+        resyncPending.add(peer);
     }
 
     private void onHeartbeat(WireMessage.Heartbeat heartbeat) {
@@ -1251,6 +1293,7 @@ public final class OpenMeshNode implements AutoCloseable {
                 lastSeen.put(peer, System.nanoTime());
                 lastIncarnation.put(peer, heartbeat.incarnation());
                 contacted.add(peer);
+                resyncPending.remove(peer);
                 LOG.log(System.Logger.Level.INFO,
                         "[" + selfId + "] node " + peer + " rejoined with incarnation "
                                 + heartbeat.incarnation());
@@ -1260,6 +1303,7 @@ public final class OpenMeshNode implements AutoCloseable {
             return;
         }
         boolean firstContact = contacted.add(peer);
+        boolean resync = resyncPending.remove(peer);
         alive.add(peer);
         lastSeen.put(peer, System.nanoTime());
         Long previous = lastIncarnation.get(peer);
@@ -1270,20 +1314,58 @@ public final class OpenMeshNode implements AutoCloseable {
         if (restarted) {
             // A restart faster than the failure timeout keeps the peer in `alive`. Its memory
             // is gone, so the state we replicate to it and the actors it owned must be
-            // reconciled even though it never looked dead.
-            LOG.log(System.Logger.Level.INFO,
-                    "[" + selfId + "] node " + peer + " restarted with incarnation "
-                            + heartbeat.incarnation());
-            reconcileRestart(peer);
+            // reconciled even though it never looked dead. Rate-limit it: a member can bump the
+            // incarnation on every heartbeat, and each reconciliation is an O(cells) full
+            // resnapshot.
+            resyncPending.remove(peer);
+            if (claimRestartReconcile(peer)) {
+                LOG.log(System.Logger.Level.INFO,
+                        "[" + selfId + "] node " + peer + " restarted with incarnation "
+                                + heartbeat.incarnation());
+                reconcileRestart(peer);
+            }
             return;
         }
-        if (firstContact) {
-            sendDirectoryTo(peer);
+        if (firstContact || resync) {
             scheduleMissingReplicas();
+            if (firstContact || claimDirectoryResync(peer)) {
+                resyncPending.remove(peer);
+                sendDirectoryTo(peer);
+            } else {
+                // Keep it pending; the next heartbeat retries once the rate window passes.
+                resyncPending.add(peer);
+            }
         }
         if (debugDue(lastHeartbeatReceivedLogNanos)) {
             LOG.log(System.Logger.Level.DEBUG, "[" + selfId + "] heartbeat from " + peer);
         }
+    }
+
+    /**
+     * At most one event-driven directory snapshot per peer per second. A connect storm or a
+     * forged session must not turn every ~100-byte handshake into an O(directory) transfer;
+     * a skipped resync stays pending and retries on the next heartbeat.
+     */
+    private boolean claimDirectoryResync(String peer) {
+        return claimOnce(lastEventResyncNanos, peer, 1_000_000_000L);
+    }
+
+    /** At most one restart reconciliation per peer per second. */
+    private boolean claimRestartReconcile(String peer) {
+        return claimOnce(lastRestartReconcileNanos, peer, 1_000_000_000L);
+    }
+
+    private static boolean claimOnce(Map<String, Long> last, String peer, long intervalNanos) {
+        long now = System.nanoTime();
+        boolean[] claimed = {false};
+        last.compute(peer, (ignored, previous) -> {
+            if (previous == null || now - previous >= intervalNanos) {
+                claimed[0] = true;
+                return now;
+            }
+            return previous;
+        });
+        return claimed[0];
     }
 
     /** Sends the current placements to a newly contacted peer so it can bootstrap its directory. */
@@ -1291,13 +1373,18 @@ public final class OpenMeshNode implements AutoCloseable {
         if (!directorySyncing.add(peer)) {
             return;
         }
+        directorySnapshots.incrementAndGet();
         long version = directory.version();
+        long generation = directorySyncGeneration.merge(peer, 1L, Long::sum);
         lastDirectorySync.put(peer, System.nanoTime());
-        sendDirectoryChunk(peer, directory.snapshot(), 0, version);
+        sendDirectoryChunk(peer, directory.snapshot(), 0, version, generation);
     }
 
     private void sendDirectoryChunk(String peer, List<Placement> placements, int index,
-                                    long syncedVersion) {
+                                    long syncedVersion, long generation) {
+        if (!currentDirectoryGeneration(peer, generation)) {
+            return;
+        }
         if (closed || dead.contains(peer)) {
             directorySyncing.remove(peer);
             return;
@@ -1308,7 +1395,7 @@ public final class OpenMeshNode implements AutoCloseable {
             return;
         }
         if (transport.outboundQueueDepth() > 2_048) {
-            scheduleDirectoryChunk(peer, placements, index, syncedVersion);
+            scheduleDirectoryChunk(peer, placements, index, syncedVersion, generation);
             return;
         }
         int end = Math.min(index + 512, placements.size());
@@ -1320,18 +1407,30 @@ public final class OpenMeshNode implements AutoCloseable {
             }
         }
         if (end < placements.size()) {
-            scheduleDirectoryChunk(peer, placements, end, syncedVersion);
+            scheduleDirectoryChunk(peer, placements, end, syncedVersion, generation);
         } else {
             lastDirectoryVersions.put(peer, syncedVersion);
             directorySyncing.remove(peer);
         }
     }
 
+    /** True when no newer snapshot has superseded this stream for the peer. */
+    private boolean currentDirectoryGeneration(String peer, long generation) {
+        Long current = directorySyncGeneration.get(peer);
+        if (current == null || current != generation) {
+            if (current == null) {
+                directorySyncing.remove(peer);
+            }
+            return false;
+        }
+        return true;
+    }
+
     private void scheduleDirectoryChunk(String peer, List<Placement> placements, int index,
-                                        long syncedVersion) {
+                                        long syncedVersion, long generation) {
         try {
-            timer.schedule(() -> sendDirectoryChunk(peer, placements, index, syncedVersion),
-                    25, TimeUnit.MILLISECONDS);
+            timer.schedule(() -> sendDirectoryChunk(peer, placements, index, syncedVersion,
+                    generation), 25, TimeUnit.MILLISECONDS);
         } catch (RejectedExecutionException e) {
             directorySyncing.remove(peer);
         }
@@ -1610,6 +1709,12 @@ public final class OpenMeshNode implements AutoCloseable {
                             + " epoch " + transfer.epoch() + " (current " + currentEpoch + ")");
             return;
         }
+        if (transfer.version() < 0) {
+            LOG.log(System.Logger.Level.WARNING,
+                    "[" + selfId + "] rejecting transfer of " + transfer.actor()
+                            + " with negative version " + transfer.version());
+            return;
+        }
         if (!cells.containsKey(transfer.actor())
                 && (cells.size() >= maxDirectoryEntries
                     || directory.size() >= maxDirectoryEntries)) {
@@ -1772,22 +1877,21 @@ public final class OpenMeshNode implements AutoCloseable {
                     return;
                 }
                 ActorCell cell = push.context.cell;
-                if (cell.mailboxVersion() != push.mailboxVersion) {
-                    // New messages arrived while the push was in flight; keep the source alive
-                    // and send another snapshot before completing the handoff.
-                    ActorCell.MailboxView view = cell.mailboxView();
-                    if (!view.messages().isEmpty()) {
-                        queuePush(push.context, view.messages(), view.version());
+                // Drop exactly the messages the target acknowledged; the mailbox stays open so
+                // a later failure can still restore it. Anything that arrived while the push
+                // was in flight is sent in another round.
+                ActorCell.MailboxView remaining = cell.removeDelivered(push.messages);
+                if (remaining.messages().isEmpty()) {
+                    List<Message> raced = cell.closeAndDrain();
+                    if (!raced.isEmpty()) {
+                        queuePush(push.context, raced, cell.mailboxVersion());
                         return;
                     }
-                }
-                List<Message> remaining = cell.closeAndDrain();
-                if (!remaining.isEmpty()) {
-                    queuePush(push.context, remaining, cell.mailboxVersion());
-                    return;
-                }
-                if (finishMove(push.context)) {
-                    push.context.done.complete(null);
+                    if (finishMove(push.context)) {
+                        push.context.done.complete(null);
+                    }
+                } else {
+                    queuePush(push.context, remaining.messages(), remaining.version());
                 }
             }
         }
@@ -1812,7 +1916,16 @@ public final class OpenMeshNode implements AutoCloseable {
                     0, new byte[0], 0));
             return;
         }
+        // Do not copy a large state only to have the control budget drop the reply. The reply
+        // frame is a function of the state size, so check the bound first.
+        if (!transport.hasControlCapacity(from, cell.stateCapacity() + 256)) {
+            LOG.log(System.Logger.Level.DEBUG,
+                    "[" + selfId + "] dropping query for " + query.actor()
+                            + " from " + from + ": control queue is full");
+            return;
+        }
         ActorCell.StateView view = cell.stateView();
+        queryStateCopies.incrementAndGet();
         send(from, new WireMessage.QueryReply(query.requestId(), true, query.actor(), selfId,
                 view.version(), view.state(), view.mailboxSize()));
     }
@@ -1875,7 +1988,7 @@ public final class OpenMeshNode implements AutoCloseable {
     private void onPeerDisconnected(String peer) {
         // A closed socket is not a dead node. The heartbeat timeout decides that, so a
         // reconnect stays healthy instead of permanently removing a live peer.
-        LOG.log(System.Logger.Level.DEBUG, "connection to " + peer + " closed");
+        LOG.log(System.Logger.Level.DEBUG, "[" + selfId + "] connection to " + peer + " closed");
         if (!dead.contains(peer) && !closed) {
             // Kick the outbound queue so it reconnects now instead of at the next tick.
             send(peer, new WireMessage.Heartbeat(selfId, incarnation));
@@ -1903,7 +2016,7 @@ public final class OpenMeshNode implements AutoCloseable {
                 repairAfterLoss(peer, "replica death", () -> handleReplicaDeath(peer));
             });
         } catch (RejectedExecutionException e) {
-            LOG.log(System.Logger.Level.DEBUG, "repair skipped during shutdown");
+            LOG.log(System.Logger.Level.DEBUG, "[" + selfId + "] repair skipped during shutdown");
         }
     }
 
@@ -1921,7 +2034,7 @@ public final class OpenMeshNode implements AutoCloseable {
         try {
             actorExecutor.execute(this::assignMissingReplicas);
         } catch (RejectedExecutionException e) {
-            LOG.log(System.Logger.Level.DEBUG, "replica assignment skipped during shutdown");
+            LOG.log(System.Logger.Level.DEBUG, "[" + selfId + "] replica assignment skipped during shutdown");
         }
     }
 
@@ -1949,7 +2062,7 @@ public final class OpenMeshNode implements AutoCloseable {
                 }
             });
         } catch (RejectedExecutionException e) {
-            LOG.log(System.Logger.Level.DEBUG, "restart reconciliation skipped during shutdown");
+            LOG.log(System.Logger.Level.DEBUG, "[" + selfId + "] restart reconciliation skipped during shutdown");
         }
     }
 
@@ -1970,6 +2083,7 @@ public final class OpenMeshNode implements AutoCloseable {
     /** Queues a full replica snapshot for an actor; the pump paces the copies. */
     private void scheduleReplicaRepair(ActorId actor) {
         if (repairQueued.add(actor)) {
+            repairQueuedAt.put(actor, System.nanoTime());
             repairQueue.add(actor);
         }
     }
@@ -1998,20 +2112,33 @@ public final class OpenMeshNode implements AutoCloseable {
             ActorId actor;
             while (sent < MAX_REPAIRS_PER_BATCH && (actor = repairQueue.poll()) != null) {
                 repairQueued.remove(actor);
+                repairQueuedAt.remove(actor);
                 ActorCell cell = cells.get(actor);
                 if (cell == null || !cell.durable() || cell.replicaNode() == null) {
                     continue;
                 }
+                // One copy per cell at a time: a slow handler holds the snapshot lock, and
+                // without this guard every retry interval would queue another full copy.
                 long estimate = cell.estimatedSnapshotBytes();
                 if (sent > 0 && batchBytes + estimate > REPAIR_BATCH_BYTES) {
                     scheduleReplicaRepair(actor);
                     break;
                 }
+                if (!cell.beginSync()) {
+                    continue;
+                }
                 batchBytes += estimate;
                 try {
-                    actorExecutor.execute(() -> sendSync(cell, true));
+                    actorExecutor.execute(() -> {
+                        try {
+                            sendSync(cell, true);
+                        } finally {
+                            cell.endSync();
+                        }
+                    });
                 } catch (RejectedExecutionException e) {
-                    LOG.log(System.Logger.Level.DEBUG, "replica repair skipped during shutdown");
+                    cell.endSync();
+                    LOG.log(System.Logger.Level.DEBUG, "[" + selfId + "] replica repair skipped during shutdown");
                     break;
                 }
                 sent++;
@@ -2029,7 +2156,7 @@ public final class OpenMeshNode implements AutoCloseable {
             replicationTimer.schedule(this::pumpReplicaRepairs, REPAIR_PUMP_DELAY_MS,
                     TimeUnit.MILLISECONDS);
         } catch (RejectedExecutionException e) {
-            LOG.log(System.Logger.Level.DEBUG, "replica repair pump skipped during shutdown");
+            LOG.log(System.Logger.Level.DEBUG, "[" + selfId + "] replica repair pump skipped during shutdown");
         }
     }
 
@@ -2133,7 +2260,7 @@ public final class OpenMeshNode implements AutoCloseable {
                 // One bad replica must not abort the loop or the periodic task that called us.
                 if (closed) {
                     LOG.log(System.Logger.Level.DEBUG,
-                            "promotion skipped during shutdown: " + e.getMessage());
+                            "[" + selfId + "] promotion skipped during shutdown: " + e.getMessage());
                 } else {
                     LOG.log(System.Logger.Level.ERROR,
                             "[" + selfId + "] promotion of " + data.actor() + " failed: " + e, e);
@@ -2158,7 +2285,7 @@ public final class OpenMeshNode implements AutoCloseable {
         Supplier<Actor> factory = actorTypes.get(data.type());
         if (factory == null) {
             LOG.log(System.Logger.Level.ERROR,
-                    "[" + selfId + "] cannot promote " + data.actor() + ": unknown type " + data.type());
+                    "[" + selfId + "] cannot promote " + data.actor() + ": unknown type " + TcpTransport.displayId(data.type()));
             replicas.remove(data.actor());
             return;
         }

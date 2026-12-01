@@ -29,7 +29,7 @@ final class SerialExecutor {
         this.delegate = Objects.requireNonNull(delegate, "delegate");
         this.maxTasks = maxTasks;
         this.maxBytes = maxBytes;
-        this.label = label == null ? "inbound" : label;
+        this.label = label == null ? "[inbound] " : label;
     }
 
     /** Returns false when the queue is at its bound; the caller should drop and log. */
@@ -75,7 +75,7 @@ final class SerialExecutor {
                 // A handler must not stop the per-peer queue, not even with an Error: the
                 // queue carries every non-liveness frame for that peer.
                 System.getLogger(SerialExecutor.class.getName())
-                        .log(System.Logger.Level.ERROR, "[" + label + "] task failed: " + e, e);
+                        .log(System.Logger.Level.ERROR, label + "task failed: " + e, e);
             }
         }
     }

@@ -67,3 +67,8 @@ Verification: `.\mvnw.cmd test` (136 tests, 0 failures).
 
 ActorCell warnings/errors now start with [ownerNode]; SerialExecutor is labelled (data:peer / control:peer) in its error records; NodeMain's stdin warning names the node; the INFO lifecycle lines for replica promotion/replacement/drop carry [selfId].
 
+
+## Round-4 verification (2026-12-01)
+
+Remaining DEBUG records (connection close, tell drop/deferral, unknown wire type, shutdown skips, promotion skip) now carry [selfId]; the SerialExecutor ERROR prefix names the local node.
+

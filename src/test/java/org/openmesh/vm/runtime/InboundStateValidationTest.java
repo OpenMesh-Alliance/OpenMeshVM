@@ -49,4 +49,24 @@ class InboundStateValidationTest {
             assertTrue(node.placement(ghost).isEmpty());
         }
     }
+
+    @Test
+    void aNegativeTransferVersionCreatesNoCell() throws Exception {
+        try (OpenMeshNode node = TestSupport.counterNode("a", 0)
+                .peer("evil", "127.0.0.1", TestSupport.freePort()).build()) {
+            node.start();
+            ActorId ghost = ActorId.of("ghost");
+
+            try (TestPeer peer = TestPeer.connect("evil", node.port())) {
+                peer.send(new WireMessage.Placement(ghost, "evil", 1, true,
+                        CounterActor.TYPE));
+                peer.send(new WireMessage.Transfer(ghost, 2, true, CounterActor.TYPE, -1,
+                        new byte[8], List.of()));
+                Thread.sleep(300);
+            }
+
+            assertEquals(0, node.localCellCount(),
+                    "a transfer with a negative version must not install a cell");
+        }
+    }
 }

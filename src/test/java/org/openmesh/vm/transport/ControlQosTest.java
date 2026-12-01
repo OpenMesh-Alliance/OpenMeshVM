@@ -1,5 +1,7 @@
 package org.openmesh.vm.transport;
 
+import org.openmesh.vm.TestFrames;
+
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.BufferedInputStream;
@@ -48,6 +50,65 @@ class ControlQosTest {
         }
     }
 
+    @Test
+    void aSustainedControlStreamDoesNotStarveData() throws Exception {
+        try (ServerSocket server = new ServerSocket(0)) {
+            java.util.concurrent.atomic.AtomicInteger controls = new java.util.concurrent.atomic.AtomicInteger();
+            java.util.concurrent.atomic.AtomicInteger beforeTell = new java.util.concurrent.atomic.AtomicInteger(-1);
+            java.util.concurrent.CountDownLatch tellSeen = new java.util.concurrent.CountDownLatch(1);
+            Thread.ofVirtual().start(() -> countFrames(server, controls, beforeTell, tellSeen));
+            try (TcpTransport transport = new TcpTransport("a", 0)) {
+                transport.addPeer("p", "127.0.0.1", server.getLocalPort());
+                transport.start();
+                transport.send("p", new WireMessage.Heartbeat("a", 1));
+                awaitSession(transport);
+                Thread.sleep(100);
+
+                ActorId actor = ActorId.of("a");
+                for (int i = 0; i < 200; i++) {
+                    transport.send("p", new WireMessage.QueryReply(i, true, actor, "a", 0,
+                            new byte[0], 0));
+                }
+                transport.send("p", new WireMessage.Tell(actor, 1, new byte[] {1}));
+
+                assertTrue(tellSeen.await(2, TimeUnit.SECONDS),
+                        "data frame was starved by a sustained control stream");
+                assertTrue(beforeTell.get() <= 64,
+                        "too many control frames were served before the data frame: "
+                                + beforeTell.get());
+            }
+        }
+    }
+
+    private static void countFrames(ServerSocket server,
+                                    java.util.concurrent.atomic.AtomicInteger controls,
+                                    java.util.concurrent.atomic.AtomicInteger beforeTell,
+                                    CountDownLatch tellSeen) {
+        try (Socket socket = server.accept()) {
+            DataInputStream in = new DataInputStream(
+                    new BufferedInputStream(socket.getInputStream()));
+            DataOutputStream out = new DataOutputStream(
+                    new BufferedOutputStream(socket.getOutputStream()));
+            readFrame(in);
+            byte[] hello = Codec.encode(new WireMessage.Hello("p"));
+            out.writeInt(hello.length);
+            out.write(hello);
+            out.flush();
+            while (true) {
+                WireMessage message = readFrame(in);
+                if (message instanceof WireMessage.QueryReply) {
+                    controls.incrementAndGet();
+                } else if (message instanceof WireMessage.Tell) {
+                    beforeTell.compareAndSet(-1, controls.get());
+                    tellSeen.countDown();
+                    return;
+                }
+            }
+        } catch (IOException e) {
+            // transport closed
+        }
+    }
+
     private static void awaitSession(TcpTransport transport) {
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
         while (System.nanoTime() < deadline) {
@@ -87,9 +148,6 @@ class ControlQosTest {
     }
 
     private static WireMessage readFrame(DataInputStream in) throws IOException {
-        int length = in.readInt();
-        byte[] payload = new byte[length];
-        in.readFully(payload);
-        return Codec.decode(payload);
+        return TestFrames.readFrame(in);
     }
 }

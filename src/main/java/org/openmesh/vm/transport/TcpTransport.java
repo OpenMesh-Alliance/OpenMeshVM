@@ -37,6 +37,8 @@ public final class TcpTransport implements Transport {
     private static final int CONNECT_TIMEOUT_MS = 2_000;
     private static final int MAX_OUTBOUND_FRAMES = 4_096;
     private static final int MAX_CONTROL_FRAMES = 1_024;
+    /** Control frames served back to back before one queued data frame gets a turn. */
+    private static final int MAX_CONTROL_BURST = 32;
     /** Retained bytes per peer for bulk data; control has its own budget so a data backlog
      * can never starve acknowledgements or replies. */
     private static final long MAX_DATA_BYTES = 48L * 1024 * 1024;
@@ -116,7 +118,7 @@ public final class TcpTransport implements Transport {
         long bytes = 0;
         for (OutboundQueue queue : outbound.values()) {
             synchronized (queue) {
-                bytes += queue.dataBytes + queue.controlBytes;
+                bytes += queue.dataBytes + queue.controlBytes + queue.writingBytes;
             }
         }
         return bytes;
@@ -247,6 +249,16 @@ public final class TcpTransport implements Transport {
         // Never connect or write on the caller's thread. Each peer has one serial writer, so
         // frames stay ordered while heartbeats/actors are not held hostage by a slow socket.
         return outbound.computeIfAbsent(nodeId, OutboundQueue::new).enqueue(message);
+    }
+
+    /**
+     * Whether a control frame of the given estimated size would be admitted for the peer right
+     * now. Callers that must copy a large value to build the frame check this first, so a full
+     * control budget does not cause the copy and then drop the reply.
+     */
+    public boolean hasControlCapacity(String nodeId, long estimatedBytes) {
+        OutboundQueue queue = outbound.get(nodeId);
+        return queue == null || queue.hasControlCapacity(estimatedBytes);
     }
 
     /** Waits until all outbound queues are empty and no writer is mid-write. */
@@ -399,8 +411,9 @@ public final class TcpTransport implements Transport {
         socket.setSoTimeout(READ_TIMEOUT_MS);
         String initiator = initiatorHint == null ? hello.nodeId() : initiatorHint;
         session.initiator(initiator);
-        Session effective = register(hello.nodeId(), session, initiator);
-        if (effective == session) {
+        Registration registration = register(hello.nodeId(), session, initiator);
+        Session effective = registration.session();
+        if (effective == session && registration.announce()) {
             connectHandler.accept(hello.nodeId());
         }
         return new Handshake(hello.nodeId(), effective, effective == session);
@@ -417,7 +430,7 @@ public final class TcpTransport implements Transport {
      * sockets exist, the one initiated by the lexicographically smaller node id wins; when only
      * one exists, both sides use it.</p>
      */
-    private Session register(String peerId, Session candidate, String initiator) {
+    private Registration register(String peerId, Session candidate, String initiator) {
         Object lock = sessionLocks.computeIfAbsent(peerId, ignored -> new Object());
         synchronized (lock) {
             Session previous = sessions.get(peerId);
@@ -435,7 +448,7 @@ public final class TcpTransport implements Transport {
                             + candidate.initiator());
                 }
                 candidate.close();
-                return previous;
+                return new Registration(previous, false);
             }
             if (LOG.isLoggable(System.Logger.Level.DEBUG)) {
                 LOG.log(System.Logger.Level.DEBUG, "[" + selfId + "] session for " + peerId
@@ -443,10 +456,14 @@ public final class TcpTransport implements Transport {
                         + (previous == null ? "none" : previous.initiator()) + ")");
             }
             sessions.put(peerId, candidate);
+            // A live session replaced by the preferred initiator is the simultaneous-connect
+            // case: both sockets were established at the same time, so there is nothing the new
+            // one missed. Notifying again would duplicate the reconnect directory snapshot.
+            boolean announce = previous == null || previous.closed();
             if (previous != null && previous != candidate) {
                 previous.close();
             }
-            return candidate;
+            return new Registration(candidate, announce);
         }
     }
 
@@ -464,7 +481,7 @@ public final class TcpTransport implements Transport {
                         () -> readProgressHandler.accept(peerId));
                 if (message instanceof WireMessage.Unknown unknown) {
                     LOG.log(System.Logger.Level.DEBUG,
-                            "ignoring unknown frame type " + unknown.type() + " from " + peerId);
+                            "[" + selfId + "] ignoring unknown frame type " + unknown.type() + " from " + peerId);
                     continue;
                 }
                 messageHandler.accept(new Envelope(peerId, message));
@@ -480,7 +497,7 @@ public final class TcpTransport implements Transport {
         } catch (IOException e) {
             if (running.get()) {
                 LOG.log(System.Logger.Level.DEBUG,
-                        "connection to " + peerId + " ended: " + e.getMessage());
+                        "[" + selfId + "] connection to " + peerId + " ended: " + e.getMessage());
             }
         } finally {
             boolean removed = sessions.remove(peerId, session);
@@ -593,6 +610,9 @@ public final class TcpTransport implements Transport {
         return out.toString();
     }
 
+    private record Registration(Session session, boolean announce) {
+    }
+
     private record Handshake(String peerId, Session session, boolean owner) {
     }
 
@@ -643,19 +663,27 @@ public final class TcpTransport implements Transport {
         private final Thread worker;
         private final Object signal = new Object();
         private int inFlight;
+        private int controlBurst;
         private long dataBytes;
         private long controlBytes;
+        /** Bytes of the single frame currently being written; still retained until it returns. */
+        private long writingBytes;
 
-        private OutboundQueue(String peerId) {
-            this.peerId = peerId;
+        private OutboundQueue(String peerId) {            this.peerId = peerId;
             this.worker = Thread.ofPlatform()
                     .daemon(true)
                     .name("openmesh-tcp-" + selfId + "-out-" + peerId)
                     .start(this::run);
         }
 
-        private boolean enqueue(WireMessage message) {
-            OutboundClass kind = outboundClass(message);
+        private boolean hasControlCapacity(long bytes) {
+            synchronized (this) {
+                return control.size() < MAX_CONTROL_FRAMES
+                        && controlBytes + writingBytes + bytes <= MAX_CONTROL_BYTES;
+            }
+        }
+
+        private boolean enqueue(WireMessage message) {            OutboundClass kind = outboundClass(message);
             // Liveness frames are tiny and must never be blocked by a full byte budget.
             long bytes = kind == OutboundClass.LIVENESS ? 0 : WireSize.estimate(message);
             OutboundFrame frame = new OutboundFrame(message, bytes, kind);
@@ -705,10 +733,15 @@ public final class TcpTransport implements Transport {
             while (running.get()) {
                 OutboundFrame frame = priority.poll();
                 if (frame == null) {
-                    frame = control.poll();
-                }
-                if (frame == null) {
-                    frame = queue.poll();
+                    // Control is normally preferred over bulk data (PERF-016), but an absolute
+                    // preference lets a peer that sustains small control frames starve its own
+                    // state syncs, transfers, and flush barriers. After a bounded burst, serve
+                    // one data frame if any is queued.
+                    boolean preferData = controlBurst >= MAX_CONTROL_BURST;
+                    frame = preferData ? queue.poll() : control.poll();
+                    if (frame == null) {
+                        frame = preferData ? control.poll() : queue.poll();
+                    }
                 }
                 if (frame == null) {
                     // Nothing queued: wait for a signal (or a bounded timeout so a stopped
@@ -728,9 +761,12 @@ public final class TcpTransport implements Transport {
                 synchronized (this) {
                     if (frame.kind == OutboundClass.CONTROL) {
                         controlBytes -= frame.bytes;
-                    } else {
+                        controlBurst++;
+                    } else if (frame.kind == OutboundClass.DATA) {
                         dataBytes -= frame.bytes;
+                        controlBurst = 0;
                     }
+                    writingBytes += frame.bytes;
                     inFlight++;
                 }
                 Session session = null;
@@ -767,6 +803,7 @@ public final class TcpTransport implements Transport {
                     }
                 } finally {
                     synchronized (this) {
+                        writingBytes -= frame.bytes;
                         inFlight--;
                         notifyAll();
                     }

@@ -18,16 +18,19 @@ import org.openmesh.vm.api.Message;
 /**
  * One live actor: behavior, off-heap state, mailbox, and the flags that keep it single-threaded.
  *
- * <p>Two locks keep the design deadlock-free and still consistent:</p>
+ * <p>Three locks and the cell monitor keep the design consistent:</p>
  * <ul>
  *   <li>{@code mailboxLock} guards mailbox, dedup window, scheduling flags, and the
  *       {@code processing} flag. Enqueueing never waits for actor code.</li>
  *   <li>{@code stateLock} guards the off-heap state, version, and replication bookkeeping. It is
  *       held while behavior runs, so a snapshot can never observe a half-written state.</li>
+ *   <li>{@code snapshotLock} serializes full snapshot copies; it is taken before
+ *       {@code stateLock} and {@code mailboxLock}, never after them.</li>
  * </ul>
  *
- * <p>Locks are never nested: actor A sending to actor B only touches B's mailbox lock, even while
- * A holds its own state lock. That removes the classic "actors sending to each other" deadlock.</p>
+ * <p>Actor-to-actor sends never hold the sender's {@code stateLock} while taking the target's
+ * mailbox lock. The only nesting is {@code snapshotLock -> stateLock/mailboxLock}; the cell
+ * monitor (synchronized methods) is never held across another lock.</p>
  */
 final class ActorCell {
 
@@ -200,6 +203,11 @@ final class ActorCell {
     /** Cheap upper-bound estimate of the bytes a full snapshot will copy right now. */
     long estimatedSnapshotBytes() {
         return (long) state.capacity() + mailboxBytes;
+    }
+
+    /** Capacity of the off-heap state in bytes; used to size a query reply before copying it. */
+    long stateCapacity() {
+        return state.capacity();
     }
 
     boolean beginSync() {
@@ -528,6 +536,33 @@ final class ActorCell {
     /** Copies the pending mailbox without closing the cell; used by a move before final handoff. */
     MailboxView mailboxView() {
         synchronized (mailboxLock) {
+            return new MailboxView(mailboxVersion, new ArrayList<>(mailbox));
+        }
+    }
+
+    /**
+     * Removes messages the target acknowledged from a late-mailbox push and returns whatever is
+     * still pending (messages that arrived while the push was in flight). The source stays open:
+     * if the move fails after this point, {@link #restoreMailbox} can still unwind it.
+     */
+    MailboxView removeDelivered(List<Message> delivered) {
+        synchronized (mailboxLock) {
+            if (!delivered.isEmpty()) {
+                mailbox.removeIf(message -> {
+                    for (Message acknowledged : delivered) {
+                        if (message == acknowledged) {
+                            return true;
+                        }
+                    }
+                    return false;
+                });
+                mailboxBytes = 0;
+                for (Message message : mailbox) {
+                    mailboxBytes += message.retainedBytes();
+                }
+                mailboxDepth = mailbox.size();
+                mailboxVersion++;
+            }
             return new MailboxView(mailboxVersion, new ArrayList<>(mailbox));
         }
     }
