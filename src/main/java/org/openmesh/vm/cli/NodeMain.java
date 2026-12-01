@@ -41,6 +41,10 @@ public final class NodeMain {
         OpenMeshNode node = builder.build();
         node.start();
 
+        System.getLogger(NodeMain.class.getName()).log(System.Logger.Level.INFO,
+                "OpenMeshVM " + buildVersion() + " starting as node " + options.nodeId
+                        + " on port " + node.port());
+
         CountDownLatch stopped = new CountDownLatch(1);
         Runnable close = () -> {
             node.close();
@@ -60,6 +64,12 @@ public final class NodeMain {
         } catch (IllegalStateException ignored) {
             // The JVM is already shutting down through the hook.
         }
+    }
+
+    /** Build identity from the jar manifest; {@code dev} when running from classes. */
+    static String buildVersion() {
+        String version = NodeMain.class.getPackage().getImplementationVersion();
+        return version == null || version.isBlank() ? "dev" : version;
     }
 
     /**

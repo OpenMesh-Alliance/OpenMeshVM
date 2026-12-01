@@ -56,6 +56,7 @@
                     <archive>
                         <manifest>
                             <mainClass>org.openmesh.vm.cli.NodeMain</mainClass>
+                            <addDefaultImplementationEntries>true</addDefaultImplementationEntries>
                         </manifest>
                     </archive>
                 </configuration>

@@ -36,6 +36,8 @@ jobs:
           test -f target/openmesh-vm-*.jar
           unzip -p target/openmesh-vm-*.jar META-INF/MANIFEST.MF \
             | grep -q "Main-Class: org.openmesh.vm.cli.NodeMain"
+          unzip -p target/openmesh-vm-*.jar META-INF/MANIFEST.MF \
+            | grep -q "Implementation-Version: "
 
       - name: Upload Surefire reports on failure
         if: failure()

@@ -193,7 +193,7 @@ SLEEP <millis>
 STOP | QUIT
 ```
 
-Responses: `OK ...`, `STATE <actorId> <value> <owner> <version>`, `WHERE <actorId> <node> <epoch>`, `FLUSH <version>`, `STATUS node=... actors=... replicas=... dead=... lag=...`, `ERR <message>`, and `READY <nodeId> <port>` once started.
+Responses: `OK ...`, `STATE <actorId> <value> <owner> <version>`, `WHERE <actorId> <node> <epoch>`, `FLUSH <version>`, `STATUS node=... actors=... replicas=... dead=... lag=...`, `ERR <message>`, and `READY <nodeId> <port>` once started. Startup also logs `OpenMeshVM <version> starting as node <id> on port <port>`; the jar manifest carries `Implementation-Version`.
 
 ## 6. Project Structure
 

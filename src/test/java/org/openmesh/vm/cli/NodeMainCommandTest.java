@@ -12,8 +12,7 @@ import org.openmesh.vm.runtime.OpenMeshNode;
 class NodeMainCommandTest {
 
     @Test
-    void malformedCommandsReturnAStableUsageError() {
-        PrintStream previous = System.out;
+    void malformedCommandsReturnAStableUsageError() {        PrintStream previous = System.out;
         ByteArrayOutputStream output = new ByteArrayOutputStream();
         System.setOut(new PrintStream(output, true, StandardCharsets.UTF_8));
         try (OpenMeshNode node = TestSupport.counterNode("a", 0).build()) {
@@ -31,5 +30,11 @@ class NodeMainCommandTest {
         } finally {
             System.setOut(previous);
         }
+    }
+
+    @Test
+    void theBuildVersionIsAlwaysIdentifiable() {
+        assertTrue(NodeMain.buildVersion() != null && !NodeMain.buildVersion().isBlank(),
+                "startup must always name a build, even without a jar manifest");
     }
 }
