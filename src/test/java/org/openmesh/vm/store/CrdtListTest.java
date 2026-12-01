@@ -9,6 +9,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.nio.charset.StandardCharsets;
 import java.util.Comparator;
+import java.util.ConcurrentModificationException;
 import java.util.Iterator;
 import java.util.List;
 import java.util.ListIterator;
@@ -331,6 +332,90 @@ class CrdtListTest {
         list.addAll(List.of("x", "y"));
         list.retainAll(List.of("b", "y"));
         assertEquals(List.of("b", "y"), List.copyOf(list));
+    }
+
+    @Test
+    void clearInvalidatesOlderSnapshotIterators() {
+        ClusterStore store = store(options());
+        CrdtList<String> list = store.list("coll", Codecs.utf8());
+
+        list.add("a");
+        list.add("b");
+
+        ListIterator<String> it = list.listIterator();
+        assertEquals("a", it.next()); // lastRet = 0
+
+        list.clear(); // generation 0 -> 1
+        assertEquals(0, list.size());
+
+        // A stale snapshot iterator must not rewrite the old generation back, which would
+        // resurrect every cleared element.
+        assertThrows(ConcurrentModificationException.class, it::remove);
+        assertThrows(ConcurrentModificationException.class, () -> it.set("x"));
+        assertThrows(ConcurrentModificationException.class, () -> it.add("y"));
+
+        // No resurrection: the list is still empty.
+        assertEquals(0, list.size());
+        assertTrue(list.isEmpty());
+
+        // A fresh iterator observes the empty list.
+        assertFalse(list.iterator().hasNext());
+    }
+
+    @Test
+    void staleIndexMemberIsNotVisible() {
+        StoreOptions options = options();
+        StoreBackend backend = backend(options);
+        ClusterStore store = new ClusterStore(backend, options);
+        CrdtList<String> list = store.list("coll", Codecs.utf8());
+
+        list.add("a"); // live element at position [0x80]
+
+        // Add a stale index member for generation 0 with no backing element entry; it sorts
+        // before the live element, so it would be resolved at index 0 if it were visible.
+        byte[] stalePosition = new byte[] {(byte) 0x7f};
+        byte[] staleId = new byte[16];
+        new CollectionIndex(backend, options, bytes("coll"), 0L)
+                .add(CollectionKeys.encodeMember(stalePosition, staleId));
+
+        // size(), toArray(), get(), contains(), and the iterator all share one "live member"
+        // definition and therefore ignore the stale member.
+        assertEquals(1, list.size());
+        assertEquals(1, list.toArray().length);
+        assertEquals("a", list.get(0));
+        assertThrows(IndexOutOfBoundsException.class, () -> list.get(1));
+        assertFalse(list.isEmpty());
+        assertTrue(list.contains("a"));
+        assertFalse(list.contains("z"));
+        assertEquals(0, list.indexOf("a"));
+        assertEquals(0, list.lastIndexOf("a"));
+        assertEquals(List.of("a"), List.copyOf(list));
+
+        Iterator<String> it = list.iterator();
+        assertEquals("a", it.next());
+        assertFalse(it.hasNext());
+    }
+
+    @Test
+    void iteratorAddRejectsNull() {
+        ClusterStore store = store(options());
+        CrdtList<String> list = store.list("coll", Codecs.utf8());
+
+        list.add("a");
+        ListIterator<String> it = list.listIterator();
+        assertThrows(NullPointerException.class, () -> it.add(null));
+    }
+
+    @Test
+    void addIntElementRejectsBadIndexWithoutCreatingMeta() {
+        StoreOptions options = options();
+        StoreBackend backend = backend(options);
+        ClusterStore store = new ClusterStore(backend, options);
+        CrdtList<String> list = store.list("coll", Codecs.utf8());
+
+        assertThrows(IndexOutOfBoundsException.class, () -> list.add(5, "x"));
+        // The failed insert must not have created the collection metadata.
+        assertNull(backend.get(CollectionKeys.meta(bytes("coll"))));
     }
 
     private static byte[] metaHead(StoreBackend backend, String coll) {
