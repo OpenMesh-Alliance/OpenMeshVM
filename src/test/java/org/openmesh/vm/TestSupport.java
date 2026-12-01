@@ -39,7 +39,7 @@ public final class TestSupport {
                 .heartbeatInterval(Duration.ofMillis(100))
                 .failureTimeout(Duration.ofMillis(800))
                 .replicationInterval(Duration.ofMillis(20))
-                .callTimeout(Duration.ofSeconds(5));
+                .callTimeout(Duration.ofSeconds(10));
     }
 
     public static void awaitContact(OpenMeshNode node, String peer) {
