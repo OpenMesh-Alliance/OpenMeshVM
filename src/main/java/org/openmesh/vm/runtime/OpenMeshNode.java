@@ -76,6 +76,7 @@ public final class OpenMeshNode implements AutoCloseable {
     private final Map<String, PendingTell> pendingTells = new ConcurrentHashMap<>();
     private final Map<ActorId, MoveContext> moves = new ConcurrentHashMap<>();
     private final Map<ActorId, PendingPush> pendingPushes = new ConcurrentHashMap<>();
+    private final Map<ActorId, PushSource> pushSources = new ConcurrentHashMap<>();
     private final Map<String, SerialExecutor> inboundQueues = new ConcurrentHashMap<>();
     private final Map<ActorId, List<FlushWaiter>> flushWaiters = new ConcurrentHashMap<>();
     private final Set<String> alive = ConcurrentHashMap.newKeySet();
@@ -232,6 +233,7 @@ public final class OpenMeshNode implements AutoCloseable {
             throw new IllegalStateException("actor already exists: " + id);
         }
         replicas.remove(id);
+        pushSources.remove(id);
         Placement placement = new Placement(id, selfId, 1, durable, type);
         directory.apply(placement);
         broadcast(placementMessage(placement));
@@ -1245,6 +1247,7 @@ public final class OpenMeshNode implements AutoCloseable {
             previous.dispose();
         }
         replicas.remove(transfer.actor());
+        pushSources.put(transfer.actor(), new PushSource(from, transfer.epoch()));
         Placement placement = new Placement(transfer.actor(), selfId, transfer.epoch(),
                 transfer.durable(), transfer.type());
         directory.apply(placement);
@@ -1321,8 +1324,12 @@ public final class OpenMeshNode implements AutoCloseable {
 
     private void onMailboxPush(String from, WireMessage.MailboxPush push) {
         ActorCell cell = cells.get(push.actor());
-        if (cell == null || cell.epoch() != push.epoch()) {
-            // Do not acknowledge: the source retries until the actor is where it expects it.
+        PushSource source = pushSources.get(push.actor());
+        if (cell == null || cell.epoch() != push.epoch()
+                || source == null || !source.nodeId().equals(from)
+                || source.epoch() != push.epoch()) {
+            // Do not acknowledge: only the source of the transfer that installed this
+            // epoch may finish the move with its late mailbox.
             return;
         }
         boolean accepted = true;
@@ -1829,6 +1836,9 @@ public final class OpenMeshNode implements AutoCloseable {
     }
 
     private record PendingReply(CompletableFuture<WireMessage> future, String expectedNode) {
+    }
+
+    private record PushSource(String nodeId, long epoch) {
     }
 
     private static final class MoveContext {
