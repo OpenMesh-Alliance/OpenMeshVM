@@ -571,7 +571,7 @@ public final class OpenMeshNode implements AutoCloseable {
                     new IllegalStateException("too many in-flight moves"));
         }
         long newEpoch = cell.epoch() + 1;
-        MoveContext context = new MoveContext(cell, targetNode, newEpoch);
+        MoveContext context = new MoveContext(cell, targetNode, newEpoch, timeout);
         if (moves.putIfAbsent(actor, context) != null) {
             return CompletableFuture.failedFuture(
                     new IllegalStateException("a move is already in progress for " + actor));
@@ -1666,7 +1666,7 @@ public final class OpenMeshNode implements AutoCloseable {
     private void queuePush(MoveContext context, List<Message> messages, long mailboxVersion) {
         long now = System.nanoTime();
         PendingPush push = new PendingPush(context.cell.id(), context.targetNode,
-                context.newEpoch, messages, context, now + callTimeout.toNanos(),
+                context.newEpoch, messages, context, context.deadlineNanos,
                 now + retryInterval.toNanos(), 0, mailboxVersion);
         pendingPushes.put(context.cell.id(), push);
         sendPush(push);
@@ -2414,15 +2414,18 @@ public final class OpenMeshNode implements AutoCloseable {
         private final ActorCell cell;
         private final String targetNode;
         private final long newEpoch;
+        private final long deadlineNanos;
         private volatile ActorCell.Snapshot snapshot;
         private volatile String failureReason;
         private final CompletableFuture<Void> done = new CompletableFuture<>();
         private volatile ScheduledFuture<?> timeout;
 
-        private MoveContext(ActorCell cell, String targetNode, long newEpoch) {
+        private MoveContext(ActorCell cell, String targetNode, long newEpoch,
+                            java.time.Duration timeout) {
             this.cell = cell;
             this.targetNode = targetNode;
             this.newEpoch = newEpoch;
+            this.deadlineNanos = System.nanoTime() + timeout.toNanos();
         }
     }
 
