@@ -102,6 +102,26 @@ final class NodeProcess implements AutoCloseable {
                 "command '" + command + "' failed on " + id + ": " + response);
     }
 
+    /** FLUSH can fail until the first heartbeat assigns a replica; retry within the test wait. */
+    void flushEventually(String actor) {
+        long deadline = System.nanoTime() + WAIT.toNanos();
+        String last = "";
+        while (System.nanoTime() < deadline) {
+            last = command("FLUSH " + actor);
+            if (last.startsWith("FLUSH")) {
+                return;
+            }
+            try {
+                Thread.sleep(100);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException("interrupted while flushing " + actor, e);
+            }
+        }
+        throw new AssertionError("FLUSH " + actor + " never succeeded on " + id
+                + "; last response: " + last);
+    }
+
     private String awaitLine(java.util.function.Predicate<String> predicate, Duration timeout)
             throws InterruptedException {
         long deadline = System.nanoTime() + timeout.toNanos();

@@ -7,6 +7,7 @@ import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
 import org.openmesh.vm.api.Actor;
 import org.openmesh.vm.api.ActorContext;
@@ -33,6 +34,9 @@ final class ActorCell {
     private static final System.Logger LOG = System.getLogger(ActorCell.class.getName());
     private static final int DEDUP_WINDOW = 256;
 
+    private record MessageKey(String sender, long messageId) {
+    }
+
     record Snapshot(long version, long mailboxVersion, byte[] state, List<Message> mailbox) {
     }
 
@@ -40,6 +44,9 @@ final class ActorCell {
     }
 
     record MailboxView(long version, List<Message> messages) {
+    }
+
+    record FlushReservation(long snapshotId, boolean send) {
     }
 
     private final ActorId id;
@@ -58,7 +65,7 @@ final class ActorCell {
     private final Object mailboxLock = new Object();
     private final Object stateLock = new Object();
     private final ArrayDeque<Message> mailbox = new ArrayDeque<>();
-    private final LinkedHashSet<String> recentMessageIds = new LinkedHashSet<>();
+    private final LinkedHashSet<MessageKey> recentMessageIds = new LinkedHashSet<>();
 
     private volatile long epoch;
     private volatile long version;
@@ -73,6 +80,10 @@ final class ActorCell {
     private volatile long lastMailboxSnapshotId;
     private volatile long lastMailboxSnapshotVersion;
     private volatile long lastMailboxSnapshotMailboxVersion;
+    private volatile long inFlightFullSnapshotId;
+    private volatile long inFlightFullVersion;
+    private volatile long inFlightFullMailboxVersion;
+    private volatile long lastAckedFullSnapshotId;
     private volatile boolean replicaSynced;
     private volatile long mailboxVersion;
     private volatile long lastSyncedMailboxVersion;
@@ -84,6 +95,8 @@ final class ActorCell {
     private boolean closed;
     private final AtomicBoolean syncScheduled = new AtomicBoolean();
     private final AtomicLong syncIds = new AtomicLong();
+    private final Object ackLock = new Object();
+    private final ReentrantLock snapshotLock = new ReentrantLock();
 
     ActorCell(ActorId id, String type, String ownerNode, long epoch, boolean durable,
               Actor behavior, ActorState state, ActorContext context, int maxMailboxSize,
@@ -140,7 +153,7 @@ final class ActorCell {
     }
 
     void markAcked(long value) {
-        synchronized (stateLock) {
+        synchronized (ackLock) {
             lastAckedVersion = Math.max(lastAckedVersion, value);
             replicaSynced = true;
         }
@@ -209,6 +222,42 @@ final class ActorCell {
             lastMailboxSnapshotId = snapshotId;
             lastMailboxSnapshotVersion = stateVersion;
             lastMailboxSnapshotMailboxVersion = mailboxVersion;
+            inFlightFullSnapshotId = snapshotId;
+            inFlightFullVersion = stateVersion;
+            inFlightFullMailboxVersion = mailboxVersion;
+        }
+    }
+
+    synchronized FlushReservation reserveFlushSnapshot(long version, long mailboxVersion) {
+        if (inFlightFullSnapshotId != 0
+                && inFlightFullVersion >= version
+                && inFlightFullMailboxVersion >= mailboxVersion) {
+            return new FlushReservation(inFlightFullSnapshotId, false);
+        }
+        long snapshotId = nextSnapshotId();
+        inFlightFullSnapshotId = snapshotId;
+        inFlightFullVersion = version;
+        inFlightFullMailboxVersion = mailboxVersion;
+        return new FlushReservation(snapshotId, true);
+    }
+
+    synchronized void ackFullSnapshot(long snapshotId) {
+        if (snapshotId > lastAckedFullSnapshotId) {
+            lastAckedFullSnapshotId = snapshotId;
+        }
+        if (snapshotId == inFlightFullSnapshotId) {
+            inFlightFullSnapshotId = 0;
+        }
+    }
+
+    /** True once the replica acknowledged this snapshot or a newer one. */
+    boolean isSnapshotAcked(long snapshotId) {
+        return lastAckedFullSnapshotId >= snapshotId;
+    }
+
+    synchronized void abortFullSnapshot(long snapshotId) {
+        if (snapshotId == inFlightFullSnapshotId) {
+            inFlightFullSnapshotId = 0;
         }
     }
 
@@ -236,9 +285,10 @@ final class ActorCell {
         return mailboxSent;
     }
 
-    boolean isFull() {
+    boolean isFull(int incomingBytes) {
         synchronized (mailboxLock) {
-            return mailbox.size() >= maxMailboxSize;
+            return mailbox.size() >= maxMailboxSize
+                    || mailboxBytes + incomingBytes > maxMailboxBytes;
         }
     }
 
@@ -252,7 +302,7 @@ final class ActorCell {
             if (closed) {
                 return false;
             }
-            String dedupKey = message.sender() + "#" + message.id();
+            MessageKey dedupKey = new MessageKey(message.sender(), message.id());
             if (recentMessageIds.contains(dedupKey)) {
                 return true;
             }
@@ -292,37 +342,42 @@ final class ActorCell {
     /** Runs until the mailbox is empty, the cell is frozen, or the cell is closed. */
     void process() {
         while (true) {
-            Message message;
-            synchronized (mailboxLock) {
-                if (closed || frozen || mailbox.isEmpty()) {
-                    scheduled = false;
-                    return;
-                }
-                message = mailbox.pollFirst();
-                if (message != null) {
-                    mailboxBytes -= message.payloadDirect().length;
-                    mailboxVersion++;
-                }
-                mailboxDepth = mailbox.size();
-                processing = true;
-            }
+            snapshotLock.lock();
             try {
-                synchronized (stateLock) {
-                    try {
-                        behavior.onMessage(context, message);
-                    } catch (Throwable e) {
-                        LOG.log(System.Logger.Level.ERROR,
-                                "actor " + id + " failed on message " + message.id()
-                                        + " from " + message.sender(), e);
+                Message message;
+                synchronized (mailboxLock) {
+                    if (closed || frozen || mailbox.isEmpty()) {
+                        scheduled = false;
+                        return;
                     }
-                    version++;
-                    dirty = true;
+                    message = mailbox.pollFirst();
+                    if (message != null) {
+                        mailboxBytes -= message.payloadDirect().length;
+                        mailboxVersion++;
+                    }
+                    mailboxDepth = mailbox.size();
+                    processing = true;
+                }
+                try {
+                    synchronized (stateLock) {
+                        try {
+                            behavior.onMessage(context, message);
+                        } catch (Throwable e) {
+                            LOG.log(System.Logger.Level.ERROR,
+                                    "actor " + id + " failed on message " + message.id()
+                                            + " from " + message.sender(), e);
+                        }
+                        version++;
+                        dirty = true;
+                    }
+                } finally {
+                    synchronized (mailboxLock) {
+                        processing = false;
+                        mailboxLock.notifyAll();
+                    }
                 }
             } finally {
-                synchronized (mailboxLock) {
-                    processing = false;
-                    mailboxLock.notifyAll();
-                }
+                snapshotLock.unlock();
             }
         }
     }
@@ -395,22 +450,36 @@ final class ActorCell {
             if (closed) {
                 return;
             }
+            List<Message> late = new ArrayList<>(mailbox);
+            mailbox.clear();
+            mailboxBytes = 0;
             int dropped = 0;
-            for (int i = messages.size() - 1; i >= 0; i--) {
-                Message message = messages.get(i);
+            // Messages accepted before the freeze win over messages that arrived while the
+            // cell was frozen; only the latter may be shed at the bound.
+            for (Message message : messages) {
                 int bytes = message.payloadDirect().length;
                 if (mailbox.size() >= maxMailboxSize
                         || mailboxBytes + bytes > maxMailboxBytes) {
                     dropped++;
                     continue;
                 }
-                mailbox.addFirst(message);
+                mailbox.addLast(message);
+                mailboxBytes += bytes;
+            }
+            for (Message message : late) {
+                int bytes = message.payloadDirect().length;
+                if (mailbox.size() >= maxMailboxSize
+                        || mailboxBytes + bytes > maxMailboxBytes) {
+                    dropped++;
+                    continue;
+                }
+                mailbox.addLast(message);
                 mailboxBytes += bytes;
             }
             if (dropped > 0) {
                 LOG.log(System.Logger.Level.WARNING,
                         "restoring mailbox for " + id + " dropped " + dropped
-                                + " messages beyond the configured bound");
+                                + " late messages beyond the configured bound");
             }
             mailboxDepth = mailbox.size();
             mailboxVersion++;
@@ -472,20 +541,25 @@ final class ActorCell {
     }
 
     Snapshot snapshot() {
-        long snapshotVersion;
-        byte[] snapshotState;
-        synchronized (stateLock) {
-            snapshotVersion = version;
-            snapshotState = state.toByteArray();
+        snapshotLock.lock();
+        try {
+            long snapshotVersion;
+            byte[] snapshotState;
+            synchronized (stateLock) {
+                snapshotVersion = version;
+                snapshotState = state.toByteArray();
+            }
+            List<Message> snapshotMailbox;
+            long snapshotMailboxVersion;
+            synchronized (mailboxLock) {
+                snapshotMailbox = new ArrayList<>(mailbox);
+                snapshotMailboxVersion = mailboxVersion;
+            }
+            return new Snapshot(snapshotVersion, snapshotMailboxVersion, snapshotState,
+                    snapshotMailbox);
+        } finally {
+            snapshotLock.unlock();
         }
-        List<Message> snapshotMailbox;
-        long snapshotMailboxVersion;
-        synchronized (mailboxLock) {
-            snapshotMailbox = new ArrayList<>(mailbox);
-            snapshotMailboxVersion = mailboxVersion;
-        }
-        return new Snapshot(snapshotVersion, snapshotMailboxVersion, snapshotState,
-                snapshotMailbox);
     }
 
     /** State-only view for queries; does not copy the mailbox. */

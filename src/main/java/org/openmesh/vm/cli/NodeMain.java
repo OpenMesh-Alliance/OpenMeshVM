@@ -4,6 +4,9 @@ import java.io.BufferedReader;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.logging.Handler;
+import java.util.logging.Level;
+import java.util.logging.Logger;
 import org.openmesh.vm.api.ActorId;
 import org.openmesh.vm.demo.CounterActor;
 import org.openmesh.vm.runtime.NodeHealth;
@@ -23,6 +26,7 @@ public final class NodeMain {
 
     public static void main(String[] args) throws Exception {
         Options options = Options.parse(args);
+        configureLogging(options.logLevel);
         OpenMeshNode.Builder builder = OpenMeshNode.builder(options.nodeId, options.port)
                 .actorType(CounterActor.TYPE, CounterActor::new)
                 .heartbeatInterval(Duration.ofMillis(100))
@@ -96,7 +100,7 @@ public final class NodeMain {
                 case "STATUS" -> reply(formatHealth(node.health()));
                 case "WAIT" -> {
                     String peer = parts[1];
-                    long deadline = System.nanoTime() + 5_000_000_000L;
+                    long deadline = System.nanoTime() + 15_000_000_000L;
                     while (!node.isAlive(peer) && System.nanoTime() < deadline) {
                         Thread.sleep(20);
                     }
@@ -120,6 +124,25 @@ public final class NodeMain {
             }
         }
         return true;
+    }
+
+    private static void configureLogging(String levelName) {
+        Level level = toLevel(levelName);
+        Logger root = Logger.getLogger("");
+        root.setLevel(level);
+        for (Handler handler : root.getHandlers()) {
+            handler.setLevel(level);
+        }
+    }
+
+    private static Level toLevel(String name) {
+        return switch (name.toUpperCase()) {
+            case "DEBUG", "TRACE" -> Level.FINE;
+            case "INFO" -> Level.INFO;
+            case "WARN", "WARNING" -> Level.WARNING;
+            case "ERROR" -> Level.SEVERE;
+            default -> Level.parse(name.toUpperCase());
+        };
     }
 
     private static void reply(String line) {
@@ -149,13 +172,14 @@ public final class NodeMain {
     }
 
     private record Options(String nodeId, int port, int failureTimeoutMs, int callTimeoutMs,
-                           java.util.List<Peer> peers) {
+                           java.util.List<Peer> peers, String logLevel) {
 
         private static Options parse(String[] args) {
             String id = null;
             int port = -1;
             int failureTimeout = 1500;
             int callTimeout = 5000;
+            String logLevel = "INFO";
             java.util.List<Peer> peers = new java.util.ArrayList<>();
             for (int i = 0; i < args.length; i++) {
                 String arg = args[i];
@@ -164,6 +188,7 @@ public final class NodeMain {
                     case "--port" -> port = Integer.parseInt(args[++i]);
                     case "--failure-timeout-ms" -> failureTimeout = Integer.parseInt(args[++i]);
                     case "--call-timeout-ms" -> callTimeout = Integer.parseInt(args[++i]);
+                    case "--log-level" -> logLevel = args[++i];
                     case "--peers" -> {
                         for (String entry : args[++i].split(",")) {
                             if (entry.isBlank()) {
@@ -183,9 +208,11 @@ public final class NodeMain {
             }
             if (id == null || port < 0) {
                 throw new IllegalArgumentException(
-                        "usage: NodeMain --id <node> --port <port> [--peers a@host:port,...]");
+                        "usage: NodeMain --id <node> --port <port>"
+                                + " [--peers a@host:port,...] [--log-level INFO|DEBUG]");
             }
-            return new Options(id, port, failureTimeout, callTimeout, peers);
+            toLevel(logLevel);
+            return new Options(id, port, failureTimeout, callTimeout, peers, logLevel);
         }
     }
 }
