@@ -68,8 +68,9 @@ final class SerialExecutor {
             }
             try {
                 queued.task.run();
-            } catch (RuntimeException e) {
-                // A handler must not stop the per-peer queue.
+            } catch (RuntimeException | Error e) {
+                // A handler must not stop the per-peer queue, not even with an Error: the
+                // queue carries every non-liveness frame for that peer.
                 System.getLogger(SerialExecutor.class.getName())
                         .log(System.Logger.Level.ERROR, "inbound task failed: " + e, e);
             }
