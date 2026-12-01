@@ -1,0 +1,184 @@
+package org.openmesh.vm.socket;
+
+import java.io.IOException;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicReference;
+
+/**
+ * A dependency-free socket server: listener lifecycle, admission limits, timeouts, drain, and
+ * events. The application supplies the protocol through a {@link ConnectionHandler}.
+ *
+ * <p>One server owns one listener. See {@code docs/superpowers/specs/2026-12-01-socket-library-design.md}.</p>
+ */
+public final class SocketServer implements AutoCloseable {
+
+    private final SocketServerConfig config;
+    private final ConnectionHandler handler;
+    private final Transport transport;
+    private final ConnectionRegistry registry = new ConnectionRegistry();
+    private final Set<Thread> connectionThreads = ConcurrentHashMap.newKeySet();
+    private final AtomicReference<ServerStatus> status = new AtomicReference<>(ServerStatus.NEW);
+
+    private final ServerSocket listener;
+    private final List<Acceptor> acceptors = new ArrayList<>();
+    private final List<Thread> acceptorThreads = new ArrayList<>();
+
+    private SocketServer(SocketServerConfig config, ConnectionHandler handler,
+                         Transport transport, ServerSocket listener) {
+        this.config = config;
+        this.handler = handler;
+        this.transport = transport;
+        this.listener = listener;
+    }
+
+    /** Binds the listener and starts accepting; throws when the port cannot be bound. */
+    public static SocketServer start(SocketServerConfig config, ConnectionHandler handler) {
+        if (handler == null) {
+            throw new IllegalArgumentException("handler must not be null");
+        }
+        Transport transport = new TcpListenerTransport();
+        ServerSocket listener;
+        try {
+            listener = transport.listen(config);
+        } catch (IOException e) {
+            throw new SocketServerException(
+                    "cannot listen on " + config.host() + ":" + config.port(), e);
+        }
+        SocketServer server = new SocketServer(config, handler, transport, listener);
+        server.startAcceptors();
+        server.status.set(ServerStatus.RUNNING);
+        return server;
+    }
+
+    private void startAcceptors() {
+        for (int i = 0; i < config.acceptors(); i++) {
+            Acceptor acceptor = new Acceptor(this, transport, listener,
+                    config.acceptBackoff().toMillis());
+            Thread thread = Thread.ofPlatform()
+                    .daemon(true)
+                    .name("openmesh-socket-accept-" + listener.getLocalPort() + "-" + i)
+                    .start(acceptor);
+            acceptors.add(acceptor);
+            acceptorThreads.add(thread);
+        }
+    }
+
+    public int port() {
+        return listener.getLocalPort();
+    }
+
+    public ServerStatus status() {
+        return status.get();
+    }
+
+    public int activeConnections() {
+        return registry.activeCount();
+    }
+
+    public ListenerInfo listenerInfo() {
+        return transport.sockname(listener);
+    }
+
+    public SocketServerConfig config() {
+        return config;
+    }
+
+    // --- accept side -------------------------------------------------------
+
+    void acceptFailed(IOException cause) {
+        config.events().acceptFailed(cause);
+    }
+
+    void handleAccepted(Socket socket) {
+        if (!registry.tryReserve(config.maxConnections())) {
+            closeQuietly(socket);
+            return;
+        }
+        Runnable body = () -> serve(socket);
+        Thread thread = config.connectionThreads() == ThreadMode.VIRTUAL
+                ? Thread.ofVirtual().name("openmesh-socket-conn-" + socket.getRemoteSocketAddress())
+                        .start(body)
+                : Thread.ofPlatform().daemon(true)
+                        .name("openmesh-socket-conn-" + socket.getRemoteSocketAddress())
+                        .start(body);
+        connectionThreads.add(thread);
+    }
+
+    private void serve(Socket socket) {
+        Connection connection;
+        try {
+            connection = new Connection(socket);
+        } catch (IOException e) {
+            closeQuietly(socket);
+            registry.release();
+            connectionThreads.remove(Thread.currentThread());
+            return;
+        }
+        registry.add(connection);
+        try {
+            applyReadTimeout(connection);
+            handler.onConnection(connection);
+            connection.markReason(CloseReason.HANDLER_RETURNED, null);
+        } catch (Throwable ignored) {
+            connection.markReason(CloseReason.IO_ERROR, null);
+        } finally {
+            connection.closeAs(connection.reason(), null);
+            try {
+                handler.onClose(connection, connection.reason());
+            } catch (RuntimeException ignored) {
+                // an application callback must not break the accounting below
+            }
+            registry.remove(connection);
+            registry.release();
+            connectionThreads.remove(Thread.currentThread());
+        }
+    }
+
+    private void applyReadTimeout(Connection connection) {
+        long millis = config.readTimeout().toMillis();
+        if (millis <= 0) {
+            return;
+        }
+        try {
+            connection.socket().setSoTimeout((int) Math.min(Integer.MAX_VALUE, millis));
+        } catch (IOException ignored) {
+            // a socket that cannot take a timeout is closed by its handler
+        }
+    }
+
+    // --- shutdown ----------------------------------------------------------
+
+    @Override
+    public void close() {
+        status.set(ServerStatus.STOPPED);
+        for (Acceptor acceptor : acceptors) {
+            acceptor.stop();
+        }
+        transport.close(listener);
+        for (Thread thread : acceptorThreads) {
+            joinQuietly(thread, 200);
+        }
+        registry.closeAll(CloseReason.CLOSED_BY_APP);
+    }
+
+    private static void joinQuietly(Thread thread, long millis) {
+        try {
+            thread.join(millis);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    private static void closeQuietly(Socket socket) {
+        try {
+            socket.close();
+        } catch (IOException ignored) {
+            // closing anyway
+        }
+    }
+}

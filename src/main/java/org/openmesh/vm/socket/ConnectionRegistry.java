@@ -1,0 +1,93 @@
+package org.openmesh.vm.socket;
+
+import java.util.LinkedHashSet;
+import java.util.Set;
+
+/**
+ * Live connections and the admission counter.
+ *
+ * <p>Reservation and removal take the same lock {@link #awaitEmpty} waits on, so a connection
+ * cannot slip past a drain snapshot: it either counts before the snapshot or is refused after.</p>
+ */
+final class ConnectionRegistry {
+
+    private final Object lock = new Object();
+    private final Set<Connection> live = new LinkedHashSet<>();
+    private int active;
+
+    boolean tryReserve(int max) {
+        synchronized (lock) {
+            if (active >= max) {
+                return false;
+            }
+            active++;
+            return true;
+        }
+    }
+
+    void release() {
+        synchronized (lock) {
+            active--;
+            lock.notifyAll();
+        }
+    }
+
+    void add(Connection connection) {
+        synchronized (lock) {
+            live.add(connection);
+            lock.notifyAll();
+        }
+    }
+
+    void remove(Connection connection) {
+        synchronized (lock) {
+            live.remove(connection);
+            lock.notifyAll();
+        }
+    }
+
+    int activeCount() {
+        synchronized (lock) {
+            return active;
+        }
+    }
+
+    boolean isEmpty() {
+        synchronized (lock) {
+            return live.isEmpty();
+        }
+    }
+
+    /** Closes every live connection with the given reason; returns how many were open. */
+    int closeAll(CloseReason reason) {
+        int closed = 0;
+        synchronized (lock) {
+            for (Connection connection : live) {
+                if (connection.isOpen()) {
+                    connection.closeAs(reason, null);
+                    closed++;
+                }
+            }
+        }
+        return closed;
+    }
+
+    /** Waits until no connection is live or the deadline passes; returns whether it is empty. */
+    boolean awaitEmpty(long deadlineNanos) {
+        synchronized (lock) {
+            while (!live.isEmpty()) {
+                long remainingNanos = deadlineNanos - System.nanoTime();
+                if (remainingNanos <= 0) {
+                    return false;
+                }
+                try {
+                    lock.wait(Math.max(1, Math.min(50, remainingNanos / 1_000_000L)));
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return live.isEmpty();
+                }
+            }
+            return true;
+        }
+    }
+}
