@@ -2035,12 +2035,33 @@ public final class OpenMeshNode implements AutoCloseable {
 
         /** Adds a statically known peer that this node will connect to. */
         public Builder peer(String id, String host, int port) {
-            peers.put(id, new PeerAddress(host, port));
+            if (id == null || id.isBlank()) {
+                throw new IllegalArgumentException("peer id must not be blank");
+            }
+            if (id.equals(nodeId)) {
+                throw new IllegalArgumentException("a node cannot peer with itself: " + id);
+            }
+            if (host == null || host.isBlank()) {
+                throw new IllegalArgumentException("peer host must not be blank");
+            }
+            if (port < 1 || port > 65535) {
+                throw new IllegalArgumentException("invalid peer port: " + port);
+            }
+            if (peers.putIfAbsent(id, new PeerAddress(host, port)) != null) {
+                throw new IllegalArgumentException("duplicate peer id: " + id);
+            }
             return this;
         }
 
         /** Registers a behavior factory used by create and promotion. */
         public Builder actorType(String type, Supplier<Actor> factory) {
+            if (!validType(type)) {
+                throw new IllegalArgumentException("actor type must be 1-"
+                        + MAX_ACTOR_TYPE_LENGTH + " characters");
+            }
+            if (factory == null) {
+                throw new IllegalArgumentException("actor type factory must not be null");
+            }
             actorTypes.put(type, factory);
             return this;
         }
