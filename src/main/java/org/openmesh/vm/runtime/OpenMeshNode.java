@@ -87,6 +87,7 @@ public final class OpenMeshNode implements AutoCloseable {
     private final Map<ActorId, PendingPush> pendingPushes = new ConcurrentHashMap<>();
     private final Map<ActorId, PushSource> pushSources = new ConcurrentHashMap<>();
     private final Map<String, SerialExecutor> inboundQueues = new ConcurrentHashMap<>();
+    private final Map<String, InboundOrder> inboundOrders = new ConcurrentHashMap<>();
     private final Map<ActorId, List<FlushWaiter>> flushWaiters = new ConcurrentHashMap<>();
     private final Set<String> alive = ConcurrentHashMap.newKeySet();
     private final Set<String> dead = ConcurrentHashMap.newKeySet();
@@ -895,7 +896,29 @@ public final class OpenMeshNode implements AutoCloseable {
             // per-peer queue so they cannot block tells and cannot grow without limit.
             SerialExecutor controls = controlQueues.computeIfAbsent(from,
                     ignored -> new SerialExecutor(actorExecutor, maxInboundQueue));
-            if (!controls.submit(() -> handleMessage(from, message))) {
+            InboundOrder order = inboundOrder(from);
+            Runnable task;
+            if (message instanceof WireMessage.Flush flush) {
+                // A flush is the state+mailbox barrier. It must observe every data frame this
+                // peer sent before it, otherwise a tell can be overtaken by the flush that is
+                // supposed to cover it. Wait for the data queue, not for the control queue, so
+                // a busy actor's request still cannot block unrelated tells.
+                long barrier = order.dataBarrier();
+                task = () -> {
+                    if (order.awaitData(barrier, callTimeout.toNanos())) {
+                        handleMessage(from, message);
+                    } else {
+                        LOG.log(System.Logger.Level.WARNING,
+                                "[" + selfId + "] flush from " + from + " for " + flush.actor()
+                                        + " timed out waiting for earlier frames");
+                        send(from, new WireMessage.FlushReply(flush.requestId(), false, 0,
+                                "flush ordering timeout"));
+                    }
+                };
+            } else {
+                task = () -> handleMessage(from, message);
+            }
+            if (!controls.submit(task)) {
                 LOG.log(System.Logger.Level.WARNING,
                         "[" + selfId + "] control queue for " + from
                                 + " is full; dropping " + message.getClass().getSimpleName());
@@ -904,10 +927,68 @@ public final class OpenMeshNode implements AutoCloseable {
         }
         SerialExecutor queue = inboundQueues.computeIfAbsent(from,
                 ignored -> new SerialExecutor(actorExecutor, maxInboundQueue));
-        if (!queue.submit(() -> handleMessage(from, message))) {
+        InboundOrder order = inboundOrder(from);
+        long sequence = order.receivedData();
+        if (!queue.submit(() -> {
+            try {
+                handleMessage(from, message);
+            } finally {
+                order.completedData(sequence);
+            }
+        })) {
+            order.completedData(sequence);
             LOG.log(System.Logger.Level.WARNING,
                     "[" + selfId + "] inbound queue for " + from
                             + " is full; dropping " + message.getClass().getSimpleName());
+        }
+    }
+
+    private InboundOrder inboundOrder(String peer) {
+        return inboundOrders.computeIfAbsent(peer, ignored -> new InboundOrder());
+    }
+
+    /**
+     * Orders inbound data frames per peer and lets a flush wait for the ones received before it.
+     * The transport reader assigns the data sequence in wire order; the data queue completes it
+     * in execution order.
+     */
+    private static final class InboundOrder {
+        private long received;
+        private long lastReceivedData;
+        private long completedData;
+
+        private synchronized long receivedData() {
+            received++;
+            lastReceivedData = received;
+            return received;
+        }
+
+        private synchronized long dataBarrier() {
+            return lastReceivedData;
+        }
+
+        private synchronized void completedData(long sequence) {
+            if (sequence > completedData) {
+                completedData = sequence;
+                notifyAll();
+            }
+        }
+
+        private synchronized boolean awaitData(long barrier, long timeoutNanos) {
+            long deadline = System.nanoTime() + timeoutNanos;
+            while (completedData < barrier) {
+                long remaining = deadline - System.nanoTime();
+                if (remaining <= 0) {
+                    return false;
+                }
+                try {
+                    wait(Math.max(1, remaining / 1_000_000));
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return false;
+                }
+            }
+            return true;
         }
     }
 
