@@ -1,5 +1,6 @@
 package org.openmesh.vm.runtime;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.time.Duration;
@@ -13,12 +14,13 @@ import org.openmesh.vm.transport.WireMessage;
 
 /**
  * A placement frame can be lost with a transient write failure and is never retried directly.
- * Periodic directory anti-entropy must repair a peer's directory without new actor traffic.
+ * A peer must be repaired after the directory changed, but an idle directory must not generate
+ * periodic traffic.
  */
 class DirectoryAntiEntropyTest {
 
     @Test
-    void aPeerReceivesTheDirectoryRepeatedlyWithoutNewEvents() throws Exception {
+    void aChangedDirectoryIsRepairedButAnIdleOneStaysSilent() throws Exception {
         int probePort = TestSupport.freePort();
         try (OpenMeshNode node = TestSupport.counterNode("a", 0)
                 .peer("probe", "127.0.0.1", probePort)
@@ -31,17 +33,38 @@ class DirectoryAntiEntropyTest {
             try (TestPeer probe = TestPeer.connect("probe", node.port())) {
                 probe.send(new WireMessage.Heartbeat("probe", 1));
                 AtomicInteger placements = new AtomicInteger();
-                long deadline = System.nanoTime() + Duration.ofSeconds(3).toNanos();
-                while (System.nanoTime() < deadline && placements.get() < 3) {
-                    WireMessage message = probe.receive();
-                    if (message instanceof WireMessage.Placement placement
-                            && placement.actor().equals(actor)) {
-                        placements.incrementAndGet();
-                    }
-                }
-                assertTrue(placements.get() >= 3,
-                        "expected repeated directory syncs, saw " + placements.get());
+                assertTrue(awaitPlacement(probe, actor, placements, 1, Duration.ofSeconds(3)),
+                        "the first-contact directory snapshot");
+
+                // Nothing changed: a second interval must not repeat the full directory.
+                assertTrue(!awaitPlacement(probe, actor, placements, 2, Duration.ofMillis(800)),
+                        "an idle directory must not be re-sent every interval");
+
+                // A change bumps the directory version and triggers a repair snapshot.
+                node.createActor("counter-2", CounterActor.TYPE, false);
+                assertTrue(awaitPlacement(probe, actor, placements, 2, Duration.ofSeconds(3)),
+                        "a changed directory must be re-sent");
+                assertEquals(2, placements.get(), "the repair sends the directory once per change");
             }
         }
+    }
+
+    /** Reads frames until the actor's placement was seen {@code target} times. */
+    private static boolean awaitPlacement(TestPeer probe, ActorId actor, AtomicInteger seen,
+                                          int target, Duration timeout) throws Exception {
+        long deadline = System.nanoTime() + timeout.toNanos();
+        while (System.nanoTime() < deadline && seen.get() < target) {
+            probe.readTimeoutMillis(50);
+            try {
+                WireMessage message = probe.receive();
+                if (message instanceof WireMessage.Placement placement
+                        && placement.actor().equals(actor)) {
+                    seen.incrementAndGet();
+                }
+            } catch (java.net.SocketTimeoutException e) {
+                // nothing yet
+            }
+        }
+        return seen.get() >= target;
     }
 }

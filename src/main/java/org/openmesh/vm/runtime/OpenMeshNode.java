@@ -108,6 +108,7 @@ public final class OpenMeshNode implements AutoCloseable {
     private final Set<String> left = ConcurrentHashMap.newKeySet();
     private final Set<String> directorySyncing = ConcurrentHashMap.newKeySet();
     private final Map<String, Long> lastDirectorySync = new ConcurrentHashMap<>();
+    private final Map<String, Long> lastDirectoryVersions = new ConcurrentHashMap<>();
     private final Map<String, SerialExecutor> controlQueues = new ConcurrentHashMap<>();
     private final AtomicLong messageIds = new AtomicLong(ThreadLocalRandom.current().nextLong(1 << 20));
     private final AtomicLong requestIds = new AtomicLong(1);
@@ -934,12 +935,17 @@ public final class OpenMeshNode implements AutoCloseable {
         // is dropped and never retried, and a reconnect does not exchange the directory, so a
         // stale entry could otherwise persist forever without new actor traffic.
         long syncInterval = directorySyncInterval.toNanos();
+        long directoryVersion = directory.version();
         for (String peer : peerIds) {
             if (!alive.contains(peer)) {
                 continue;
             }
             Long last = lastDirectorySync.get(peer);
-            if (last == null || now - last >= syncInterval) {
+            if (last != null && now - last < syncInterval) {
+                continue;
+            }
+            Long synced = lastDirectoryVersions.get(peer);
+            if (synced == null || synced < directoryVersion) {
                 sendDirectoryTo(peer);
             }
         }
@@ -1203,21 +1209,24 @@ public final class OpenMeshNode implements AutoCloseable {
         if (!directorySyncing.add(peer)) {
             return;
         }
+        long version = directory.version();
         lastDirectorySync.put(peer, System.nanoTime());
-        sendDirectoryChunk(peer, directory.snapshot(), 0);
+        sendDirectoryChunk(peer, directory.snapshot(), 0, version);
     }
 
-    private void sendDirectoryChunk(String peer, List<Placement> placements, int index) {
+    private void sendDirectoryChunk(String peer, List<Placement> placements, int index,
+                                    long syncedVersion) {
         if (closed || dead.contains(peer)) {
             directorySyncing.remove(peer);
             return;
         }
         if (index >= placements.size()) {
+            lastDirectoryVersions.put(peer, syncedVersion);
             directorySyncing.remove(peer);
             return;
         }
         if (transport.outboundQueueDepth() > 2_048) {
-            scheduleDirectoryChunk(peer, placements, index);
+            scheduleDirectoryChunk(peer, placements, index, syncedVersion);
             return;
         }
         int end = Math.min(index + 512, placements.size());
@@ -1225,15 +1234,17 @@ public final class OpenMeshNode implements AutoCloseable {
             send(peer, placementMessage(placements.get(i)));
         }
         if (end < placements.size()) {
-            scheduleDirectoryChunk(peer, placements, end);
+            scheduleDirectoryChunk(peer, placements, end, syncedVersion);
         } else {
+            lastDirectoryVersions.put(peer, syncedVersion);
             directorySyncing.remove(peer);
         }
     }
 
-    private void scheduleDirectoryChunk(String peer, List<Placement> placements, int index) {
+    private void scheduleDirectoryChunk(String peer, List<Placement> placements, int index,
+                                        long syncedVersion) {
         try {
-            timer.schedule(() -> sendDirectoryChunk(peer, placements, index),
+            timer.schedule(() -> sendDirectoryChunk(peer, placements, index, syncedVersion),
                     25, TimeUnit.MILLISECONDS);
         } catch (RejectedExecutionException e) {
             directorySyncing.remove(peer);

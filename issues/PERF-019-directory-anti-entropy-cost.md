@@ -3,7 +3,7 @@ id: PERF-019
 title: "Send the periodic directory snapshot only when the directory changed"
 category: debt
 severity: medium
-status: open
+status: fixed
 labels: [performance, directory, anti-entropy, traffic]
 files:
   - "src/main/java/org/openmesh/vm/runtime/OpenMeshNode.java:881"
@@ -36,9 +36,15 @@ The full directory is re-sent forever regardless of changes.
 
 ## Acceptance Criteria
 
-- [ ] An idle directory produces no periodic placement frames.
-- [ ] A placement lost to a transient write still converges after a change.
-- [ ] `DirectoryAntiEntropyTest`, `DirectoryBootstrapTest`, and `LateJoinTest` stay green.
-- [ ] The project's build and test suite pass.
+- [x] An idle directory produces no periodic placement frames.
+- [x] A placement lost to a transient write still converges after a change.
+- [x] `DirectoryAntiEntropyTest`, `DirectoryBootstrapTest`, and `LateJoinTest` stay green.
+- [x] The project's build and test suite pass.
 
 ## Fix
+
+## Fix
+
+`Directory` keeps a monotonic version, bumped only when a placement actually changes. A peer records the version it last completed a snapshot for; the periodic check re-sends only when `directoryVersion` is newer and at most once per `directorySyncInterval`. An idle directory now produces no periodic traffic, while a change (including one whose broadcast was dropped) still converges.
+
+Test: `DirectoryAntiEntropyTest.aChangedDirectoryIsRepairedButAnIdleOneStaysSilent` (first-contact snapshot, silence for two intervals, then a repair after a change). Verification: `.\mvnw.cmd test`.

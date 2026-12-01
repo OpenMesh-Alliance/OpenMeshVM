@@ -9,6 +9,8 @@ import org.openmesh.vm.api.ActorId;
 final class Directory {
 
     private final ConcurrentHashMap<ActorId, Placement> placements = new ConcurrentHashMap<>();
+    private final java.util.concurrent.atomic.AtomicLong version =
+            new java.util.concurrent.atomic.AtomicLong();
 
     Optional<Placement> get(ActorId actor) {
         return Optional.ofNullable(placements.get(actor));
@@ -26,10 +28,16 @@ final class Directory {
                     || candidate.epoch() > existing.epoch()
                     || (candidate.epoch() == existing.epoch()
                         && candidate.nodeId().compareTo(existing.nodeId()) > 0)) {
+                version.incrementAndGet();
                 return candidate;
             }
             return existing;
         });
+    }
+
+    /** Monotonic counter bumped whenever a placement actually changes. */
+    long version() {
+        return version.get();
     }
 
     List<Placement> snapshot() {
