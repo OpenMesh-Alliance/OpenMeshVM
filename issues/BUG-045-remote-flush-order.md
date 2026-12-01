@@ -40,6 +40,22 @@ Inbound data frames get a per-peer sequence number from the transport reader and
 
 Test: `FlushOrderingTest.aRemoteFlushObservesAPriorTellFromTheSamePeer` (50/50 before/after ordering; it failed before the fix). `ControlQueueIsolationTest` still passes, and SPEC §3.2 documents the two per-peer queues. Verification: `.\mvnw.cmd test` (125 tests, 0 failures).
 
+## Regression (2026-12-01, round 2)
+
+The receiver-side barrier was not enough. `PERF-016`'s outbound classification put `FLUSH` on the prioritized control queue, so a flush enqueued after a tell could be written first by the *sender*; the owner then snapshots before the tell arrives, and SPEC §3.2's "a tell sent before a flush is included" is violated. `FlushOrderingTest` missed it because it drives a raw `TestPeer` and never uses the sender's outbound queues.
+
+- `src/main/java/org/openmesh/vm/transport/TcpTransport.java:556` - `Flush` classified as control.
+- `src/main/java/org/openmesh/vm/transport/TcpTransport.java:612` - the writer drains control before data.
+
+Acceptance: a flush request keeps wire order with earlier tells; its reply stays prioritized. `FlushWireOrderTest` covers the classification and the wire order.
+
+## Fix (2026-12-01, round 2)
+
+`Flush` requests are data-class (ordered with tells); only their replies remain control. `FlushWireOrderTest` asserts the classification and drives tell/tell/flush behind a blocked writer.
+
+Verification: `.\mvnw.cmd test`.
+
+
 ## Acceptance Criteria
 
 - [x] A test sends `TELL` then `FLUSH` on one connection and asserts the flush observes the tell (the tell ack always precedes the flush reply).
