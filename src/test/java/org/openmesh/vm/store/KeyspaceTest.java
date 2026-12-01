@@ -1,12 +1,17 @@
 package org.openmesh.vm.store;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import org.junit.jupiter.api.Test;
 
 class KeyspaceTest {
@@ -37,12 +42,29 @@ class KeyspaceTest {
         entry.replaceState(new byte[10], allocator);
         assertEquals(64, keyspace.bytes());
 
-        StoreEntry removed = keyspace.remove(new byte[] {1});
+        assertTrue(keyspace.remove(new byte[] {1}));
 
-        assertSame(entry, removed);
         assertEquals(0, keyspace.size());
         assertEquals(0, keyspace.bytes());
         assertEquals(0, allocator.usedBytes());
+    }
+
+    @Test
+    void removeReportsPresenceAndFreesState() {
+        StoreAllocator allocator = new StoreAllocator(1 << 20);
+        Keyspace keyspace = new Keyspace(allocator, 100, 8);
+
+        long before = allocator.usedBytes();
+
+        keyspace.getOrCreate(new byte[] {1}, TYPE, HLC).replaceState(new byte[10], allocator);
+        assertEquals(before + 64, allocator.usedBytes());
+
+        assertTrue(keyspace.remove(new byte[] {1}));
+        assertFalse(keyspace.remove(new byte[] {1}));
+        assertFalse(keyspace.remove(new byte[] {9}));
+
+        assertEquals(before, allocator.usedBytes());
+        assertEquals(0, keyspace.size());
     }
 
     @Test
@@ -93,6 +115,48 @@ class KeyspaceTest {
         assertThrows(IllegalStateException.class,
                 () -> keyspace.getOrCreate(new byte[] {3}, TYPE, HLC));
         assertEquals(2, keyspace.size());
+    }
+
+    @Test
+    void concurrentCreatesRespectMaxKeys() throws Exception {
+        int maxKeys = 16;
+        int creators = 32;
+        StoreAllocator allocator = new StoreAllocator(1 << 20);
+        Keyspace keyspace = new Keyspace(allocator, maxKeys, 8);
+
+        List<Future<?>> futures = new ArrayList<>();
+        try (ExecutorService pool = Executors.newFixedThreadPool(creators)) {
+            for (int i = 0; i < creators; i++) {
+                final int id = i;
+                futures.add(pool.submit(() -> {
+                    try {
+                        keyspace.getOrCreate(new byte[] {(byte) id}, TYPE, HLC);
+                    } catch (IllegalStateException expected) {
+                        // Exactly maxKeys distinct creators can succeed; the rest are rejected.
+                    }
+                }));
+            }
+            for (Future<?> future : futures) {
+                future.get();
+            }
+        }
+
+        assertTrue(keyspace.size() >= 0);
+        assertTrue(keyspace.size() <= maxKeys);
+        assertEquals(maxKeys, keyspace.size());
+
+        // Releasing one key's capacity makes room for a new distinct key.
+        boolean removed = false;
+        for (int i = 0; i < creators && !removed; i++) {
+            if (keyspace.get(new byte[] {(byte) i}) != null) {
+                assertTrue(keyspace.remove(new byte[] {(byte) i}));
+                removed = true;
+            }
+        }
+        assertTrue(removed);
+        assertEquals(maxKeys - 1, keyspace.size());
+        keyspace.getOrCreate(new byte[] {(byte) 100}, TYPE, HLC);
+        assertEquals(maxKeys, keyspace.size());
     }
 
     @Test

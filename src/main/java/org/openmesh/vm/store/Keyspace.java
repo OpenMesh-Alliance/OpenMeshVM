@@ -5,7 +5,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
@@ -50,7 +49,10 @@ final class Keyspace {
 
     /**
      * Returns the existing entry for {@code key}, creating one with the given type envelope if
-     * absent. Creating beyond {@code maxKeys} throws {@link IllegalStateException}.
+     * absent. Capacity is reserved atomically before the entry is created, so {@code maxKeys} is
+     * an exact bound even under concurrent creators of distinct keys; a reservation is rolled
+     * back when a concurrent creator wins the same key. Creating beyond {@code maxKeys} throws
+     * {@link IllegalStateException}.
      */
     StoreEntry getOrCreate(byte[] key, CrdtType type, Hlc typeHlc) {
         Objects.requireNonNull(key, "key");
@@ -60,36 +62,40 @@ final class Keyspace {
         ByteKey byteKey = new ByteKey(key);
         ConcurrentHashMap<ByteKey, StoreEntry> shard =
                 shards.computeIfAbsent(shardFor(key), s -> new ConcurrentHashMap<>());
-        AtomicBoolean created = new AtomicBoolean();
-        StoreEntry entry = shard.computeIfAbsent(byteKey, k -> {
-            if (size.get() >= maxKeys) {
-                throw new IllegalStateException("key limit reached: " + maxKeys);
-            }
-            created.set(true);
-            return new StoreEntry(k, type, typeHlc);
-        });
-        if (created.get()) {
-            size.incrementAndGet();
+        StoreEntry existing = shard.get(byteKey);
+        if (existing != null) {
+            return existing;
+        }
+        reserve();
+        StoreEntry entry = new StoreEntry(byteKey, type, typeHlc);
+        StoreEntry raced = shard.putIfAbsent(byteKey, entry);
+        if (raced != null) {
+            size.decrementAndGet(); // a concurrent creator won; release our reservation
+            return raced;
         }
         return entry;
     }
 
-    /** Removes and returns the entry for {@code key}, freeing its off-heap state, or null. */
-    StoreEntry remove(byte[] key) {
+    /**
+     * Removes the entry for {@code key} and frees its off-heap state, returning whether it was
+     * present. The removed entry is not returned, so no caller can observe a freed buffer.
+     */
+    boolean remove(byte[] key) {
         Objects.requireNonNull(key, "key");
         requireOpen();
         ConcurrentHashMap<ByteKey, StoreEntry> shard = shards.get(shardFor(key));
         if (shard == null) {
-            return null;
+            return false;
         }
         StoreEntry removed = shard.remove(new ByteKey(key));
-        if (removed != null) {
-            size.decrementAndGet();
-            if (removed.state() != null) {
-                allocator.free(removed.state());
-            }
+        if (removed == null) {
+            return false;
         }
-        return removed;
+        size.decrementAndGet();
+        if (removed.state() != null) {
+            allocator.free(removed.state());
+        }
+        return true;
     }
 
     /**
@@ -158,6 +164,22 @@ final class Keyspace {
 
     private int shardFor(byte[] key) {
         return Math.floorMod(Hashes.hash64(key), shardCount);
+    }
+
+    /**
+     * Reserves one key slot, throwing when {@code maxKeys} is reached. The reservation is a CAS
+     * on {@code size}, so two concurrent creators can never both observe room and overshoot.
+     */
+    private void reserve() {
+        while (true) {
+            int current = size.get();
+            if (current >= maxKeys) {
+                throw new IllegalStateException("key limit reached: " + maxKeys);
+            }
+            if (size.compareAndSet(current, current + 1)) {
+                return;
+            }
+        }
     }
 
     private void requireOpen() {
