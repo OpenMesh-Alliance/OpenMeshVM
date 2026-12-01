@@ -311,6 +311,15 @@ final class KeyspaceBackend implements StoreBackend {
                 0);
     }
 
+    /**
+     * Closes the backing {@link Keyspace}, freeing every entry's off-heap state and the allocator.
+     * Idempotent. Package-private: only the owning {@link Store} (which delegates all
+     * {@link StoreBackend} operations to this backend) closes it, as part of the node lifecycle.
+     */
+    void close() {
+        keyspace.close();
+    }
+
     private ReentrantLock lockFor(byte[] key) {
         return stripes[Math.floorMod(Hashes.hash64(key), STRIPE_COUNT)];
     }

@@ -235,7 +235,17 @@ public final class NodeMain {
                 + " dropped=" + health.droppedFrames() + " inboundDropped="
                 + health.inboundDroppedFrames() + " repairs=" + health.pendingRepairs()
                 + " repairAgeMs=" + health.oldestPendingRepairAgeMillis()
-                + " blocks=" + health.allocatedBlocks() + " slabs=" + health.slabCount();
+                + " blocks=" + health.allocatedBlocks() + " slabs=" + health.slabCount()
+                + " store=" + formatStore(health);
+    }
+
+    private static String formatStore(NodeHealth health) {
+        org.openmesh.vm.store.StoreStats store = health.store();
+        if (store == null) {
+            return "off";
+        }
+        return "keys=" + store.keys() + " bytes=" + store.bytes()
+                + " replicas=" + store.replicas();
     }
 
     private record Peer(String id, String host, int port) {
