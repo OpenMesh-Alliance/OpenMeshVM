@@ -57,3 +57,21 @@ The source is disposed, the placement points at the dead target, and the actor h
 The source cell stays frozen but open after `TRANSFER_ACK`; the move context remains registered, and late messages are pushed from a mailbox view without closing the source. A new mailbox version triggers another push. `markDead` fails all moves to the dead target, and `failMove` restores the original snapshot mailbox in front of the late messages and unfreezes the source. A push timeout now fails the move instead of calling `finishMove`.
 
 Test: `MoveTargetDeathTest.aTargetDyingBeforeTheLateMailboxAckLeavesTheSourceServing`. Verification: `.\mvnw.cmd test` (90 tests, 0 failures).
+
+## Regression (2026-12-01, round 2)
+
+The target can now die *during the freeze*, before `MoveContext.snapshot` is set. `failMove` removed the context and then dereferenced the null snapshot, throwing `NullPointerException` out of `failMovesTo`. The `markDead` repair task caught it around all four steps, so promotion, placement cleanup, and replica-death handling were skipped; the context was already gone, so the move never unwound and the actor stayed frozen with its drained mailbox lost.
+
+- `src/main/java/org/openmesh/vm/runtime/OpenMeshNode.java:595` - `context.snapshot.mailbox()` with a null snapshot.
+- `src/main/java/org/openmesh/vm/runtime/OpenMeshNode.java:1761` - one `try` around all repair steps.
+
+Repro: `MoveTargetDeathDuringFreezeTest` (blocked actor, move to `b`, `b` dies while freezing): `repair after losing b failed: NullPointerException ... context.snapshot is null`, the actor never processes again, and `b`'s durable actor is not promoted.
+
+Acceptance: a death during the freeze fails the move cleanly (mailbox restored, actor processing), and each repair step runs independently so promotion still happens.
+
+## Fix (2026-12-01, round 2)
+
+`failMove` records the reason instead of touching the cell when the snapshot is not ready; `initiateMove` owns the unwind after the freeze (and also re-checks `dead.contains(target)`) so the mailbox is restored exactly once and the actor is unfrozen. `markDead` runs each repair step through `repairAfterLoss`, so a failing move cleanup can no longer skip replica promotion.
+
+Test: `MoveTargetDeathDuringFreezeTest.aTargetDyingDuringTheFreezeLeavesTheSourceServing`.
+

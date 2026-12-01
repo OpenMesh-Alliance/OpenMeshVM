@@ -3,7 +3,7 @@ id: SEC-018
 title: "Bound the pre-authentication handshake frame before decoding it"
 category: bug
 severity: high
-status: open
+status: fixed
 labels: [security, transport, handshake, resource-exhaustion]
 files:
   - "src/main/java/org/openmesh/vm/transport/TcpTransport.java:340"
@@ -36,8 +36,14 @@ Up to 16 MiB is read, decoded, and copied before the membership check.
 
 ## Acceptance Criteria
 
-- [ ] The handshake rejects an oversized first frame after the length prefix, without allocating the payload.
-- [ ] A regression test sends a 16 MiB first-frame length and observes the connection closed promptly.
-- [ ] The project's build and test suite pass.
+- [x] The handshake rejects an oversized first frame after the length prefix, without allocating the payload.
+- [x] A regression test sends a 16 MiB first-frame length and observes the connection closed promptly.
+- [x] The project's build and test suite pass.
 
 ## Fix
+
+## Fix
+
+`readFrame` takes a maximum length and the handshake passes a 4 KiB bound, so an oversized first frame is rejected from its length prefix before any payload allocation or decoding. The normal read path keeps the 16 MiB limit.
+
+Test: `HandshakeFrameBoundTest.anOversizedFirstFrameIsRejectedBeforeThePayload` declares a 16 MiB frame and asserts the server closes instead of waiting for the payload. Verification: `.\mvnw.cmd test` (137 tests, 0 failures).

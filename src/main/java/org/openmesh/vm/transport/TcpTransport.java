@@ -33,6 +33,7 @@ public final class TcpTransport implements Transport {
 
     private static final System.Logger LOG = System.getLogger(TcpTransport.class.getName());
     private static final int HANDSHAKE_TIMEOUT_MS = 5_000;
+    private static final int HANDSHAKE_MAX_FRAME_BYTES = 4_096;
     private static final int CONNECT_TIMEOUT_MS = 2_000;
     private static final int MAX_OUTBOUND_FRAMES = 4_096;
     private static final int MAX_CONTROL_FRAMES = 1_024;
@@ -338,7 +339,7 @@ public final class TcpTransport implements Transport {
         WireMessage first;
         try {
             first = readFrame(in, () -> {
-            });
+            }, HANDSHAKE_MAX_FRAME_BYTES);
         } catch (SocketTimeoutException e) {
             closeQuietly(socket);
             throw new IOException("handshake timed out", e);
@@ -473,9 +474,20 @@ public final class TcpTransport implements Transport {
     }
 
     static WireMessage readFrame(DataInputStream in, Runnable onProgress) throws IOException {
+        return readFrame(in, onProgress, Codec.MAX_BYTES);
+    }
+
+    /**
+     * Reads one frame, rejecting a declared length above {@code maxLength} before allocating the
+     * payload. The handshake uses a small bound: its identity is authenticated only afterwards,
+     * so an unauthenticated peer must not be able to make the node read or decode 16 MiB.
+     */
+    static WireMessage readFrame(DataInputStream in, Runnable onProgress, int maxLength)
+            throws IOException {
         int length = in.readInt();
-        if (length <= 0 || length > Codec.MAX_BYTES) {
-            throw new ProtocolException("invalid frame length: " + length);
+        if (length <= 0 || length > maxLength) {
+            throw new ProtocolException("invalid frame length: " + length
+                    + " (maximum " + maxLength + ")");
         }
         // Grow only as bytes actually arrive: a peer that declares 16 MiB and sends nothing
         // must not be able to pin 16 MiB per connection.

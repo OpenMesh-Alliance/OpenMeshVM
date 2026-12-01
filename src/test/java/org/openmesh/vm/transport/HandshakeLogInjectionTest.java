@@ -81,9 +81,15 @@ class HandshakeLogInjectionTest {
                     new BufferedOutputStream(socket.getOutputStream()));
             readFrame(in); // the server sends its HELLO first
             byte[] payload = Codec.encode(new WireMessage.Hello(nodeId));
-            out.writeInt(payload.length);
-            out.write(payload);
-            out.flush();
+            try {
+                out.writeInt(payload.length);
+                out.write(payload);
+                out.flush();
+            } catch (IOException peerClosed) {
+                // An oversized handshake frame is rejected from its length prefix, so the
+                // server may reset the connection while the payload is still being written.
+                return;
+            }
             // The server rejects the identity and closes the connection.
             try {
                 while (in.read() >= 0) {

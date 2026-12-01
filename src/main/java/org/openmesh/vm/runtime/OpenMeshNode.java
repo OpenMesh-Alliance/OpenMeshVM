@@ -566,6 +566,19 @@ public final class OpenMeshNode implements AutoCloseable {
             return CompletableFuture.failedFuture(e);
         }
         context.snapshot = snapshot;
+        // The target may have died while this thread was freezing the actor. failMove cannot
+        // unwind then (there is no snapshot yet), so it records the reason and this side owns
+        // the cleanup. Unwinding twice would duplicate the restored mailbox.
+        if (context.failureReason != null || dead.contains(targetNode)) {
+            String reason = context.failureReason == null
+                    ? "target node " + targetNode + " died" : context.failureReason;
+            if (moves.remove(actor, context)) {
+                cell.restoreMailbox(snapshot.mailbox());
+                cell.unfreezeAndSchedule();
+            }
+            context.done.completeExceptionally(new IllegalStateException(reason));
+            return context.done;
+        }
         context.timeout = timer.schedule(() -> failMove(actor, "move timed out"),
                 timeout.toMillis(), TimeUnit.MILLISECONDS);
         boolean sent = send(targetNode, new WireMessage.Transfer(actor, newEpoch, cell.durable(),
@@ -584,7 +597,17 @@ public final class OpenMeshNode implements AutoCloseable {
 
     private void failMove(ActorId actor, String reason) {
         MoveContext context = moves.get(actor);
-        if (context == null || !moves.remove(actor, context)) {
+        if (context == null) {
+            return;
+        }
+        ActorCell.Snapshot snapshot = context.snapshot;
+        if (snapshot == null) {
+            // The move is still freezing; initiateMove unwinds after the freeze because it has
+            // the snapshot and this side must not touch the cell.
+            context.failureReason = reason;
+            return;
+        }
+        if (!moves.remove(actor, context)) {
             return;
         }
         cancel(context.timeout);
@@ -592,7 +615,7 @@ public final class OpenMeshNode implements AutoCloseable {
         if (pending != null && pending.context == context) {
             pendingPushes.remove(actor, pending);
         }
-        context.cell.restoreMailbox(context.snapshot.mailbox());
+        context.cell.restoreMailbox(snapshot.mailbox());
         context.cell.unfreezeAndSchedule();
         context.done.completeExceptionally(new IllegalStateException(reason));
     }
@@ -1734,18 +1757,27 @@ public final class OpenMeshNode implements AutoCloseable {
         // them on the heartbeat/tell-retry timer thread.
         try {
             actorExecutor.execute(() -> {
-                try {
-                    failMovesTo(peer);
-                    promoteReplicas(peer);
-                    removePlacementsWithoutReplica(peer);
-                    handleReplicaDeath(peer);
-                } catch (RuntimeException e) {
-                    LOG.log(System.Logger.Level.WARNING,
-                            "[" + selfId + "] repair after losing " + peer + " failed: " + e, e);
-                }
+                // One repair step must never stop the others: losing a target and losing a
+                // replica owner are both handled from here, and a promotion is far more
+                // important than a failed cleanup.
+                repairAfterLoss(peer, "fail moves", () -> failMovesTo(peer));
+                repairAfterLoss(peer, "promote replicas", () -> promoteReplicas(peer));
+                repairAfterLoss(peer, "remove placements",
+                        () -> removePlacementsWithoutReplica(peer));
+                repairAfterLoss(peer, "replica death", () -> handleReplicaDeath(peer));
             });
         } catch (RejectedExecutionException e) {
             LOG.log(System.Logger.Level.DEBUG, "repair skipped during shutdown");
+        }
+    }
+
+    private void repairAfterLoss(String peer, String step, Runnable action) {
+        try {
+            action.run();
+        } catch (RuntimeException e) {
+            LOG.log(System.Logger.Level.WARNING,
+                    "[" + selfId + "] repair step '" + step + "' after losing " + peer
+                            + " failed: " + e, e);
         }
     }
 
@@ -2277,6 +2309,7 @@ public final class OpenMeshNode implements AutoCloseable {
         private final String targetNode;
         private final long newEpoch;
         private volatile ActorCell.Snapshot snapshot;
+        private volatile String failureReason;
         private final CompletableFuture<Void> done = new CompletableFuture<>();
         private volatile ScheduledFuture<?> timeout;
 
