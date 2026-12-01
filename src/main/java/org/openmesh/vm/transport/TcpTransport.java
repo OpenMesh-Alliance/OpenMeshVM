@@ -522,11 +522,19 @@ public final class TcpTransport implements Transport {
         }
         for (int i = 0; i < nodeId.length(); i++) {
             char c = nodeId.charAt(i);
-            if (c < 0x20 || c == 0x7f) {
+            if (isLogBreaking(c)) {
                 return false;
             }
         }
         return true;
+    }
+
+    /**
+     * C0/C1 controls and the Unicode line/paragraph separators can forge or split a log line.
+     * {@link Character#isISOControl(char)} covers U+0000-U+001F and U+007F-U+009F.
+     */
+    private static boolean isLogBreaking(char c) {
+        return Character.isISOControl(c) || c == '\u2028' || c == '\u2029';
     }
 
     /**
@@ -535,7 +543,7 @@ public final class TcpTransport implements Transport {
      * <p>Never log the decoded frame or the raw id: an unauthenticated client controls both the
      * length and the content, including newlines that would forge log records.</p>
      */
-    static String displayId(String nodeId) {
+    public static String displayId(String nodeId) {
         if (nodeId == null) {
             return "<null>";
         }
@@ -543,7 +551,7 @@ public final class TcpTransport implements Transport {
         StringBuilder out = new StringBuilder(end + 3);
         for (int i = 0; i < end; i++) {
             char c = nodeId.charAt(i);
-            out.append(c < 0x20 || c == 0x7f ? '?' : c);
+            out.append(isLogBreaking(c) ? '?' : c);
         }
         if (nodeId.length() > end) {
             out.append("...");

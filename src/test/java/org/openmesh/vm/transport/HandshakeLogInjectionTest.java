@@ -50,11 +50,14 @@ class HandshakeLogInjectionTest {
 
             sendHandshake(transport.port(), "evil\nSEVERE injected line");
             sendHandshake(transport.port(), "x".repeat(1_000_000));
+            sendHandshake(transport.port(), "evil\u0085SEVERE forged\u2028line\u2029end");
 
             assertTrue(!records.isEmpty(), "a rejected handshake should be logged");
             for (LogRecord record : records) {
                 String message = record.getMessage();
-                assertTrue(message != null && !message.contains("\n") && !message.contains("\r"),
+                assertTrue(message != null && !message.contains("\n") && !message.contains("\r")
+                                && !message.contains("\u0085") && !message.contains("\u2028")
+                                && !message.contains("\u2029"),
                         "log records must stay on one line: " + describe(message));
                 assertTrue(message == null || message.length() < 512,
                         "log records must be bounded, was " + (message == null ? 0
