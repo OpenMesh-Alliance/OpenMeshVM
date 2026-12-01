@@ -14,10 +14,14 @@ created: 2026-12-01
 
 ## Description
 
-SPEC §3.1's prose still says the first frame is `HELLO(nodeId)` although the codec now writes a
-protocol version (the table already includes it). The CLI section says `WAIT` blocks at most 5 s,
-but `NodeMain` uses 60 s. The flag list omits `--bind` and `--log-level`, and the README demo has
-no bind step, so a documented multi-host setup listens only on loopback.
+The docs drifted from the post-fix runtime: SPEC §3.1's prose says `HELLO(nodeId)` although the
+codec writes a protocol version; `WAIT` is documented as 5 s but uses 60 s; the flag list omits
+`--bind`/`--log-level`; the architecture diagrams still say "state-only" although the tick sends
+`mailboxIncluded=true` with an empty mailbox; the replica-store rule omits the equal-version/newer-
+mailbox case that flush relies on; liveness is described as heartbeat-only although read progress
+marks a peer alive; the acceptance matrix omits the three-JVM process test and reuses A13; and the
+`move` Javadoc promises `IllegalArgumentException` for the remote "already owner" case that throws
+`IllegalStateException`.
 
 ## Reproduction
 
@@ -38,10 +42,17 @@ Stale/omitted documentation.
 - `docs/specs/SPEC-openmesh-vm.md:120` — versionless HELLO prose.
 - `docs/specs/SPEC-openmesh-vm.md:193` — 5 s wait.
 - `docs/specs/SPEC-openmesh-vm.md:180` — flags omit `--bind`/`--log-level`.
+- `docs/specs/SPEC-openmesh-vm.md:109` / `README.md:130` — state-only diagram.
+- `docs/specs/SPEC-openmesh-vm.md:54` / design:141 — incomplete replica-store rule.
+- `docs/specs/SPEC-openmesh-vm.md:50,95` — heartbeat-only liveness.
+- `docs/specs/SPEC-openmesh-vm.md:284` — A13 collision / missing process test.
+- `OpenMeshNode.java:396` — `move` exception Javadoc.
 
 ## Acceptance Criteria
 
 - [ ] The stale statements are gone; `--bind`/loopback default is documented.
+- [ ] The diagrams, replica-store rule, liveness wording, acceptance matrix, and `move` Javadoc
+  match the code.
 - [ ] The project's build and test suite pass.
 
 ## Fix
