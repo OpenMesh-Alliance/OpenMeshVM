@@ -598,7 +598,7 @@ public final class OpenMeshNode implements AutoCloseable {
             if (cell != null && cell.offer(message)) {
                 return;
             }
-            if (cell != null && cell.isFull()) {
+            if (cell != null && cell.isFull(message.payloadDirect().length)) {
                 LOG.log(System.Logger.Level.DEBUG,
                         "dropping local tell to " + actor + ": mailbox is full");
                 return;

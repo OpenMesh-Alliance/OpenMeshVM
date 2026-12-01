@@ -239,9 +239,10 @@ final class ActorCell {
         return mailboxSent;
     }
 
-    boolean isFull() {
+    boolean isFull(int incomingBytes) {
         synchronized (mailboxLock) {
-            return mailbox.size() >= maxMailboxSize;
+            return mailbox.size() >= maxMailboxSize
+                    || mailboxBytes + incomingBytes > maxMailboxBytes;
         }
     }
 
