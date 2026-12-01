@@ -713,9 +713,12 @@ public final class OpenMeshNode implements AutoCloseable {
                     && cell.beginSync()) {
                 actorExecutor.execute(() -> {
                     try {
-                        // Continuous replication is state-only; the mailbox is shipped on
-                        // flush, initial sync, and migration.
-                        sendSync(cell, false);
+                        // A state-only tick would erase a flushed mailbox. While messages are
+                        // pending, leave the last full snapshot (state + mailbox) untouched;
+                        // once the mailbox drains, ship the new state with an empty mailbox.
+                        if (cell.mailboxDepth() == 0) {
+                            sendSync(cell, true);
+                        }
                     } finally {
                         cell.endSync();
                     }
@@ -1088,12 +1091,22 @@ public final class OpenMeshNode implements AutoCloseable {
         boolean acknowledge = false;
         if (ours) {
             ReplicaData current = replicas.get(sync.actor());
-            // A state-only sync advances state but carries no mailbox: the replica's old
-            // mailbox is stale relative to that state and must not be replayed on promotion.
-            List<Message> mailbox = sync.mailboxIncluded() ? sync.mailbox() : List.of();
+            if (!sync.mailboxIncluded() && current != null
+                    && sync.mailboxVersion() != current.mailboxVersion()) {
+                // State advanced without the matching mailbox. Applying it would pair new
+                // state with stale messages; keep the last consistent full snapshot.
+                LOG.log(System.Logger.Level.WARNING,
+                        "[" + selfId + "] ignoring state-only sync for " + sync.actor()
+                                + ": mailbox version " + sync.mailboxVersion()
+                                + " does not match replica " + current.mailboxVersion());
+                return;
+            }
+            List<Message> mailbox = sync.mailboxIncluded()
+                    ? sync.mailbox()
+                    : (current == null ? List.of() : current.mailbox());
             long mailboxVersion = sync.mailboxIncluded()
                     ? sync.mailboxVersion()
-                    : (current == null ? 0 : current.mailboxVersion());
+                    : (current == null ? sync.mailboxVersion() : current.mailboxVersion());
             boolean ownerChanged = current != null
                     && (!current.ownerNode().equals(sync.ownerNode())
                         || current.epoch() != sync.epoch());
