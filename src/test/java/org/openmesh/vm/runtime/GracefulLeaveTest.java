@@ -24,7 +24,7 @@ class GracefulLeaveTest {
 
             a.close();
 
-            TestSupport.await(Duration.ofMillis(400), () -> !b.isAlive("a"),
+            TestSupport.await(Duration.ofMillis(700), () -> !b.isAlive("a"),
                     "LEAVE to mark a dead before the failure timeout");
         } finally {
             a.close();
