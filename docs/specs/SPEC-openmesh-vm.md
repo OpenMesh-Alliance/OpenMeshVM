@@ -301,3 +301,4 @@ v0 is done when `.\mvnw.cmd test` is green and the following are demonstrated wi
 - Move does not transfer in-flight transport messages; they are retried by the sender.
 - A move that times out after the target already installed the actor can leave two copies. There is no rollback protocol in v0.
 - Creating the same actor id concurrently on two nodes is not prevented; the directory converges on one owner but both cells exist.
+- The member set is trusted. Frame handlers bind each message to the session that sent it and to the expected owner/epoch for acks, transfers, and pushes, but without authentication a configured member can still forge a `PLACEMENT` or `STATE_SYNC` that names itself as owner, or reserve an uncreated actor id at the fresh-epoch bound. Authentication and authorization are explicit non-goals for v0.

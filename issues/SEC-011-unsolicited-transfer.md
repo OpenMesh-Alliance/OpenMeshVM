@@ -54,3 +54,8 @@ Any configured member can rewrite any live actor and remove its durability.
 `onTransfer` now requires the sender to be the directory's current owner and the transfer epoch to be exactly the owner's next epoch. Anything else is rejected before allocation or replacement.
 
 Test: `TransferAuthorizationTest.aConfiguredMemberCannotOverwriteAnActorItDoesNotOwn`. Verification: `.\mvnw.cmd test` (91 tests, 0 failures).
+
+## Residual risk (2026-12-01, final scan)
+
+The transfer guard is only as strong as the directory: a configured member can first forge a PLACEMENT or STATE_SYNC that names itself owner (see SPEC 11, member-trust limitation), after which this check passes. Authentication/authorization are explicit v0 non-goals; the runtime now documents the residual instead of implying member forgery is prevented.
+

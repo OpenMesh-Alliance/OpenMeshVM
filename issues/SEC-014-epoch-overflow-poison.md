@@ -84,3 +84,8 @@ Acceptance: an unknown actor also has a small fresh-epoch bound; a regression po
 `epochWithinStep` now applies the same 1,000,000 bound to an actor with no known placement, so one frame can no longer reserve an uncreated id at the absolute limit. Legitimate actors start at epoch 1, so only an arbitrary jump is refused. `EpochBoundTest.aPoisonedUnknownIdCanStillBeCreated` poisons a fresh id through both `PLACEMENT` and `STATE_SYNC`, asserts both are rejected, then creates and moves that id.
 
 Verification: `.\mvnw.cmd test`.
+
+## Residual risk (2026-12-01, final scan)
+
+A fresh-id null can still be poisoned at exactly the fresh bound (1,000,000) by a configured member; distinguishing that from a legitimate late-join placement requires authentication, an explicit v0 non-goal (SPEC 11). The absolute MAX_EPOCH poison and the arbitrary +1,000,000 move block are rejected.
+
