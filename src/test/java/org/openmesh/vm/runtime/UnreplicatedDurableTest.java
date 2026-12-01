@@ -49,7 +49,8 @@ class UnreplicatedDurableTest {
                                     && record.getMessage().contains("no replica")),
                     "creation without a replica should warn");
             assertEquals(1, node.health().unreplicatedDurableActors());
-            assertEquals(0, node.flush(actor));
+            org.junit.jupiter.api.Assertions.assertThrows(IllegalStateException.class,
+                    () -> node.flush(actor));
         } finally {
             logger.removeHandler(handler);
             logger.setLevel(previous);

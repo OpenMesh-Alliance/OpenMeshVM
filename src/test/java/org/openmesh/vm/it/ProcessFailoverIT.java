@@ -46,12 +46,12 @@ class ProcessFailoverIT {
             a.ok("TELL counter-1 1");
             a.ok("TELL counter-1 2");
             awaitState(a, "counter-1", 3);
-            a.ok("FLUSH counter-1");
+            a.flushEventually("counter-1");
 
             a.ok("CREATE counter-2 durable");
             a.ok("TELL counter-2 5");
             awaitState(a, "counter-2", 5);
-            a.ok("FLUSH counter-2");
+            a.flushEventually("counter-2");
             a.ok("MOVE counter-2 b");
             awaitWhere(b, "counter-2", "b");
             awaitState(b, "counter-2", 5);
@@ -197,6 +197,20 @@ class ProcessFailoverIT {
             String response = command(command);
             assertTrue(response.startsWith("OK") || response.startsWith("FLUSH"),
                     "command '" + command + "' failed on " + id + ": " + response);
+        }
+
+        void flushEventually(String actor) {
+            long deadline = System.nanoTime() + WAIT.toNanos();
+            String last = "";
+            while (System.nanoTime() < deadline) {
+                last = command("FLUSH " + actor);
+                if (last.startsWith("FLUSH")) {
+                    return;
+                }
+                sleepPoll();
+            }
+            throw new AssertionError("FLUSH " + actor + " never succeeded on " + id
+                    + "; last response: " + last);
         }
 
         private String awaitLine(java.util.function.Predicate<String> predicate, Duration timeout)

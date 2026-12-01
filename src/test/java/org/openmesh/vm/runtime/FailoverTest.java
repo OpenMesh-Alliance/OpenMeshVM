@@ -22,6 +22,7 @@ class FailoverTest {
         try {
             a.start();
             b.start();
+            TestSupport.await(TestSupport.WAIT, () -> a.isAlive("b"), "peer b to contact");
             ActorId actor = a.createActor("counter-1", CounterActor.TYPE, true);
             a.tell(actor, CounterActor.delta(1));
             a.tell(actor, CounterActor.delta(2));
@@ -56,7 +57,8 @@ class FailoverTest {
             ActorId actor = a.createActor("counter-2", CounterActor.TYPE, true);
             a.tell(actor, CounterActor.delta(5));
             TestSupport.awaitValue(a, actor, 5);
-            a.flush(actor);
+            assertThrows(IllegalStateException.class, () -> a.flush(actor),
+                    "without a replica there is no durability barrier");
 
             a.crash();
 

@@ -1,6 +1,7 @@
 package org.openmesh.vm.runtime;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.time.Duration;
@@ -21,6 +22,7 @@ class ReplicationTest {
                      .peer("a", "127.0.0.1", portA).build()) {
             a.start();
             b.start();
+            TestSupport.await(TestSupport.WAIT, () -> a.isAlive("b"), "peer b to contact");
             ActorId actor = a.createActor("counter-1", CounterActor.TYPE, true);
             a.tell(actor, CounterActor.delta(1));
             a.tell(actor, CounterActor.delta(2));
@@ -40,14 +42,15 @@ class ReplicationTest {
     }
 
     @Test
-    void flushWithoutAReplicaReturnsCurrentVersionImmediately() {
+    void flushWithoutAReplicaFailsInsteadOfClaimingDurability() {
         try (OpenMeshNode a = TestSupport.counterNode("a", 0).build()) {
             a.start();
             ActorId actor = a.createActor("counter-1", CounterActor.TYPE, true);
             a.tell(actor, CounterActor.delta(4));
             TestSupport.awaitValue(a, actor, 4);
 
-            assertEquals(1, a.flush(actor, Duration.ofMillis(500)));
+            assertThrows(IllegalStateException.class,
+                    () -> a.flush(actor, Duration.ofMillis(500)));
         }
     }
 }

@@ -45,6 +45,8 @@ class FlushSnapshotAckTest {
                     .callTimeout(Duration.ofSeconds(5))
                     .build()) {
                 node.start();
+                org.openmesh.vm.TestSupport.await(org.openmesh.vm.TestSupport.WAIT,
+                        () -> node.isAlive("b"), "replica peer to contact");
                 ActorId actor = node.createActor("slow-1", "slow", true);
                 node.flush(actor, Duration.ofSeconds(2));
 
@@ -86,6 +88,7 @@ class FlushSnapshotAckTest {
                     new BufferedOutputStream(socket.getOutputStream()));
             readFrame(in);
             writeFrame(out, new WireMessage.Hello("b"));
+            writeFrame(out, new WireMessage.Heartbeat("b", 1));
             while (true) {
                 WireMessage message = readFrame(in);
                 if (message instanceof WireMessage.StateSync sync) {

@@ -167,11 +167,6 @@ public final class OpenMeshNode implements AutoCloseable {
         transport.setReadProgressHandler(this::onReadProgress);
         transport.start();
         try {
-            long now = System.nanoTime();
-            for (String peer : peerIds) {
-                alive.add(peer);
-                lastSeen.put(peer, now);
-            }
             timer.scheduleAtFixedRate(() -> safeTick("heartbeat", this::heartbeatTick),
                     heartbeatInterval.toMillis(), heartbeatInterval.toMillis(),
                     TimeUnit.MILLISECONDS);
@@ -555,10 +550,7 @@ public final class OpenMeshNode implements AutoCloseable {
             return version;
         }
         if (cell.replicaNode() == null) {
-            LOG.log(System.Logger.Level.WARNING,
-                    "[" + selfId + "] flush of durable actor " + actor
-                            + " returned without a replica; this is not a durability guarantee");
-            return version;
+            throw new IllegalStateException("actor has no replica yet: " + actor);
         }
         if (cell.replicaSynced() && cell.lastAckedVersion() >= version
                 && !cell.hasUnsyncedMailbox()) {
@@ -932,6 +924,7 @@ public final class OpenMeshNode implements AutoCloseable {
                         "[" + selfId + "] node " + peer + " rejoined with incarnation "
                                 + heartbeat.incarnation());
                 sendDirectoryTo(peer);
+                scheduleMissingReplicas();
             }
             return;
         }
@@ -941,6 +934,7 @@ public final class OpenMeshNode implements AutoCloseable {
         lastIncarnation.put(peer, heartbeat.incarnation());
         if (firstContact) {
             sendDirectoryTo(peer);
+            scheduleMissingReplicas();
         }
         if (LOG.isLoggable(System.Logger.Level.DEBUG)) {
             LOG.log(System.Logger.Level.DEBUG, "[" + selfId + "] heartbeat from " + peer);
@@ -1481,6 +1475,30 @@ public final class OpenMeshNode implements AutoCloseable {
             });
         } catch (RejectedExecutionException e) {
             LOG.log(System.Logger.Level.DEBUG, "repair skipped during shutdown");
+        }
+    }
+
+    private void scheduleMissingReplicas() {
+        try {
+            actorExecutor.execute(this::assignMissingReplicas);
+        } catch (RejectedExecutionException e) {
+            LOG.log(System.Logger.Level.DEBUG, "replica assignment skipped during shutdown");
+        }
+    }
+
+    private void assignMissingReplicas() {
+        for (ActorCell cell : cells.values()) {
+            if (!cell.durable() || cell.replicaNode() != null || closed) {
+                continue;
+            }
+            String replica = chooseReplica(cell.id());
+            if (replica == null) {
+                continue;
+            }
+            cell.replicaNode(replica);
+            LOG.log(System.Logger.Level.INFO,
+                    "[" + selfId + "] assigned replica " + replica + " to " + cell.id());
+            sendSync(cell, true);
         }
     }
 
