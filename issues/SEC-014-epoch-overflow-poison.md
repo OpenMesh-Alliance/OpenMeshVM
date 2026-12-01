@@ -3,7 +3,7 @@ id: SEC-014
 title: "Bound placement epochs and use checked increment arithmetic"
 category: bug
 severity: medium
-status: fixed
+status: open
 labels: [security, directory, epoch, overflow, routing]
 files:
   - "src/main/java/org/openmesh/vm/runtime/Placement.java:18"
@@ -68,3 +68,13 @@ Acceptance addition: bound an epoch relative to the actor's current epoch/owner,
 
 Test: `EpochBoundTest.anEpochAtTheAbsoluteLimitCannotPoisonLaterMoves` pushes `MAX_EPOCH` and `MAX_EPOCH - 1`, asserts the directory keeps epoch 1, and then performs a normal move to epoch 2. Verification: `.\mvnw.cmd test` (120 tests, 0 failures).
 
+
+## Regression (2026-12-01, round 2)
+
+The relative bound only applies when the actor is already known. A placement or state sync for an actor with no existing placement still only has the absolute cap, so `MAX_EPOCH` (and `MAX_EPOCH - 1`) is accepted and permanently reserves an id before it is created.
+
+- `src/main/java/org/openmesh/vm/runtime/OpenMeshNode.java:2207` - `epochWithinStep` returns true when no placement exists.
+- `src/main/java/org/openmesh/vm/runtime/OpenMeshNode.java:1209` and `:1305` - both ingress paths use it.
+- Repro: a member sends `Placement("squat", "evil", MAX_EPOCH)`; `createActor("squat", ...)` then throws `actor already exists: squat`.
+
+Acceptance: an unknown actor also has a small fresh-epoch bound; a regression poisons an id before creation and then creates and moves it successfully.

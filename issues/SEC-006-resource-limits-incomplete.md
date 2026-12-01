@@ -3,7 +3,7 @@ id: SEC-006
 title: "Apply resource limits to every ingress path"
 category: bug
 severity: medium
-status: fixed
+status: open
 labels: [security, resource-exhaustion, limits]
 files:
   - "src/main/java/org/openmesh/vm/runtime/OpenMeshNode.java:819"
@@ -57,3 +57,13 @@ Every path that creates a cell, queues a frame, or retains a mailbox enforces th
 `TRANSFER` now refuses to create a local cell/directory entry when either reaches `maxDirectoryEntries`. Per-peer inbound queues are bounded by `Builder.maxInboundQueue` and drop+log on overflow. Actor mailboxes enforce both `maxMailboxSize` (count) and `maxMailboxBytes` (per-message and total payload bytes), with bytes tracked on enqueue, dequeue, drain, and restore; replica snapshots with a mailbox over the byte budget are rejected without an ack.
 
 Tests: `ResourceLimitTest.transferRespectsTheDirectoryLimit`, `mailboxRejectsBeyondTheByteBudget`. Verification: `.\mvnw.cmd test` (70 tests, 0 failures).
+
+## Regression (2026-12-01, round 2)
+
+The inbound-queue fix bounded task count only. `SerialExecutor` still retains decoded frames with no byte budget: a queued `STATE_SYNC`/`TRANSFER` can retain up to 16 MiB, and `maxInboundQueue` is 4,096 per queue (two queues per peer).
+
+- `src/main/java/org/openmesh/vm/runtime/SerialExecutor.java:28` - only `tasks.size()` is checked.
+- `src/main/java/org/openmesh/vm/runtime/OpenMeshNode.java:971` - submits decoded messages without a size.
+- `src/main/java/org/openmesh/vm/runtime/OpenMeshNode.java:2324` - count default 4,096.
+
+Acceptance: per-peer queues enforce a configurable retained-byte budget in addition to the task count; a unit test proves the byte budget rejects and recovers.

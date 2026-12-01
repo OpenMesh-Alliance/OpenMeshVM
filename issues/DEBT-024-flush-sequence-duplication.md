@@ -1,0 +1,37 @@
+---
+id: DEBT-024
+title: "Share the flush reservation and waiter sequence between local and remote paths"
+category: debt
+severity: medium
+status: open
+labels: [refactoring, flush, durability]
+files:
+  - "src/main/java/org/openmesh/vm/runtime/OpenMeshNode.java:600"
+  - "src/main/java/org/openmesh/vm/runtime/OpenMeshNode.java:1650"
+created: 2026-12-01
+---
+
+## Description
+
+`flushLocal` and `onFlushRequest` each carry their own copy of the same sequence: durable check, replica check, durability short-circuit, reserve snapshot, register waiter, async send, and a post-registration durability re-check. The remote path even inlines the condition that `flushIsDurable` encapsulates. Two earlier fixes (BUG-014's no-replica reply and BUG-049's timeout) had to be applied twice, and BUG-053's race fix also touched both.
+
+## Expected
+
+One private helper performs reserve/register/send/immediate-completion; both callers supply only their completion callback and error/unsupported behaviour.
+
+## Actual
+
+The sequence is duplicated and drifts.
+
+## Evidence
+
+- `src/main/java/org/openmesh/vm/runtime/OpenMeshNode.java:600` — local sequence.
+- `src/main/java/org/openmesh/vm/runtime/OpenMeshNode.java:1650` — remote copy.
+
+## Acceptance Criteria
+
+- [ ] A single helper owns reservation, waiter registration, send, and the completion re-check.
+- [ ] No inline copy of the durability condition remains.
+- [ ] `RemoteFlushContractTest`, `FlushTimeoutTest`, and `FlushCompletionRaceTest` stay green.
+
+## Fix
