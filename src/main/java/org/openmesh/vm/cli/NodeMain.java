@@ -1,9 +1,11 @@
 package org.openmesh.vm.cli;
 
 import java.io.BufferedReader;
+import java.io.IOException;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.concurrent.CountDownLatch;
 import java.util.logging.Handler;
 import java.util.logging.Level;
 import java.util.logging.Logger;
@@ -38,19 +40,46 @@ public final class NodeMain {
         }
         OpenMeshNode node = builder.build();
         node.start();
+
+        CountDownLatch stopped = new CountDownLatch(1);
+        Runnable close = () -> {
+            node.close();
+            stopped.countDown();
+        };
+        Thread shutdownHook = new Thread(close, "openmesh-" + options.nodeId + "-shutdown");
+        Runtime.getRuntime().addShutdownHook(shutdownHook);
+
         System.out.println("READY " + node.nodeId() + " " + node.port());
         System.out.flush();
 
+        Thread.ofVirtual().name("openmesh-stdin").start(() -> readCommands(node, close));
+        stopped.await();
+        close.run();
+        try {
+            Runtime.getRuntime().removeShutdownHook(shutdownHook);
+        } catch (IllegalStateException ignored) {
+            // The JVM is already shutting down through the hook.
+        }
+    }
+
+    /**
+     * Reads commands from stdin until {@code STOP}/{@code QUIT}. EOF only ends the reader: a
+     * service manager usually provides {@code /dev/null} or no stdin at all, and the node must
+     * keep serving until a signal or an explicit stop command.
+     */
+    private static void readCommands(OpenMeshNode node, Runnable close) {
         try (BufferedReader reader = new BufferedReader(
                 new InputStreamReader(System.in, StandardCharsets.UTF_8))) {
             String line;
             while ((line = reader.readLine()) != null) {
                 if (!handle(node, line.trim())) {
-                    break;
+                    close.run();
+                    return;
                 }
             }
-        } finally {
-            node.close();
+        } catch (IOException e) {
+            System.getLogger(NodeMain.class.getName()).log(System.Logger.Level.WARNING,
+                    "stdin unavailable; the node keeps serving: " + e.getMessage());
         }
     }
 

@@ -72,6 +72,8 @@ TELL counter-1 4
 STATE counter-1          → STATE counter-1 9 b 3
 ```
 
+The node keeps serving when stdin reaches EOF, so it can run under a service manager; use `STOP`/`QUIT` or SIGTERM/SIGINT for a graceful stop (which announces `LEAVE`).
+
 Without a second node there is no replica, and a dead node takes the state with it. That is intentional.
 
 ## Embedding
