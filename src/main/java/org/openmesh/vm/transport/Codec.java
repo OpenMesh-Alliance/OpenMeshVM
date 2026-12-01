@@ -79,6 +79,22 @@ public final class Codec {
     }
 
     public static byte[] encode(WireMessage message) {
+        Encoder encoder = encodeInto(message);
+        return encoder.bytes.toByteArray();
+    }
+
+    /**
+     * Writes one length-prefixed frame directly from the thread-local buffer. The transport uses
+     * this to avoid the full-frame array copy that {@link #encode} performs for callers.
+     */
+    public static void writeFrame(DataOutputStream out, WireMessage message) throws IOException {
+        Encoder encoder = encodeInto(message);
+        out.writeInt(encoder.bytes.size());
+        encoder.bytes.writeTo(out);
+        out.flush();
+    }
+
+    private static Encoder encodeInto(WireMessage message) {
         try {
             Encoder encoder = ENCODERS.get();
             encoder.reset();
@@ -207,12 +223,11 @@ public final class Codec {
                 }
             }
             out.flush();
-            byte[] encoded = encoder.bytes.toByteArray();
-            if (encoded.length > MAX_BYTES) {
+            if (encoder.bytes.size() > MAX_BYTES) {
                 throw new ProtocolException("encoded message exceeds the wire frame limit: "
-                        + encoded.length);
+                        + encoder.bytes.size());
             }
-            return encoded;
+            return encoder;
         } catch (IOException e) {
             throw new ProtocolException("failed to encode message", e);
         }

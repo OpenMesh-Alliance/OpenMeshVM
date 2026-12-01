@@ -79,6 +79,22 @@ class CodecTest {
         assertThrows(ProtocolException.class, () -> Codec.decode(broken));
     }
 
+    @Test
+    void writeFrameProducesTheSameBytesAsEncode() throws Exception {
+        WireMessage message = new WireMessage.QueryReply(7, true, ActorId.of("actor"), "node-a",
+                3, new byte[] {1, 2, 3}, 4);
+        byte[] payload = Codec.encode(message);
+        java.io.ByteArrayOutputStream bytes = new java.io.ByteArrayOutputStream();
+        java.io.DataOutputStream out = new java.io.DataOutputStream(bytes);
+        Codec.writeFrame(out, message);
+        byte[] written = bytes.toByteArray();
+
+        assertEquals(payload.length + Integer.BYTES, written.length);
+        assertEquals(payload.length, java.nio.ByteBuffer.wrap(written).getInt());
+        assertArrayEquals(payload, java.util.Arrays.copyOfRange(written, Integer.BYTES,
+                written.length));
+    }
+
     private static void assertDeeplyEquals(Object expected, Object actual, String path) {
         if (expected instanceof byte[] expectedBytes) {
             assertArrayEquals(expectedBytes, (byte[]) actual, path);

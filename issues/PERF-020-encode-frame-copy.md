@@ -3,7 +3,7 @@ id: PERF-020
 title: "Write encoded frames without a full-frame array copy"
 category: debt
 severity: low
-status: open
+status: fixed
 labels: [performance, allocation, codec, transport]
 files:
   - "src/main/java/org/openmesh/vm/transport/Codec.java:209"
@@ -34,8 +34,14 @@ One full-frame allocation and copy per frame.
 
 ## Acceptance Criteria
 
-- [ ] The network path writes the encoder buffer directly; `encode` stays available for tests.
-- [ ] `CodecTest` round-trips and `Codec.MAX_BYTES` enforcement stay green.
-- [ ] The project's build and test suite pass.
+- [x] The network path writes the encoder buffer directly; `encode` stays available for tests.
+- [x] `CodecTest` round-trips and `Codec.MAX_BYTES` enforcement stay green.
+- [x] The project's build and test suite pass.
 
 ## Fix
+
+## Fix
+
+`Codec.writeFrame(DataOutputStream, WireMessage)` encodes into the thread-local buffer and writes the length prefix plus the buffer directly (`ByteArrayOutputStream.writeTo`), without `toByteArray`. `TcpTransport.Session.write` uses it. `Codec.encode` remains for tests and callers that need an array. Test: `CodecTest.writeFrameProducesTheSameBytesAsEncode`.
+
+Verification: `.\mvnw.cmd test`.

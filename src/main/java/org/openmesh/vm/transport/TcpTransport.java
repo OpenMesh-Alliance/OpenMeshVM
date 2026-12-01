@@ -747,10 +747,7 @@ public final class TcpTransport implements Transport {
             writing = true;
             writeStartedNanos = System.nanoTime();
             try {
-                byte[] payload = Codec.encode(message);
-                out.writeInt(payload.length);
-                out.write(payload);
-                out.flush();
+                Codec.writeFrame(out, message);
             } finally {
                 writing = false;
             }
