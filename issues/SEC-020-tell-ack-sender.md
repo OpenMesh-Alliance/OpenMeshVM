@@ -3,7 +3,7 @@ id: SEC-020
 title: "Accept a tell acknowledgement only from the peer the tell was sent to"
 category: bug
 severity: medium
-status: open
+status: fixed
 labels: [security, delivery, retries, spoofing]
 files:
   - "src/main/java/org/openmesh/vm/runtime/OpenMeshNode.java:1044"
@@ -34,8 +34,14 @@ Any member's ack cancels the pending retry.
 
 ## Acceptance Criteria
 
-- [ ] `PendingTell` records the current target and `TELL_ACK` must match it.
-- [ ] A regression sends an ack from a third member and asserts the pending tell remains.
-- [ ] The project's build and test suite pass.
+- [x] `PendingTell` records the current target and `TELL_ACK` must match it.
+- [x] A regression sends an ack from a third member and asserts the pending tell remains.
+- [x] The project's build and test suite pass.
 
 ## Fix
+
+## Fix
+
+`PendingTell` records the peer the tell is currently addressed to (updated on every retry); `onTellAck` accepts an acknowledgement only from that peer. `TellAckSenderTest` routes a tell to a fake owner, injects an `TELL_ACK` from a third member, asserts the pending tell stays, then lets the real owner ack and asserts it completes.
+
+Verification: `.\mvnw.cmd test`.

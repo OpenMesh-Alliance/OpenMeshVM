@@ -703,7 +703,8 @@ public final class OpenMeshNode implements AutoCloseable {
         }
         long now = System.nanoTime();
         PendingTell pending = new PendingTell(actor, message,
-                now + callTimeout.toNanos(), now + retryInterval.toNanos(), 0);
+                now + callTimeout.toNanos(), now + retryInterval.toNanos(), 0,
+                placement.nodeId());
         pendingTells.put(tellKey(actor, message.id()), pending);
         if (!placement.nodeId().equals(selfId)) {
             send(placement.nodeId(), new WireMessage.Tell(actor, message.id(), message.payload()));
@@ -735,7 +736,8 @@ public final class OpenMeshNode implements AutoCloseable {
             long backoff = Math.min(1_000_000_000L,
                     retryInterval.toNanos() << Math.min(pending.attempts, 4));
             PendingTell next = new PendingTell(pending.actor, pending.message,
-                    pending.deadline, now + backoff, pending.attempts + 1);
+                    pending.deadline, now + backoff, pending.attempts + 1,
+                    placement.nodeId());
             if (placement.nodeId().equals(selfId)) {
                 ActorCell cell = cells.get(pending.actor);
                 if (cell != null && cell.offer(pending.message)) {
@@ -1064,7 +1066,7 @@ public final class OpenMeshNode implements AutoCloseable {
                 case WireMessage.Leave ignored -> {
                 }
                 case WireMessage.Tell tell -> onTell(from, tell);
-                case WireMessage.TellAck ack -> onTellAck(ack);
+                case WireMessage.TellAck ack -> onTellAck(from, ack);
                 case WireMessage.StateSync sync -> onStateSync(from, sync);
                 case WireMessage.StateAck ack -> onStateAck(from, ack);
                 case WireMessage.Transfer transfer -> onTransfer(from, transfer);
@@ -1255,9 +1257,15 @@ public final class OpenMeshNode implements AutoCloseable {
         }
     }
 
-    private void onTellAck(WireMessage.TellAck ack) {
-        PendingTell pending = pendingTells.remove(tellKey(ack.actor(), ack.messageId()));
-        if (pending != null) {
+    private void onTellAck(String from, WireMessage.TellAck ack) {
+        TellKey key = tellKey(ack.actor(), ack.messageId());
+        PendingTell pending = pendingTells.get(key);
+        if (pending == null || !pending.targetNode().equals(from)) {
+            // Only the peer the tell is currently addressed to can acknowledge it; otherwise a
+            // member could cancel a retry for a tell it never received.
+            return;
+        }
+        if (pendingTells.remove(key, pending)) {
             pendingTellBytes.addAndGet(-pending.message.retainedBytes());
         }
     }
@@ -2292,7 +2300,7 @@ public final class OpenMeshNode implements AutoCloseable {
     }
 
     private record PendingTell(ActorId actor, Message message, long deadline, long nextAttempt,
-                               int attempts) {
+                               int attempts, String targetNode) {
     }
 
     private record TellKey(ActorId actor, long messageId) {
