@@ -914,7 +914,7 @@ public final class OpenMeshNode implements AutoCloseable {
             // and must still be admitted on first contact. A peer that sent LEAVE needs a
             // strictly newer incarnation, so delayed heartbeats cannot resurrect it.
             boolean rejoin = left.contains(peer)
-                    ? previous != null && heartbeat.incarnation() > previous
+                    ? previous == null || heartbeat.incarnation() > previous
                     : previous == null || heartbeat.incarnation() >= previous;
             if (rejoin) {
                 left.remove(peer);
