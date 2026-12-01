@@ -3,7 +3,7 @@ id: DEBT-025
 title: "Split the failover core out of the 2,100-line OpenMeshNode"
 category: debt
 severity: medium
-status: open
+status: fixed
 labels: [maintainability, refactor, failover]
 files:
   - "src/main/java/org/openmesh/vm/runtime/OpenMeshNode.java:1"
@@ -43,4 +43,9 @@ One class owns all of them.
 
 ## Fix
 
-<!-- Filled in the same commit as the fix. -->
+Extracted `ReplicaRepair` (package-private) with a small `Context` interface: missing-replica
+assignment, batched repair after replica death, and their logging/scheduling now live outside
+`OpenMeshNode`. Behavior is unchanged; the existing failover, replica-death, rejoin, and resync
+suites pass.
+
+Verification: `.\mvnw.cmd test` → 129 tests, 0 failures.
