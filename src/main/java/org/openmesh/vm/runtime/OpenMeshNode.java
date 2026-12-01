@@ -1649,14 +1649,28 @@ public final class OpenMeshNode implements AutoCloseable {
                 data.durable(), factory);
         cell.restoreState(data.state());
         cell.restoreVersion(data.version());
-        cells.put(data.actor(), cell);
+        cell.freeze();
+        for (Message message : data.mailbox()) {
+            if (!cell.offer(message)) {
+                cell.dispose();
+                replicas.remove(data.actor());
+                LOG.log(System.Logger.Level.WARNING,
+                        "cannot promote " + data.actor() + ": replica mailbox exceeds the bound");
+                return;
+            }
+        }
+        if (cells.putIfAbsent(data.actor(), cell) != null) {
+            cell.dispose();
+            replicas.remove(data.actor());
+            return;
+        }
         Placement placement = new Placement(data.actor(), selfId, data.epoch() + 1,
                 data.durable(), data.type());
         directory.apply(placement);
         broadcast(placementMessage(placement));
         String replica = data.durable() ? chooseReplica(data.actor()) : null;
         cell.replicaNode(replica);
-        data.mailbox().forEach(cell::offer);
+        cell.unfreezeAndSchedule();
         if (replica != null) {
             sendSync(cell, true);
         }
