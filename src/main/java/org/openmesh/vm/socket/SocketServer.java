@@ -1,6 +1,7 @@
 package org.openmesh.vm.socket;
 
 import java.io.IOException;
+import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.util.ArrayList;
@@ -95,10 +96,24 @@ public final class SocketServer implements AutoCloseable {
     }
 
     void handleAccepted(Socket socket) {
-        if (!registry.tryReserve(config.maxConnections())) {
-            closeQuietly(socket);
+        if (tryReserve()) {
+            startConnection(socket);
             return;
         }
+        Thread.ofPlatform()
+                .daemon(true)
+                .name("openmesh-socket-admit-" + socket.getRemoteSocketAddress())
+                .start(new Admission(this, socket,
+                        config.maxConnectionsRetryWait().toMillis(),
+                        config.maxConnectionsRetryCount()));
+    }
+
+    boolean tryReserve() {
+        return registry.tryReserve(config.maxConnections());
+    }
+
+    /** Starts the connection thread; the caller already holds a reservation. */
+    void startConnection(Socket socket) {
         Runnable body = () -> serve(socket);
         Thread thread = config.connectionThreads() == ThreadMode.VIRTUAL
                 ? Thread.ofVirtual().name("openmesh-socket-conn-" + socket.getRemoteSocketAddress())
@@ -107,6 +122,14 @@ public final class SocketServer implements AutoCloseable {
                         .name("openmesh-socket-conn-" + socket.getRemoteSocketAddress())
                         .start(body);
         connectionThreads.add(thread);
+    }
+
+    /** Closes an over-limit socket and reports it; the admission thread called this. */
+    void rejectOverLimit(Socket socket, long waitedMillis) {
+        InetSocketAddress remote = socket.getRemoteSocketAddress() instanceof InetSocketAddress address
+                ? address : null;
+        closeQuietly(socket);
+        config.events().rejectedOverLimit(remote, waitedMillis);
     }
 
     private void serve(Socket socket) {
