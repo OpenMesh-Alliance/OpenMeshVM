@@ -37,10 +37,13 @@ public final class TcpTransport implements Transport {
     private static final int CONNECT_TIMEOUT_MS = 2_000;
     private static final int MAX_OUTBOUND_FRAMES = 4_096;
     private static final int MAX_CONTROL_FRAMES = 1_024;
-    /** Retained bytes (queued frames) allowed per peer across the data and control queues. */
-    private static final long MAX_OUTBOUND_BYTES = 64L * 1024 * 1024;
+    /** Retained bytes per peer for bulk data; control has its own budget so a data backlog
+     * can never starve acknowledgements or replies. */
+    private static final long MAX_DATA_BYTES = 48L * 1024 * 1024;
+    private static final long MAX_CONTROL_BYTES = 16L * 1024 * 1024;
     private static final int READ_TIMEOUT_MS = 30_000;
     private static final long WRITE_TIMEOUT_NANOS = 5_000_000_000L;
+    private volatile long writeTimeoutNanos = WRITE_TIMEOUT_NANOS;
     private static final long WRITE_WATCHDOG_INTERVAL_MS = 250;
     /** Longest accepted node id; also caps what a rejected handshake can put in a log line. */
     public static final int MAX_NODE_ID_LENGTH = 128;
@@ -68,6 +71,8 @@ public final class TcpTransport implements Transport {
     private volatile Consumer<String> disconnectHandler = nodeId -> {
     };
     private volatile Consumer<String> readProgressHandler = nodeId -> {
+    };
+    private volatile Consumer<String> connectHandler = nodeId -> {
     };
 
     public TcpTransport(String selfId, int port) {
@@ -109,7 +114,7 @@ public final class TcpTransport implements Transport {
         long bytes = 0;
         for (OutboundQueue queue : outbound.values()) {
             synchronized (queue) {
-                bytes += queue.queuedBytes;
+                bytes += queue.dataBytes + queue.controlBytes;
             }
         }
         return bytes;
@@ -138,6 +143,11 @@ public final class TcpTransport implements Transport {
         }
         this.maxInboundConnections = connections;
         return this;
+    }
+
+    /** Test hook: shrink the no-progress write timeout (default 5 s). */
+    void writeTimeoutNanos(long nanos) {
+        this.writeTimeoutNanos = Math.max(1, nanos);
     }
 
     @Override
@@ -179,11 +189,11 @@ public final class TcpTransport implements Transport {
             }
             for (Map.Entry<String, Session> entry : sessions.entrySet()) {
                 Session session = entry.getValue();
-                if (session.writeBlockedLongerThan(WRITE_TIMEOUT_NANOS)) {
+                if (session.writeBlockedLongerThan(writeTimeoutNanos)) {
                     LOG.log(System.Logger.Level.WARNING,
                             "[" + selfId + "] write to " + entry.getKey()
                                     + " blocked for more than "
-                                    + TimeUnit.NANOSECONDS.toSeconds(WRITE_TIMEOUT_NANOS)
+                                    + TimeUnit.NANOSECONDS.toSeconds(writeTimeoutNanos)
                                     + " s; closing the session");
                     closeSession(entry.getKey(), session);
                 }
@@ -218,8 +228,14 @@ public final class TcpTransport implements Transport {
         } : handler;
     }
 
+    /** Called once whenever a new session for a peer becomes the registered one. */
+    public void setConnectHandler(Consumer<String> handler) {
+        this.connectHandler = handler == null ? nodeId -> {
+        } : handler;
+    }
+
     @Override
-    public void send(String nodeId, WireMessage message) {
+    public boolean send(String nodeId, WireMessage message) {
         if (!running.get()) {
             throw new IllegalStateException("transport is not running");
         }
@@ -228,7 +244,7 @@ public final class TcpTransport implements Transport {
         }
         // Never connect or write on the caller's thread. Each peer has one serial writer, so
         // frames stay ordered while heartbeats/actors are not held hostage by a slow socket.
-        outbound.computeIfAbsent(nodeId, OutboundQueue::new).enqueue(message);
+        return outbound.computeIfAbsent(nodeId, OutboundQueue::new).enqueue(message);
     }
 
     /** Waits until all outbound queues are empty and no writer is mid-write. */
@@ -382,6 +398,9 @@ public final class TcpTransport implements Transport {
         String initiator = initiatorHint == null ? hello.nodeId() : initiatorHint;
         session.initiator(initiator);
         Session effective = register(hello.nodeId(), session, initiator);
+        if (effective == session) {
+            connectHandler.accept(hello.nodeId());
+        }
         return new Handshake(hello.nodeId(), effective, effective == session);
     }
 
@@ -620,8 +639,10 @@ public final class TcpTransport implements Transport {
         private final BlockingQueue<OutboundFrame> priority =
                 new LinkedBlockingQueue<>(256);
         private final Thread worker;
+        private final Object signal = new Object();
         private int inFlight;
-        private long queuedBytes;
+        private long dataBytes;
+        private long controlBytes;
 
         private OutboundQueue(String peerId) {
             this.peerId = peerId;
@@ -631,23 +652,38 @@ public final class TcpTransport implements Transport {
                     .start(this::run);
         }
 
-        private void enqueue(WireMessage message) {
+        private boolean enqueue(WireMessage message) {
             OutboundClass kind = outboundClass(message);
             // Liveness frames are tiny and must never be blocked by a full byte budget.
             long bytes = kind == OutboundClass.LIVENESS ? 0 : WireSize.estimate(message);
-            OutboundFrame frame = new OutboundFrame(message, bytes);
+            OutboundFrame frame = new OutboundFrame(message, bytes, kind);
             BlockingQueue<OutboundFrame> target = switch (kind) {
                 case LIVENESS -> priority;
                 case CONTROL -> control;
                 case DATA -> queue;
             };
             synchronized (this) {
-                if (queuedBytes + bytes > MAX_OUTBOUND_BYTES || !target.offer(frame)) {
+                boolean overBudget = switch (kind) {
+                    case LIVENESS -> false;
+                    case CONTROL -> controlBytes + bytes > MAX_CONTROL_BYTES;
+                    case DATA -> dataBytes + bytes > MAX_DATA_BYTES;
+                };
+                if (overBudget || !target.offer(frame)) {
                     drop(message, kind);
-                    return;
+                    return false;
                 }
-                queuedBytes += bytes;
+                if (kind == OutboundClass.CONTROL) {
+                    controlBytes += bytes;
+                } else {
+                    dataBytes += bytes;
+                }
             }
+            // Wake the writer immediately: it may be parked on the empty data queue, and a
+            // liveness/control frame must not wait for the data poll timeout.
+            synchronized (signal) {
+                signal.notifyAll();
+            }
+            return true;
         }
 
         private void drop(WireMessage message, OutboundClass kind) {
@@ -670,18 +706,29 @@ public final class TcpTransport implements Transport {
                     frame = control.poll();
                 }
                 if (frame == null) {
-                    try {
-                        frame = queue.poll(200, TimeUnit.MILLISECONDS);
-                    } catch (InterruptedException e) {
-                        Thread.currentThread().interrupt();
-                        return;
-                    }
+                    frame = queue.poll();
                 }
                 if (frame == null) {
+                    // Nothing queued: wait for a signal (or a bounded timeout so a stopped
+                    // transport is noticed). Re-check inside the lock to avoid a lost wakeup.
+                    synchronized (signal) {
+                        if (priority.isEmpty() && control.isEmpty() && queue.isEmpty()) {
+                            try {
+                                signal.wait(200);
+                            } catch (InterruptedException e) {
+                                Thread.currentThread().interrupt();
+                                return;
+                            }
+                        }
+                    }
                     continue;
                 }
                 synchronized (this) {
-                    queuedBytes -= frame.bytes;
+                    if (frame.kind == OutboundClass.CONTROL) {
+                        controlBytes -= frame.bytes;
+                    } else {
+                        dataBytes -= frame.bytes;
+                    }
                     inFlight++;
                 }
                 Session session = null;
@@ -736,12 +783,13 @@ public final class TcpTransport implements Transport {
             control.clear();
             priority.clear();
             synchronized (this) {
-                queuedBytes = 0;
+                dataBytes = 0;
+                controlBytes = 0;
             }
         }
     }
 
-    private record OutboundFrame(WireMessage message, long bytes) {
+    private record OutboundFrame(WireMessage message, long bytes, OutboundClass kind) {
     }
 
     private static final class Session {
@@ -752,7 +800,7 @@ public final class TcpTransport implements Transport {
         private volatile String initiator = "";
         private volatile boolean countsAgainstInbound;
         private volatile boolean writing;
-        private volatile long writeStartedNanos;
+        private volatile long writeProgressNanos;
 
         private Session(Socket socket, DataInputStream in, DataOutputStream out) {
             this.socket = socket;
@@ -774,16 +822,17 @@ public final class TcpTransport implements Transport {
 
         private synchronized void write(WireMessage message) throws IOException {
             writing = true;
-            writeStartedNanos = System.nanoTime();
+            writeProgressNanos = System.nanoTime();
             try {
-                Codec.writeFrame(out, message);
+                Codec.writeFrame(out, message,
+                        () -> writeProgressNanos = System.nanoTime());
             } finally {
                 writing = false;
             }
         }
 
         private boolean writeBlockedLongerThan(long nanos) {
-            return writing && System.nanoTime() - writeStartedNanos > nanos;
+            return writing && System.nanoTime() - writeProgressNanos > nanos;
         }
 
         private boolean closed() {

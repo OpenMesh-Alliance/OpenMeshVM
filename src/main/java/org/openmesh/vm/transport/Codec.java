@@ -22,6 +22,7 @@ import org.openmesh.vm.api.Message;
 public final class Codec {
 
     public static final int MAX_BYTES = 16 * 1024 * 1024;
+    private static final int WRITE_CHUNK_BYTES = 32 * 1024;
 
     private static final int HELLO = 1;
     private static final int HEARTBEAT = 2;
@@ -48,8 +49,14 @@ public final class Codec {
     private Codec() {
     }
 
+    private static final class EncoderBuffer extends ByteArrayOutputStream {
+        private byte[] array() {
+            return buf;
+        }
+    }
+
     private static final class Encoder {
-        private final ByteArrayOutputStream bytes = new ByteArrayOutputStream(256);
+        private final EncoderBuffer bytes = new EncoderBuffer();
         private final DataOutputStream out = new DataOutputStream(bytes);
 
         private void reset() {
@@ -85,12 +92,28 @@ public final class Codec {
 
     /**
      * Writes one length-prefixed frame directly from the thread-local buffer. The transport uses
-     * this to avoid the full-frame array copy that {@link #encode} performs for callers.
+     * this to avoid the full-frame array copy that {@link #encode} performs for callers, and the
+     * callback reports write progress so a watchdog can distinguish a slow reader from a stalled
+     * one.
      */
     public static void writeFrame(DataOutputStream out, WireMessage message) throws IOException {
+        writeFrame(out, message, () -> {
+        });
+    }
+
+    public static void writeFrame(DataOutputStream out, WireMessage message, Runnable onProgress)
+            throws IOException {
         Encoder encoder = encodeInto(message);
-        out.writeInt(encoder.bytes.size());
-        encoder.bytes.writeTo(out);
+        int size = encoder.bytes.size();
+        out.writeInt(size);
+        byte[] buffer = encoder.bytes.array();
+        int offset = 0;
+        while (offset < size) {
+            int chunk = Math.min(WRITE_CHUNK_BYTES, size - offset);
+            out.write(buffer, offset, chunk);
+            offset += chunk;
+            onProgress.run();
+        }
         out.flush();
     }
 
@@ -113,6 +136,7 @@ public final class Codec {
                     case WireMessage.Leave leave -> {
                         out.writeByte(LEAVE);
                         writeString(out, leave.nodeId());
+                        out.writeLong(leave.incarnation());
                     }
                     case WireMessage.Placement placement -> {
                         out.writeByte(PLACEMENT);
@@ -242,7 +266,7 @@ public final class Codec {
             WireMessage message = switch (type) {
                 case HELLO -> new WireMessage.Hello(readString(in));
                 case HEARTBEAT -> new WireMessage.Heartbeat(readString(in), in.readLong());
-                case LEAVE -> new WireMessage.Leave(readString(in));
+                case LEAVE -> new WireMessage.Leave(readString(in), in.readLong());
                 case PLACEMENT -> new WireMessage.Placement(
                         ActorId.of(readString(in)),
                         readString(in),

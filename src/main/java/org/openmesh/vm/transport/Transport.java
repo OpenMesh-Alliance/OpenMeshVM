@@ -10,7 +10,8 @@ public interface Transport extends AutoCloseable {
     /** Actual bound port. Useful when constructed with port 0. */
     int port();
 
-    void send(String nodeId, WireMessage message);
+    /** Sends one frame; returns false when the outbound queue rejected it. */
+    boolean send(String nodeId, WireMessage message);
 
     void setMessageHandler(Consumer<Envelope> handler);
 

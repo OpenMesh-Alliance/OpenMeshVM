@@ -2,6 +2,7 @@ package org.openmesh.vm.transport;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import java.lang.reflect.RecordComponent;
@@ -22,7 +23,7 @@ class CodecTest {
         List<WireMessage> messages = List.of(
                 new WireMessage.Hello("a"),
                 new WireMessage.Heartbeat("a", 4L),
-                new WireMessage.Leave("a"),
+                new WireMessage.Leave("a", 0),
                 new WireMessage.Placement(ACTOR, "b", 3L, true, "counter"),
                 new WireMessage.Tell(ACTOR, 42L, new byte[] {9, 8, 7}),
                 new WireMessage.TellAck(ACTOR, 42L),
@@ -93,6 +94,21 @@ class CodecTest {
         assertEquals(payload.length, java.nio.ByteBuffer.wrap(written).getInt());
         assertArrayEquals(payload, java.util.Arrays.copyOfRange(written, Integer.BYTES,
                 written.length));
+    }
+
+    @Test
+    void writeFrameReportsProgressInChunks() throws Exception {
+        WireMessage message = new WireMessage.Tell(ActorId.of("x"), 1, new byte[100_000]);
+        java.util.concurrent.atomic.AtomicInteger progress =
+                new java.util.concurrent.atomic.AtomicInteger();
+        java.io.ByteArrayOutputStream bytes = new java.io.ByteArrayOutputStream();
+        Codec.writeFrame(new java.io.DataOutputStream(bytes), message,
+                progress::incrementAndGet);
+        assertTrue(progress.get() >= 3,
+                "a large frame must report progress before it fully completes");
+        byte[] expected = Codec.encode(message);
+        assertArrayEquals(expected, java.util.Arrays.copyOfRange(bytes.toByteArray(),
+                Integer.BYTES, bytes.size()));
     }
 
     private static void assertDeeplyEquals(Object expected, Object actual, String path) {
