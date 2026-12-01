@@ -38,6 +38,9 @@ public final class TcpTransport implements Transport {
     private static final int READ_TIMEOUT_MS = 30_000;
     private static final long WRITE_TIMEOUT_NANOS = 5_000_000_000L;
     private static final long WRITE_WATCHDOG_INTERVAL_MS = 250;
+    /** Longest accepted node id; also caps what a rejected handshake can put in a log line. */
+    public static final int MAX_NODE_ID_LENGTH = 128;
+    private static final int DISPLAY_ID_LENGTH = 64;
 
     private final String selfId;
     private final int requestedPort;
@@ -64,8 +67,9 @@ public final class TcpTransport implements Transport {
     };
 
     public TcpTransport(String selfId, int port) {
-        if (selfId == null || selfId.isBlank()) {
-            throw new IllegalArgumentException("selfId must not be blank");
+        if (!validNodeId(selfId)) {
+            throw new IllegalArgumentException("selfId must be 1-" + MAX_NODE_ID_LENGTH
+                    + " characters without control characters");
         }
         this.selfId = selfId;
         this.requestedPort = port;
@@ -73,6 +77,10 @@ public final class TcpTransport implements Transport {
     }
 
     public TcpTransport addPeer(String nodeId, String host, int port) {
+        if (!validNodeId(nodeId)) {
+            throw new IllegalArgumentException("peer id must be 1-" + MAX_NODE_ID_LENGTH
+                    + " characters without control characters");
+        }
         peers.put(nodeId, new InetSocketAddress(host, port));
         allowedIds.add(nodeId);
         return this;
@@ -339,17 +347,21 @@ public final class TcpTransport implements Transport {
         }
         if (!(first instanceof WireMessage.Hello hello)) {
             closeQuietly(socket);
-            throw new ProtocolException("expected HELLO, got " + first);
+            throw new ProtocolException("expected HELLO as the first frame");
+        }
+        if (!validNodeId(hello.nodeId())) {
+            closeQuietly(socket);
+            throw new ProtocolException("invalid peer identity in handshake");
         }
         if (!allowedIds.contains(hello.nodeId()) || hello.nodeId().equals(selfId)) {
             closeQuietly(socket);
             throw new ProtocolException(
-                    "peer " + hello.nodeId() + " is not a configured member");
+                    "peer " + displayId(hello.nodeId()) + " is not a configured member");
         }
         if (expectedPeer != null && !expectedPeer.equals(hello.nodeId())) {
             closeQuietly(socket);
             throw new ProtocolException(
-                    "expected peer " + expectedPeer + ", got " + hello.nodeId());
+                    "expected peer " + expectedPeer + ", got " + displayId(hello.nodeId()));
         }
         socket.setSoTimeout(READ_TIMEOUT_MS);
         String initiator = initiatorHint == null ? hello.nodeId() : initiatorHint;
@@ -488,6 +500,42 @@ public final class TcpTransport implements Transport {
         } catch (IOException ignored) {
             // closing anyway
         }
+    }
+
+    /** A peer identity must be short, non-blank, and free of control characters. */
+    public static boolean validNodeId(String nodeId) {
+        if (nodeId == null || nodeId.isBlank() || nodeId.length() > MAX_NODE_ID_LENGTH) {
+            return false;
+        }
+        for (int i = 0; i < nodeId.length(); i++) {
+            char c = nodeId.charAt(i);
+            if (c < 0x20 || c == 0x7f) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Bounded, single-line rendering of an untrusted identity for logs.
+     *
+     * <p>Never log the decoded frame or the raw id: an unauthenticated client controls both the
+     * length and the content, including newlines that would forge log records.</p>
+     */
+    static String displayId(String nodeId) {
+        if (nodeId == null) {
+            return "<null>";
+        }
+        int end = Math.min(nodeId.length(), DISPLAY_ID_LENGTH);
+        StringBuilder out = new StringBuilder(end + 3);
+        for (int i = 0; i < end; i++) {
+            char c = nodeId.charAt(i);
+            out.append(c < 0x20 || c == 0x7f ? '?' : c);
+        }
+        if (nodeId.length() > end) {
+            out.append("...");
+        }
+        return out.toString();
     }
 
     private record Handshake(String peerId, Session session, boolean owner) {

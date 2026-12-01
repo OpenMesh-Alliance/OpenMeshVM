@@ -2109,8 +2109,10 @@ public final class OpenMeshNode implements AutoCloseable {
         private Duration callTimeout = Duration.ofSeconds(5);
 
         private Builder(String nodeId, int port) {
-            if (nodeId == null || nodeId.isBlank()) {
-                throw new IllegalArgumentException("nodeId must not be blank");
+            if (!TcpTransport.validNodeId(nodeId)) {
+                throw new IllegalArgumentException("nodeId must be 1-"
+                        + TcpTransport.MAX_NODE_ID_LENGTH
+                        + " characters without control characters");
             }
             if (port < 0 || port > 65535) {
                 throw new IllegalArgumentException("invalid port: " + port);
@@ -2121,8 +2123,10 @@ public final class OpenMeshNode implements AutoCloseable {
 
         /** Adds a statically known peer that this node will connect to. */
         public Builder peer(String id, String host, int port) {
-            if (id == null || id.isBlank()) {
-                throw new IllegalArgumentException("peer id must not be blank");
+            if (!TcpTransport.validNodeId(id)) {
+                throw new IllegalArgumentException("peer id must be 1-"
+                        + TcpTransport.MAX_NODE_ID_LENGTH
+                        + " characters without control characters");
             }
             if (id.equals(nodeId)) {
                 throw new IllegalArgumentException("a node cannot peer with itself: " + id);

@@ -85,7 +85,7 @@ The first user is the author. The product target is a platform third parties bui
 ### 2.7 Cluster membership
 
 - Static membership for v0: every node is started with its own id/port and the full peer list.
-- Node ids are stable strings. Ports may be ephemeral (useful for tests), but peers need the real port, so process-level tests pick free ports up front.
+- Node ids are stable strings, 1-128 characters, without control characters. Ports may be ephemeral (useful for tests), but peers need the real port, so process-level tests pick free ports up front. A rejected handshake identity is never logged verbatim: it is validated first and rendered bounded and single-line.
 - Placement directory is replicated by broadcast; conflicts are resolved by `(epoch, nodeId)` with the higher epoch winning.
 - On first contact a node bootstraps the peer from a directory snapshot in paced chunks. It defers while the outbound queue is under pressure instead of dropping placements beyond the queue bound.
 
