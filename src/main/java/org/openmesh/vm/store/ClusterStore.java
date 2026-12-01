@@ -226,6 +226,19 @@ public final class ClusterStore {
         return new CrdtMap<>(backend, collection, 0L, keys, codec, options);
     }
 
+    /**
+     * Returns a {@link CrdtList} over the collection named {@code collection}, with elements
+     * encoded by {@code codec}.
+     *
+     * @param collection the collection name, 1 to 256 UTF-8 bytes
+     * @param codec the value codec
+     * @param <E> the element type
+     * @return a list handle
+     */
+    <E> CrdtList<E> list(String collection, ValueCodec<E> codec) {
+        return new CrdtList<>(backend, collection, 0L, codec, options);
+    }
+
     private static byte[] encodeKey(String key) {
         Objects.requireNonNull(key, "key");
         byte[] bytes = key.getBytes(StandardCharsets.UTF_8);
