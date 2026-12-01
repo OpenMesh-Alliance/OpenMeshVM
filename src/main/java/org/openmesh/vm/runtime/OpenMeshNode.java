@@ -652,7 +652,7 @@ public final class OpenMeshNode implements AutoCloseable {
                 context.done.completeExceptionally(new IllegalStateException(reason));
                 return context.done;
             }
-            context.timeout = timer.schedule(() -> failMove(actor, "move timed out"),
+            context.timeout = timer.schedule(() -> failMove(context, "move timed out"),
                     timeout.toMillis(), TimeUnit.MILLISECONDS);
             boolean sent = send(targetNode, new WireMessage.Transfer(actor, newEpoch,
                     cell.durable(), cell.type(), snapshot.version(), snapshot.state(),
@@ -667,13 +667,6 @@ public final class OpenMeshNode implements AutoCloseable {
                         new IllegalStateException("cannot reach target node " + targetNode));
             }
             return context.done;
-        }
-    }
-
-    private void failMove(ActorId actor, String reason) {
-        MoveContext context = moves.get(actor);
-        if (context != null) {
-            failMove(context, reason);
         }
     }
 
@@ -911,8 +904,15 @@ public final class OpenMeshNode implements AutoCloseable {
                 PendingPush next = new PendingPush(push.actor, push.targetNode,
                         push.epoch, push.pushId, push.messages, push.context, push.deadline,
                         now + backoff, push.attempts + 1, push.mailboxVersion);
-                if (pendingPushes.replace(entry.getKey(), push, next)) {
-                    sendPush(push);
+                // Replace under the context lock: an ack removes the current record under the
+                // same lock, so it cannot miss because a retry swapped the value underneath it.
+                boolean replaced;
+                synchronized (push.context) {
+                    replaced = moves.get(push.actor) == push.context
+                            && pendingPushes.replace(entry.getKey(), push, next);
+                }
+                if (replaced) {
+                    sendPush(next);
                 }
             }
         }
@@ -2228,7 +2228,7 @@ public final class OpenMeshNode implements AutoCloseable {
     private void failMovesTo(String peer) {
         for (MoveContext context : moves.values()) {
             if (context.targetNode.equals(peer)) {
-                failMove(context.cell.id(), "move target " + peer + " died");
+                failMove(context, "move target " + peer + " died");
             }
         }
     }

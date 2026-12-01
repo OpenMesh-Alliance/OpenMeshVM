@@ -45,3 +45,8 @@ Tests: `FailedMoveAfterPushAckTest` (acked batch + lost second push + stale ack;
 
 The push-timeout task now calls `failMove(context, ...)`, which fails only the context it was scheduled for (`moves.get(actor) == context` plus `moves.remove(actor, context)`), so a weakly-consistent stale entry cannot fail a newer healthy move. Ack handling matches the current entry by `pushId` because retries replace the record; a stale duplicate is ignored instead of missing a valid ack.
 
+
+## Round-6 verification fix (2026-12-01)
+
+The move-deadline task and `failMovesTo` still resolved the move by actor id at fire time, so a timeout that started before the previous move completed could fail a newer move for the same actor; both now pass the `MoveContext` they were created for. The push-retry `replace` now runs under the move-context lock, so a valid ack cannot miss because a retry swapped the record underneath it.
+
