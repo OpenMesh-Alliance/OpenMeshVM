@@ -98,6 +98,15 @@ Build the v0 runtime described by `docs/specs/SPEC-openmesh-vm.md`: off-heap act
 - 2026-11-30: `ProcessFailoverIT` spawned two JVMs (e.g. pids 23936 / 23200), migrated `counter-2` to node b, killed node a with `destroyForcibly()`, and node b reported `STATE counter-1 3 b 2` (the flushed value) followed by `STATE counter-1 7 b 3` after another message.
 - 2026-11-30: `ActorMessagingTest` guards against the two-actor send deadlock found in review by separating mailbox and state locks.
 - 2026-11-30 (historical): production-readiness rounds 1-4 fixed 66 findings. That run's verification was `.\mvnw.cmd test` -> 89 tests, 0 failures. The current suite count is in the latest verification entry below.
+- 2026-12-01: socket layer (design `docs/superpowers/specs/2026-12-01-socket-library-design.md`,
+  plan `docs/superpowers/plans/2026-12-01-socket-library.md`) added and adopted. `.\mvnw.cmd test`
+  → 338 tests, 0 failures, 0 errors, BUILD SUCCESS (JDK 25 local, includes `ProcessFailoverIT`).
+  `TcpTransport.java` 901 → 896 lines: `acceptLoop`, `serveAccepted`, `openInbound`, and the accept
+  counter are gone; the library owns accept, limits, and drain. `maxInboundConnections` stays a hard
+  cap because the transport configures `maxConnectionsRetryCount(0)`.
+- 2026-12-01: socket-layer tests green per task: `SocketServerConfigTest` 2, `SocketServerAcceptTest`
+  2, `ReadTimeoutTest`+`HandlerFailureTest` 2, `ConnectionLimitTest` 1, `DrainTest` 3 +
+  `QuiescentStopTest` 1, `SuspendResumeTest` 1, `ExternalCloseTest` 1, `PackageBoundaryTest` 1.
 
 ## Risks and Mitigations
 
@@ -116,4 +125,7 @@ Build the v0 runtime described by `docs/specs/SPEC-openmesh-vm.md`: off-heap act
 - Quorum-based ownership to eliminate split brain.
 - Replica placement that rebalances as nodes join.
 - Wire-format version negotiation.
+- Telemetry as its own package (`org.openmesh.vm.telemetry`), planned 2026-12-01. Layers below it
+  (socket/transport, runtime) emit events and do no inline logging; the package is the consumer.
+  Recorded now so the socket layer is designed with emission points, not with a logging dependency.
 

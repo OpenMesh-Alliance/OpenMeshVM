@@ -1,6 +1,6 @@
 # Design: Socket server library for OpenMeshVM
 
-Status: draft (pending approval)
+Status: approved (2026-12-01)
 Related: [`docs/specs/SPEC-openmesh-vm.md`](../../specs/SPEC-openmesh-vm.md),
 [`docs/intent/openmesh-vm.md`](../../intent/openmesh-vm.md),
 [`tasks/plan.md`](../../../tasks/plan.md), `CHARTER.md` §4

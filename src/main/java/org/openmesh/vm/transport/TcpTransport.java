@@ -20,6 +20,10 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
+import org.openmesh.vm.socket.Connection;
+import org.openmesh.vm.socket.ServerEvents;
+import org.openmesh.vm.socket.SocketServer;
+import org.openmesh.vm.socket.SocketServerConfig;
 import org.openmesh.vm.transport.Transport.Envelope;
 
 /**
@@ -53,7 +57,6 @@ public final class TcpTransport implements Transport {
 
     private final String selfId;
     private final int requestedPort;
-    private final AtomicInteger openInbound = new AtomicInteger();
     private volatile int maxInboundConnections = 1_024;
     private final Map<String, InetSocketAddress> peers = new ConcurrentHashMap<>();
     private final Map<String, Session> sessions = new ConcurrentHashMap<>();
@@ -69,7 +72,7 @@ public final class TcpTransport implements Transport {
     private final java.util.concurrent.atomic.AtomicLong lastHeartbeatFailureLogNanos =
             new java.util.concurrent.atomic.AtomicLong();
 
-    private volatile ServerSocket server;
+    private volatile SocketServer socketServer;
     private volatile Consumer<Envelope> messageHandler = envelope -> {
     };
     private volatile Consumer<String> disconnectHandler = nodeId -> {
@@ -160,19 +163,65 @@ public final class TcpTransport implements Transport {
             throw new IllegalStateException("transport already started");
         }
         try {
-            server = new ServerSocket();
-            server.setReuseAddress(true);
-            server.bind(new InetSocketAddress(requestedPort));
-        } catch (IOException e) {
+            socketServer = SocketServer.start(SocketServerConfig.builder()
+                    .port(requestedPort)
+                    .maxConnections(maxInboundConnections)
+                    .maxConnectionsRetryCount(0)
+                    .readTimeout(java.time.Duration.ofMillis(HANDSHAKE_TIMEOUT_MS))
+                    .events(inboundEvents())
+                    .build(), this::acceptInbound);
+        } catch (RuntimeException e) {
             running.set(false);
             throw new IllegalStateException("cannot bind port " + requestedPort, e);
         }
         Thread.ofVirtual()
-                .name("openmesh-tcp-" + selfId + "-accept")
-                .start(this::acceptLoop);
-        Thread.ofVirtual()
                 .name("openmesh-tcp-" + selfId + "-write-watchdog")
                 .start(this::writeWatchdog);
+    }
+
+    /**
+     * One accepted inbound socket: the library owns the accept side, this transport owns the
+     * protocol. After the handshake the library's connection thread runs the reader loop, so the
+     * connection lives exactly as long as the session and a quiescent stop joins it.
+     */
+    private void acceptInbound(Connection connection) {
+        boolean handedOff = false;
+        try {
+            Handshake handshake = handshake(connection.socket(), null, null);
+            if (handshake.owner()) {
+                handedOff = true;
+                readLoop(handshake.peerId(), handshake.session());
+            }
+        } catch (IOException | RuntimeException e) {
+            if (running.get()) {
+                LOG.log(System.Logger.Level.WARNING,
+                        "[" + selfId + "] inbound handshake rejected: " + e.getMessage());
+            }
+        } finally {
+            if (!handedOff) {
+                connection.close();
+            }
+        }
+    }
+
+    /** Bridge the socket layer's events to this transport's existing log lines. */
+    private ServerEvents inboundEvents() {
+        return new ServerEvents() {
+            @Override
+            public void acceptFailed(IOException cause) {
+                if (running.get()) {
+                    LOG.log(System.Logger.Level.WARNING,
+                            "[" + selfId + "] accept failed: " + cause.getMessage());
+                }
+            }
+
+            @Override
+            public void rejectedOverLimit(InetSocketAddress remote, long waitedMillis) {
+                LOG.log(System.Logger.Level.WARNING,
+                        "[" + selfId + "] rejecting inbound connection: limit "
+                                + maxInboundConnections + " reached");
+            }
+        };
     }
 
     /**
@@ -207,11 +256,11 @@ public final class TcpTransport implements Transport {
 
     @Override
     public int port() {
-        ServerSocket current = server;
+        SocketServer current = socketServer;
         if (current == null) {
             throw new IllegalStateException("transport is not started");
         }
-        return current.getLocalPort();
+        return current.port();
     }
 
     @Override
@@ -274,13 +323,9 @@ public final class TcpTransport implements Transport {
         if (!running.compareAndSet(true, false)) {
             return;
         }
-        ServerSocket current = server;
+        SocketServer current = socketServer;
         if (current != null) {
-            try {
-                current.close();
-            } catch (IOException ignored) {
-                // closing anyway
-            }
+            current.stop(java.time.Duration.ofMillis(250));
         }
         for (OutboundQueue queue : outbound.values()) {
             queue.stop();
@@ -290,52 +335,6 @@ public final class TcpTransport implements Transport {
             closeSession(entry.getKey(), entry.getValue());
         }
         sessions.clear();
-    }
-
-    private void acceptLoop() {
-        while (running.get()) {
-            try {
-                Socket socket = server.accept();
-                if (openInbound.incrementAndGet() > maxInboundConnections) {
-                    openInbound.decrementAndGet();
-                    LOG.log(System.Logger.Level.WARNING,
-                            "[" + selfId + "] rejecting inbound connection: limit "
-                                    + maxInboundConnections + " reached");
-                    closeQuietly(socket);
-                    continue;
-                }
-                Thread.ofVirtual()
-                        .name("openmesh-tcp-" + selfId + "-in")
-                        .start(() -> serveAccepted(socket));
-            } catch (IOException e) {
-                if (running.get()) {
-                    LOG.log(System.Logger.Level.WARNING,
-                            "[" + selfId + "] accept failed: " + e.getMessage());
-                }
-            }
-        }
-    }
-
-    private void serveAccepted(Socket socket) {
-        boolean handedOff = false;
-        try {
-            Handshake handshake = handshake(socket, null, null);
-            if (handshake.owner()) {
-                handshake.session().countsAgainstInbound = true;
-                startReader(handshake.peerId(), handshake.session());
-                handedOff = true;
-            }
-        } catch (IOException | RuntimeException e) {
-            closeQuietly(socket);
-            if (running.get()) {
-                LOG.log(System.Logger.Level.WARNING,
-                        "[" + selfId + "] inbound handshake rejected: " + e.getMessage());
-            }
-        } finally {
-            if (!handedOff) {
-                openInbound.decrementAndGet();
-            }
-        }
     }
 
     private Session ensureSession(String nodeId) {
@@ -502,9 +501,6 @@ public final class TcpTransport implements Transport {
         } finally {
             boolean removed = sessions.remove(peerId, session);
             session.close();
-            if (session.countsAgainstInbound) {
-                openInbound.decrementAndGet();
-            }
             if (removed && running.get()) {
                 disconnectHandler.accept(peerId);
             }
@@ -853,7 +849,6 @@ public final class TcpTransport implements Transport {
         private final DataInputStream in;
         private final DataOutputStream out;
         private volatile String initiator = "";
-        private volatile boolean countsAgainstInbound;
         private volatile boolean writing;
         private volatile long writeProgressNanos;
 

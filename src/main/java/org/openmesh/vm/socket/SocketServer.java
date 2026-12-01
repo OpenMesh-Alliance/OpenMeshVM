@@ -26,7 +26,7 @@ public final class SocketServer implements AutoCloseable {
     private final Set<Thread> connectionThreads = ConcurrentHashMap.newKeySet();
     private final AtomicReference<ServerStatus> status = new AtomicReference<>(ServerStatus.NEW);
 
-    private final ServerSocket listener;
+    private volatile ServerSocket listener;
     private final List<Acceptor> acceptors = new ArrayList<>();
     private final List<Thread> acceptorThreads = new ArrayList<>();
     private final Object stopLock = new Object();
@@ -60,6 +60,8 @@ public final class SocketServer implements AutoCloseable {
     }
 
     private void startAcceptors() {
+        acceptors.clear();
+        acceptorThreads.clear();
         for (int i = 0; i < config.acceptors(); i++) {
             Acceptor acceptor = new Acceptor(this, transport, listener,
                     config.acceptBackoff().toMillis());
@@ -192,6 +194,54 @@ public final class SocketServer implements AutoCloseable {
             connection.socket().setSoTimeout((int) Math.min(Integer.MAX_VALUE, millis));
         } catch (IOException ignored) {
             // a socket that cannot take a timeout is closed by its handler
+        }
+    }
+
+    // --- lifecycle ---------------------------------------------------------
+
+    /**
+     * Stops accepting new connections; existing connections keep running and are not drained.
+     *
+     * @throws IllegalStateException when the server is not running
+     */
+    public void suspend() {
+        synchronized (stopLock) {
+            ServerStatus current = status.get();
+            if (current != ServerStatus.RUNNING) {
+                throw new IllegalStateException("cannot suspend a server that is " + current);
+            }
+            status.set(ServerStatus.SUSPENDED);
+            for (Acceptor acceptor : acceptors) {
+                acceptor.stop();
+            }
+            transport.close(listener);
+            for (Thread thread : acceptorThreads) {
+                joinQuietly(thread, 200);
+            }
+            config.events().suspended();
+        }
+    }
+
+    /**
+     * Accepts connections again, rebinding the configured address. With a fixed port this is the
+     * same port; with port 0 it may be a new one, reported by {@link #port()}.
+     *
+     * @throws IllegalStateException when the server is not suspended
+     */
+    public void resume() {
+        synchronized (stopLock) {
+            ServerStatus current = status.get();
+            if (current != ServerStatus.SUSPENDED) {
+                throw new IllegalStateException("cannot resume a server that is " + current);
+            }
+            try {
+                listener = transport.listen(config);
+            } catch (IOException e) {
+                throw new SocketServerException("cannot rebind " + config.host() + ":" + config.port(), e);
+            }
+            startAcceptors();
+            status.set(ServerStatus.RUNNING);
+            config.events().resumed();
         }
     }
 

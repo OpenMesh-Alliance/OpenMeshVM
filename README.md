@@ -120,6 +120,29 @@ public final class BadCounter implements Actor {
 }
 ```
 
+## Socket layer
+
+`org.openmesh.vm.socket` is a stand-alone acceptor-pool server: the listener, admission limits,
+timeouts, drain, and events are the library's, the protocol is yours. It has no dependencies and
+does not log.
+
+```java
+try (SocketServer server = SocketServer.start(
+        SocketServerConfig.builder().port(9100).readTimeout(Duration.ofSeconds(30)).build(),
+        connection -> {
+            // Runs on this connection's thread; return to close it.
+            connection.out().write(connection.in().read());
+            connection.out().flush();
+        })) {
+    System.out.println("listening on " + server.port());
+}
+```
+
+`stop(grace)` drains and joins the handler threads before it returns; a retained `Connection` can be
+closed from any thread. Close reasons come from what escapes the handler
+(`EOFException` → `PEER_CLOSED`, `SocketTimeoutException` → `TIMEOUT`), and every event is
+reported through `ServerEvents` instead of a logger.
+
 ## How it works
 
 ```
