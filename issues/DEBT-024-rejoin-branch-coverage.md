@@ -3,7 +3,7 @@ id: DEBT-024
 title: "Exercise the dead/left re-admission branches in regression tests"
 category: debt
 severity: high
-status: open
+status: fixed
 labels: [tests, membership, rejoin, regression]
 files:
   - "src/main/java/org/openmesh/vm/runtime/OpenMeshNode.java:970"
@@ -50,4 +50,9 @@ The tests assert `!isAlive` in states that never exercised the branches.
 
 ## Fix
 
-<!-- Filled in the same commit as the fix. -->
+Added `RejoinTest`: one test establishes a real dead peer (`deadPeers()==1`) and verifies
+re-admission plus directory bootstrap; the other sends `LEAVE` before the first heartbeat and
+then a newer-incarnation heartbeat, exercising the tombstone branch. Both branches already behaved
+correctly after BUG-038; the gap was coverage.
+
+Verification: `.\mvnw.cmd test` → 126 tests, 0 failures.
