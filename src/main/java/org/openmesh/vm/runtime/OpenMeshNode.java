@@ -299,7 +299,13 @@ public final class OpenMeshNode implements AutoCloseable {
         return flush(actor, callTimeout);
     }
 
-    /** Forces replication and returns the acknowledged version. */
+    /**
+     * Forces replication and returns the acknowledged version.
+     *
+     * <p>The immediate waiter expires with {@code timeout}. A remote flush carries no deadline;
+     * the owner applies its configured call timeout, while the caller's {@code timeout} bounds
+     * its own wait.</p>
+     */
     public long flush(ActorId actor, Duration timeout) {
         ensureStarted();
         Placement placement = directory.get(actor).orElseThrow(
@@ -589,7 +595,7 @@ public final class OpenMeshNode implements AutoCloseable {
         flushWaiterHook.run();
         FlushWaiter waiter = new FlushWaiter(version, null, 0, future, System.nanoTime(),
                 reservation.snapshotId());
-        if (!addFlushWaiter(actor, waiter)) {
+        if (!addFlushWaiter(actor, waiter, timeout)) {
             throw new IllegalStateException("too many pending flushes");
         }
         if (reservation.send()) {
@@ -1514,7 +1520,7 @@ public final class OpenMeshNode implements AutoCloseable {
                 cell.reserveFlushSnapshot(version, cell.mailboxVersion());
         FlushWaiter waiter = new FlushWaiter(version, from, flush.requestId(),
                 new CompletableFuture<>(), System.nanoTime(), reservation.snapshotId());
-        if (!addFlushWaiter(flush.actor(), waiter)) {
+        if (!addFlushWaiter(flush.actor(), waiter, callTimeout)) {
             send(from, new WireMessage.FlushReply(flush.requestId(), false, 0,
                     "too many pending flushes"));
             return;
@@ -1857,7 +1863,7 @@ public final class OpenMeshNode implements AutoCloseable {
     }
 
     /** Returns false when the node-wide flush-waiter cap is reached. */
-    private boolean addFlushWaiter(ActorId actor, FlushWaiter waiter) {
+    private boolean addFlushWaiter(ActorId actor, FlushWaiter waiter, Duration timeout) {
         if (flushWaiterCount.incrementAndGet() > maxFlushWaiters) {
             flushWaiterCount.decrementAndGet();
             return false;
@@ -1885,7 +1891,7 @@ public final class OpenMeshNode implements AutoCloseable {
                             new TimeoutException("replication timed out for " + actor));
                 }
             }
-        }, callTimeout.toMillis(), TimeUnit.MILLISECONDS);
+        }, timeout.toMillis(), TimeUnit.MILLISECONDS);
         return true;
     }
 
