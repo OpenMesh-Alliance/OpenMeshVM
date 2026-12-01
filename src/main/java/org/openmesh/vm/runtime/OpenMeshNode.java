@@ -43,6 +43,12 @@ public final class OpenMeshNode implements AutoCloseable {
     private static final System.Logger LOG = System.getLogger(OpenMeshNode.class.getName());
     private static final int MAX_ACTOR_TYPE_LENGTH = 128;
     private static final long MAX_EPOCH = Long.MAX_VALUE - 1_000_000L;
+    /**
+     * Largest epoch jump accepted for an already known actor. Moves and promotions advance by
+     * one; a peer that missed placements while partitioned may legitimately arrive with a
+     * larger epoch, but an arbitrary jump would let one placement outrank every later move.
+     */
+    private static final long MAX_EPOCH_STEP = 1_000_000L;
 
     private final String selfId;
     private final int requestedPort;
@@ -1061,6 +1067,13 @@ public final class OpenMeshNode implements AutoCloseable {
                             + ": directory limit reached");
             return;
         }
+        if (!epochWithinStep(placement.actor(), placement.epoch())) {
+            LOG.log(System.Logger.Level.WARNING,
+                    "[" + selfId + "] rejecting placement for " + placement.actor()
+                            + ": epoch " + placement.epoch() + " jumps too far from "
+                            + directory.get(placement.actor()).map(Placement::epoch).orElse(0L));
+            return;
+        }
         directory.apply(placement);
         Placement effective = directory.get(placement.actor()).orElse(null);
         if (effective == null) {
@@ -1150,6 +1163,13 @@ public final class OpenMeshNode implements AutoCloseable {
         }
         Placement candidate = new Placement(sync.actor(), sync.ownerNode(), sync.epoch(),
                 sync.durable(), sync.type());
+        if (!epochWithinStep(sync.actor(), sync.epoch())) {
+            LOG.log(System.Logger.Level.WARNING,
+                    "[" + selfId + "] rejecting replica sync for " + sync.actor()
+                            + ": epoch " + sync.epoch() + " jumps too far from "
+                            + directory.get(sync.actor()).map(Placement::epoch).orElse(0L));
+            return;
+        }
         directory.apply(candidate);
         Placement effective = directory.get(sync.actor()).orElse(null);
         boolean ours = effective != null
@@ -1713,6 +1733,13 @@ public final class OpenMeshNode implements AutoCloseable {
             replicas.remove(data.actor());
             return;
         }
+        if (data.epoch() >= MAX_EPOCH) {
+            LOG.log(System.Logger.Level.ERROR,
+                    "cannot promote " + data.actor() + ": replica epoch " + data.epoch()
+                            + " is at the safe limit");
+            replicas.remove(data.actor());
+            return;
+        }
         Supplier<Actor> factory = actorTypes.get(data.type());
         if (factory == null) {
             LOG.log(System.Logger.Level.ERROR,
@@ -1948,6 +1975,15 @@ public final class OpenMeshNode implements AutoCloseable {
 
     private static boolean validEpoch(long epoch) {
         return epoch > 0 && epoch <= MAX_EPOCH;
+    }
+
+    /** True when an epoch is not an arbitrary jump above what this node already knows. */
+    private boolean epochWithinStep(ActorId actor, long epoch) {
+        Placement existing = directory.get(actor).orElse(null);
+        if (existing == null) {
+            return true;
+        }
+        return epoch <= existing.epoch() || epoch - existing.epoch() <= MAX_EPOCH_STEP;
     }
 
     private static Placement toPlacement(WireMessage.Placement placement) {

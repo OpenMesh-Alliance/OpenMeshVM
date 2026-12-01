@@ -55,3 +55,16 @@ One forged placement strands routing until restart.
 Placement, state-sync, and transfer epochs must be positive and no higher than `Long.MAX_VALUE - 1_000_000`. Moves refuse to increment at the limit, so `Long.MAX_VALUE` cannot enter the directory and later arithmetic cannot overflow silently.
 
 Test: `EpochBoundTest.aMaximumEpochPlacementCannotPoisonLaterMoves`. Verification: `.\mvnw.cmd test` (100 tests, 0 failures).
+
+## Regression (2026-12-01)
+
+The accepted maximum is still a poison value. A placement at exactly `MAX_EPOCH` is accepted and outranks a later legitimate move forever. `EpochCtrl poison` shows `a` stuck at `a@9223372036853775807` while `b` has `b@2`; queries from `a` fail.
+
+Acceptance addition: bound an epoch relative to the actor's current epoch/owner, not only by an absolute constant; regression covers `MAX_EPOCH`, `MAX_EPOCH - 1`, and a normal move.
+
+## Fix (2026-12-01)
+
+`epochWithinStep` rejects a placement or replica sync whose epoch is more than `MAX_EPOCH_STEP` (1,000,000) above the epoch already known for that actor; legitimate moves and promotions advance by one, so only an arbitrary jump is refused. Promotion refuses a replica whose epoch is already at `MAX_EPOCH`. Placements and syncs from a peer that missed many moves while partitioned still converge.
+
+Test: `EpochBoundTest.anEpochAtTheAbsoluteLimitCannotPoisonLaterMoves` pushes `MAX_EPOCH` and `MAX_EPOCH - 1`, asserts the directory keeps epoch 1, and then performs a normal move to epoch 2. Verification: `.\mvnw.cmd test` (120 tests, 0 failures).
+
