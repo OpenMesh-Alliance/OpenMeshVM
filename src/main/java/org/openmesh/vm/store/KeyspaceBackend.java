@@ -1,5 +1,6 @@
 package org.openmesh.vm.store;
 
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -11,6 +12,7 @@ import java.util.Objects;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.LongSupplier;
+import org.openmesh.vm.transport.WireMessage;
 
 /**
  * Single-node {@link StoreBackend} over a {@link Keyspace} and a {@link StoreAllocator}.
@@ -23,16 +25,24 @@ import java.util.function.LongSupplier;
  * tombstone (a {@code deleted} flag orthogonal to the type); and expiry is the entry's deadline
  * register.</p>
  *
- * <p>This backend holds at most one replica, so {@link #awaitReplication} returns immediately for
- * one replica and fails for more. The entry's version vector stays empty until the cluster tasks
- * add per-origin sequencing.</p>
+ * <p>Writes are <strong>origin-stamped</strong>: every mutating op records its
+ * {@code originKey = nodeId + ":" + storeEpoch} and a monotonic sequence in the entry's
+ * {@link VersionVector}, and {@code COUNTER}/{@code SET} dots carry that origin, never the
+ * applier's local id, so a retry routed to a different replica cannot add a second dot. The
+ * single-node public methods stamp with this backend's own origin and a local sequence; the
+ * cluster {@code Store} calls {@link #apply(byte[], WireMessage.StoreOpId, int, byte[])} with the
+ * accepting node's origin and sequence, deduplicating through the version vector and a bounded
+ * {@link DeltaLog}.</p>
  */
 final class KeyspaceBackend implements StoreBackend {
 
     private static final int STRIPE_COUNT = 256;
     private static final int MAX_DESCRIBED_BYTES = 32;
+    private static final byte[] EMPTY = new byte[0];
 
     private final String nodeId;
+    private final long storeEpoch;
+    private final String originKey;
     private final StoreOptions options;
     private final StoreAllocator allocator;
     private final Keyspace keyspace;
@@ -40,16 +50,23 @@ final class KeyspaceBackend implements StoreBackend {
     private final LongSupplier now;
     private final Object clockLock = new Object();
     private final AtomicLong dotSeq = new AtomicLong();
+    private final DeltaLog deltaLog = new DeltaLog();
 
     /** The last stamp handed out, guarded by {@link #clockLock}. */
     private Hlc lastHlc;
 
     KeyspaceBackend(String nodeId, StoreOptions options) {
-        this(nodeId, options, System::currentTimeMillis);
+        this(nodeId, 0L, options, System::currentTimeMillis);
     }
 
     KeyspaceBackend(String nodeId, StoreOptions options, LongSupplier now) {
+        this(nodeId, 0L, options, now);
+    }
+
+    KeyspaceBackend(String nodeId, long storeEpoch, StoreOptions options, LongSupplier now) {
         this.nodeId = requireNodeId(nodeId);
+        this.storeEpoch = storeEpoch;
+        this.originKey = DeltaLog.originKey(nodeId, storeEpoch);
         this.options = Objects.requireNonNull(options, "options");
         this.allocator = new StoreAllocator(options.memoryBytes());
         this.keyspace = new Keyspace(allocator, options.maxKeys(), options.shardCount());
@@ -97,38 +114,17 @@ final class KeyspaceBackend implements StoreBackend {
     public void put(byte[] key, byte[] value, Duration ttl) {
         Objects.requireNonNull(key, "key");
         Objects.requireNonNull(value, "value");
-        ReentrantLock lock = lockFor(key);
-        lock.lock();
-        try {
-            StoreEntry entry = resolveCreate(key, CrdtType.BYTES);
-            LwwRegister.Value current = readRegister(entry);
-            LwwRegister.Value next = new LwwRegister.Value(value, tick(), false);
-            if (current != null) {
-                next = LwwRegister.merge(current, next);
-            }
-            writeState(entry, LwwRegister.encode(next));
-            applyDeadline(entry, ttl);
-        } finally {
-            lock.unlock();
+        applyLocal(key, StoreOpcode.PUT, value);
+        if (ttl != null) {
+            applyLocal(key, StoreOpcode.EXPIRE, encodeLong(deadlineMillis(ttl)));
         }
     }
 
     @Override
     public long incr(byte[] key, long delta) {
         Objects.requireNonNull(key, "key");
-        ReentrantLock lock = lockFor(key);
-        lock.lock();
-        try {
-            StoreEntry entry = resolveCreate(key, CrdtType.COUNTER);
-            PnCounter counter = entry.state() == null
-                    ? PnCounter.empty()
-                    : PnCounter.decode(entry.state().toByteArray());
-            PnCounter next = counter.add(nodeId, delta);
-            writeState(entry, next.encode());
-            return next.value();
-        } finally {
-            lock.unlock();
-        }
+        StoreEntry entry = applyLocal(key, StoreOpcode.INCR, encodeLong(delta));
+        return PnCounter.decode(entry.state().toByteArray()).value();
     }
 
     @Override
@@ -154,59 +150,21 @@ final class KeyspaceBackend implements StoreBackend {
     @Override
     public void delete(byte[] key) {
         Objects.requireNonNull(key, "key");
-        ReentrantLock lock = lockFor(key);
-        lock.lock();
-        try {
-            StoreEntry entry = keyspace.get(key);
-            if (entry == null) {
-                // Tombstone an absent key so a concurrent older write cannot resurrect it.
-                createEntry(key, CrdtType.BYTES).markDeleted(tick());
-                return;
-            }
-            // Key-level tombstone for any type; the deadline, if any, is preserved.
-            entry.markDeleted(tick());
-        } finally {
-            lock.unlock();
-        }
+        applyLocal(key, StoreOpcode.DELETE, EMPTY);
     }
 
     @Override
     public void add(byte[] key, byte[] member) {
         Objects.requireNonNull(key, "key");
         Objects.requireNonNull(member, "member");
-        ReentrantLock lock = lockFor(key);
-        lock.lock();
-        try {
-            StoreEntry entry = resolveCreate(key, CrdtType.SET);
-            OrSet set = entry.state() == null
-                    ? OrSet.empty()
-                    : OrSet.decode(entry.state().toByteArray());
-            writeState(entry, set.add(member, nodeId, dotSeq.incrementAndGet()).encode());
-        } finally {
-            lock.unlock();
-        }
+        applyLocal(key, StoreOpcode.SET_ADD, member);
     }
 
     @Override
     public void removeMember(byte[] key, byte[] member) {
         Objects.requireNonNull(key, "key");
         Objects.requireNonNull(member, "member");
-        ReentrantLock lock = lockFor(key);
-        lock.lock();
-        try {
-            StoreEntry entry = keyspace.get(key);
-            if (entry == null || entry.deleted()) {
-                return;
-            }
-            requireType(entry, CrdtType.SET);
-            if (entry.state() == null) {
-                return;
-            }
-            OrSet set = OrSet.decode(entry.state().toByteArray());
-            writeState(entry, set.remove(member).encode());
-        } finally {
-            lock.unlock();
-        }
+        applyLocal(key, StoreOpcode.SET_REMOVE, member);
     }
 
     @Override
@@ -230,31 +188,13 @@ final class KeyspaceBackend implements StoreBackend {
     public void expire(byte[] key, Duration ttl) {
         Objects.requireNonNull(key, "key");
         Objects.requireNonNull(ttl, "ttl");
-        ReentrantLock lock = lockFor(key);
-        lock.lock();
-        try {
-            StoreEntry entry = keyspace.get(key);
-            if (entry != null) {
-                entry.deadline(deadlineMillis(ttl), tick());
-            }
-        } finally {
-            lock.unlock();
-        }
+        applyLocal(key, StoreOpcode.EXPIRE, encodeLong(deadlineMillis(ttl)));
     }
 
     @Override
     public void persist(byte[] key) {
         Objects.requireNonNull(key, "key");
-        ReentrantLock lock = lockFor(key);
-        lock.lock();
-        try {
-            StoreEntry entry = keyspace.get(key);
-            if (entry != null) {
-                entry.deadline(StoreEntry.NO_DEADLINE, null);
-            }
-        } finally {
-            lock.unlock();
-        }
+        applyLocal(key, StoreOpcode.PERSIST, EMPTY);
     }
 
     @Override
@@ -308,13 +248,307 @@ final class KeyspaceBackend implements StoreBackend {
                 0,
                 0,
                 0,
-                0);
+                0,
+                1);
+    }
+
+    /**
+     * Applies a raw opcode stamped with {@code opId}'s origin and sequence, deduplicating a
+     * retried op. The entry's version vector is the authoritative sequence check; a bounded
+     * {@link DeltaLog} covers ops the vector cannot (a recreated or absent entry). Returns
+     * {@code false} when the op was already applied (a duplicate), {@code true} when applied.
+     */
+    boolean apply(byte[] key, WireMessage.StoreOpId opId, int opcode, byte[] delta) {
+        Objects.requireNonNull(key, "key");
+        Objects.requireNonNull(opId, "opId");
+        Objects.requireNonNull(delta, "delta");
+        String origin = DeltaLog.originKey(opId);
+        long seq = opId.seq();
+        ReentrantLock lock = lockFor(key);
+        lock.lock();
+        try {
+            StoreEntry entry = keyspace.get(key);
+            if (entry != null && entry.versions().contains(origin, seq)) {
+                return false;
+            }
+            if (deltaLog.contains(opId)) {
+                return false;
+            }
+            StoreEntry result = applyOp(origin, seq, key, opcode, delta);
+            if (result != null) {
+                result.versions(result.versions().advance(origin, seq));
+            }
+            deltaLog.record(opId);
+            return true;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /**
+     * Applies a raw opcode, returning the entry after the apply, or {@code null} when the op is a
+     * no-op that neither created nor changed an entry (SET_REMOVE/EXPIRE/PERSIST on an absent
+     * key). Caller must hold the key lock and have already passed the dedupe check.
+     */
+    private StoreEntry applyOp(String origin, long seq, byte[] key, int opcode, byte[] delta) {
+        switch (opcode) {
+            case StoreOpcode.PUT -> {
+                StoreEntry entry = resolveCreate(key, CrdtType.BYTES);
+                LwwRegister.Value current = readRegister(entry);
+                LwwRegister.Value next = new LwwRegister.Value(delta, tick(), false);
+                if (current != null) {
+                    next = LwwRegister.merge(current, next);
+                }
+                writeState(entry, LwwRegister.encode(next));
+                entry.deadline(StoreEntry.NO_DEADLINE, null); // put clears the deadline
+                return entry;
+            }
+            case StoreOpcode.DELETE -> {
+                StoreEntry entry = keyspace.get(key);
+                if (entry == null) {
+                    // Tombstone an absent key so a concurrent older write cannot resurrect it.
+                    entry = createEntry(key, CrdtType.BYTES);
+                }
+                entry.markDeleted(tick());
+                return entry;
+            }
+            case StoreOpcode.INCR -> {
+                long deltaValue = decodeLong(delta);
+                StoreEntry entry = resolveCreate(key, CrdtType.COUNTER);
+                PnCounter counter = entry.state() == null
+                        ? PnCounter.empty()
+                        : PnCounter.decode(entry.state().toByteArray());
+                writeState(entry, counter.add(origin, deltaValue).encode());
+                return entry;
+            }
+            case StoreOpcode.SET_ADD -> {
+                StoreEntry entry = resolveCreate(key, CrdtType.SET);
+                OrSet set = entry.state() == null
+                        ? OrSet.empty()
+                        : OrSet.decode(entry.state().toByteArray());
+                writeState(entry, set.add(delta, origin, seq).encode());
+                return entry;
+            }
+            case StoreOpcode.SET_REMOVE -> {
+                StoreEntry entry = keyspace.get(key);
+                if (entry == null || entry.deleted()) {
+                    return null;
+                }
+                requireType(entry, CrdtType.SET);
+                if (entry.state() == null) {
+                    return null;
+                }
+                OrSet set = OrSet.decode(entry.state().toByteArray());
+                OrSet removed = set.remove(delta);
+                if (removed != set) {
+                    writeState(entry, removed.encode());
+                }
+                return entry;
+            }
+            case StoreOpcode.EXPIRE -> {
+                long deadline = decodeLong(delta);
+                StoreEntry entry = keyspace.get(key);
+                if (entry == null) {
+                    return null;
+                }
+                entry.deadline(deadline, tick());
+                return entry;
+            }
+            case StoreOpcode.PERSIST -> {
+                StoreEntry entry = keyspace.get(key);
+                if (entry == null) {
+                    return null;
+                }
+                entry.deadline(StoreEntry.NO_DEADLINE, null);
+                return entry;
+            }
+            default -> throw new IllegalArgumentException("unknown store opcode: " + opcode);
+        }
+    }
+
+    /** Applies a local write with this backend's own origin and a fresh monotonic sequence. */
+    private StoreEntry applyLocal(byte[] key, int opcode, byte[] delta) {
+        long seq = dotSeq.incrementAndGet();
+        ReentrantLock lock = lockFor(key);
+        lock.lock();
+        try {
+            StoreEntry result = applyOp(originKey, seq, key, opcode, delta);
+            if (result != null) {
+                result.versions(result.versions().advance(originKey, seq));
+            }
+            return result;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /**
+     * A full entry snapshot for replication, including the key-level tombstone that the wire
+     * {@code StoreState} cannot carry.
+     */
+    record EntrySnapshot(byte[] key, int type, byte[] typeHlc, byte[] state, byte[] versions,
+            long deadline, boolean deleted, byte[] tombstoneHlc) {
+    }
+
+    /** Returns the full snapshot of {@code key}, or {@code null} when the key is absent. */
+    EntrySnapshot snapshotFull(byte[] key) {
+        Objects.requireNonNull(key, "key");
+        ReentrantLock lock = lockFor(key);
+        lock.lock();
+        try {
+            StoreEntry entry = keyspace.get(key);
+            if (entry == null) {
+                return null;
+            }
+            return new EntrySnapshot(
+                    key,
+                    entry.type().id(),
+                    entry.typeHlc().encode(),
+                    entry.state() == null ? EMPTY : entry.state().toByteArray(),
+                    entry.versions().encode(),
+                    entry.deadlineMillis(),
+                    entry.deleted(),
+                    entry.tombstoneHlc() == null ? EMPTY : entry.tombstoneHlc().encode());
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /**
+     * Returns the CRDT state snapshot of {@code key} as a {@code StoreState}. An absent key
+     * snapshots to an empty {@code BYTES} state, which merges as a no-op.
+     */
+    WireMessage.StoreState snapshot(byte[] key) {
+        EntrySnapshot snap = snapshotFull(key);
+        if (snap == null) {
+            return new WireMessage.StoreState(0L, key, CrdtType.BYTES.id(),
+                    new Hlc(0, 0, nodeId).encode(), EMPTY, VersionVector.empty().encode(),
+                    StoreEntry.NO_DEADLINE);
+        }
+        return new WireMessage.StoreState(0L, key, snap.type(), snap.typeHlc(), snap.state(),
+                snap.versions(), snap.deadline());
+    }
+
+    /**
+     * Merges a {@code StoreState} into {@code key}: the type envelope resolves by the higher
+     * {@code typeHlc}, the CRDT state merges per type, the version vectors merge, and the
+     * deadline merges (later deadline wins, {@code NO_DEADLINE} treated as infinite). Idempotent.
+     */
+    void merge(WireMessage.StoreState state) {
+        Objects.requireNonNull(state, "state");
+        mergeFull(state.key(), state.type(), state.typeHlc(), state.state(), state.versions(),
+                state.deadline(), false, EMPTY);
+    }
+
+    /**
+     * Merges a full entry snapshot (state plus the key-level tombstone) into {@code key}.
+     * The tombstone follows the incoming snapshot ("remote wins"); this is correct for the
+     * single-writer in-order replication path of Task 12, and is replaced by an LWW tombstone
+     * stamp under fencing in Task 16.
+     */
+    void mergeFull(byte[] key, int typeId, byte[] typeHlcBytes, byte[] stateBytes,
+            byte[] versionsBytes, long deadline, boolean deleted, byte[] tombstoneHlcBytes) {
+        Objects.requireNonNull(key, "key");
+        CrdtType remoteType = CrdtType.of(typeId);
+        Hlc remoteTypeHlc = Hlc.decode(typeHlcBytes);
+        VersionVector remoteVersions = VersionVector.decode(versionsBytes);
+        Hlc remoteTombstoneHlc = deleted && tombstoneHlcBytes.length > 0
+                ? Hlc.decode(tombstoneHlcBytes)
+                : null;
+
+        ReentrantLock lock = lockFor(key);
+        lock.lock();
+        try {
+            StoreEntry entry = keyspace.get(key);
+            if (entry == null) {
+                entry = createEntry(key, remoteType, remoteTypeHlc);
+                if (stateBytes.length > 0) {
+                    writeState(entry, stateBytes);
+                }
+                entry.versions(remoteVersions);
+                entry.deadline(deadline, null);
+                if (deleted) {
+                    entry.markDeleted(remoteTombstoneHlc != null ? remoteTombstoneHlc : tick());
+                }
+                return;
+            }
+            if (remoteTypeHlc.compareTo(entry.typeHlc()) > 0 && remoteType != entry.type()) {
+                // The remote type envelope wins with a different type: discard the local state.
+                VersionVector mergedVersions = entry.versions().merge(remoteVersions);
+                keyspace.remove(key);
+                entry = createEntry(key, remoteType, remoteTypeHlc);
+                if (stateBytes.length > 0) {
+                    writeState(entry, stateBytes);
+                }
+                entry.versions(mergedVersions);
+                entry.deadline(deadline, null);
+                if (deleted) {
+                    entry.markDeleted(remoteTombstoneHlc != null ? remoteTombstoneHlc : tick());
+                }
+                return;
+            }
+            if (remoteType == entry.type()) {
+                mergeState(entry, remoteType, stateBytes);
+            }
+            entry.versions(entry.versions().merge(remoteVersions));
+            mergeDeadline(entry, deadline);
+            if (deleted) {
+                entry.markDeleted(remoteTombstoneHlc != null ? remoteTombstoneHlc : tick());
+            } else {
+                entry.markLive();
+            }
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    private void mergeState(StoreEntry entry, CrdtType type, byte[] stateBytes) {
+        if (stateBytes.length == 0) {
+            return;
+        }
+        switch (type) {
+            case BYTES -> {
+                LwwRegister.Value remote = LwwRegister.decode(stateBytes);
+                LwwRegister.Value local = readRegister(entry);
+                LwwRegister.Value merged = local == null ? remote : LwwRegister.merge(local, remote);
+                writeState(entry, LwwRegister.encode(merged));
+            }
+            case COUNTER -> {
+                PnCounter remote = PnCounter.decode(stateBytes);
+                PnCounter local = entry.state() == null
+                        ? PnCounter.empty()
+                        : PnCounter.decode(entry.state().toByteArray());
+                writeState(entry, local.merge(remote).encode());
+            }
+            case SET -> {
+                OrSet remote = OrSet.decode(stateBytes);
+                OrSet local = entry.state() == null
+                        ? OrSet.empty()
+                        : OrSet.decode(entry.state().toByteArray());
+                writeState(entry, local.merge(remote).encode());
+            }
+            default -> throw new UnsupportedOperationException(
+                    "collection entry merge is not supported at key level: " + type);
+        }
+    }
+
+    private void mergeDeadline(StoreEntry entry, long remoteDeadline) {
+        long local = entry.deadlineMillis();
+        long merged;
+        if (local == StoreEntry.NO_DEADLINE || remoteDeadline == StoreEntry.NO_DEADLINE) {
+            merged = StoreEntry.NO_DEADLINE;
+        } else {
+            merged = Math.max(local, remoteDeadline);
+        }
+        if (merged != local) {
+            entry.deadline(merged, merged == StoreEntry.NO_DEADLINE ? null : tick());
+        }
     }
 
     /**
      * Closes the backing {@link Keyspace}, freeing every entry's off-heap state and the allocator.
-     * Idempotent. Package-private: only the owning {@link Store} (which delegates all
-     * {@link StoreBackend} operations to this backend) closes it, as part of the node lifecycle.
+     * Idempotent. Package-private: only the owning {@link Store} (which owns this backend) closes
+     * it, as part of the node lifecycle.
      */
     void close() {
         keyspace.close();
@@ -363,7 +597,10 @@ final class KeyspaceBackend implements StoreBackend {
     }
 
     private StoreEntry createEntry(byte[] key, CrdtType type) {
-        Hlc typeHlc = tick();
+        return createEntry(key, type, tick());
+    }
+
+    private StoreEntry createEntry(byte[] key, CrdtType type, Hlc typeHlc) {
         try {
             return keyspace.getOrCreate(key, type, typeHlc);
         } catch (IllegalStateException e) {
@@ -391,14 +628,6 @@ final class KeyspaceBackend implements StoreBackend {
                 "key " + describe(key) + " has type " + actual + ", not " + expected);
     }
 
-    private void applyDeadline(StoreEntry entry, Duration ttl) {
-        if (ttl == null) {
-            entry.deadline(StoreEntry.NO_DEADLINE, null);
-        } else {
-            entry.deadline(deadlineMillis(ttl), tick());
-        }
-    }
-
     private long deadlineMillis(Duration ttl) {
         long nowMillis = now.getAsLong();
         long delta = ttl.toMillis();
@@ -410,6 +639,17 @@ final class KeyspaceBackend implements StoreBackend {
             return Long.MIN_VALUE; // underflow: already expired
         }
         return deadline;
+    }
+
+    private static byte[] encodeLong(long value) {
+        return ByteBuffer.allocate(Long.BYTES).putLong(value).array();
+    }
+
+    private static long decodeLong(byte[] bytes) {
+        if (bytes.length != Long.BYTES) {
+            throw new IllegalArgumentException("expected 8-byte long delta, got " + bytes.length);
+        }
+        return ByteBuffer.wrap(bytes).getLong();
     }
 
     private static LwwRegister.Value readRegister(StoreEntry entry) {
