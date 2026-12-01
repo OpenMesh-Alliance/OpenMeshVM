@@ -2,7 +2,6 @@ package org.openmesh.vm.runtime;
 
 import java.util.ArrayDeque;
 import java.util.Objects;
-import java.util.concurrent.Executor;
 
 /**
  * Runs submitted tasks one after another on a delegate executor.
@@ -10,18 +9,14 @@ import java.util.concurrent.Executor;
  * <p>Used per peer so that a handler waiting on an actor lock does not block the transport
  * reader (and therefore heartbeats), while preserving wire order for that peer.</p>
  */
-final class SerialExecutor implements Executor {
+final class SerialExecutor {
 
-    private final Executor delegate;
+    private final java.util.concurrent.Executor delegate;
     private final int maxTasks;
     private final ArrayDeque<Runnable> tasks = new ArrayDeque<>();
     private boolean running;
 
-    SerialExecutor(Executor delegate) {
-        this(delegate, 10_000);
-    }
-
-    SerialExecutor(Executor delegate, int maxTasks) {
+    SerialExecutor(java.util.concurrent.Executor delegate, int maxTasks) {
         this.delegate = Objects.requireNonNull(delegate, "delegate");
         this.maxTasks = maxTasks;
     }
@@ -41,13 +36,6 @@ final class SerialExecutor implements Executor {
         }
         delegate.execute(this::drain);
         return true;
-    }
-
-    @Override
-    public void execute(Runnable task) {
-        if (!submit(task)) {
-            throw new IllegalStateException("inbound queue is full");
-        }
     }
 
     private void drain() {

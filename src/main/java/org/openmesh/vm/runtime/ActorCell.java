@@ -402,10 +402,6 @@ final class ActorCell {
     }
 
     /** Freezes the actor and atomically takes its state plus every message still queued. */
-    Snapshot freezeAndDrain() {
-        return freezeAndDrain(java.time.Duration.ofSeconds(30));
-    }
-
     Snapshot freezeAndDrain(java.time.Duration timeout) {
         freeze(timeout);
         long snapshotVersion;
@@ -562,10 +558,6 @@ final class ActorCell {
             viewState = state.toByteArray();
         }
         return new StateView(viewVersion, viewState, mailboxDepth);
-    }
-
-    ActorState state() {
-        return state;
     }
 
     void restoreState(byte[] bytes) {
