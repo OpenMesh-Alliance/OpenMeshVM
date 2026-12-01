@@ -1354,9 +1354,6 @@ public final class OpenMeshNode implements AutoCloseable {
         }
         cell.markAcked(ack.version());
         cell.ackFullSnapshot(ack.snapshotId());
-        if (ack.version() >= cell.version()) {
-            cell.clearDirty();
-        }
         if (ack.snapshotId() != 0
                 && ack.snapshotId() == cell.lastMailboxSnapshotId()
                 && ack.version() >= cell.lastMailboxSnapshotVersion()) {

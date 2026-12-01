@@ -71,7 +71,6 @@ final class ActorCell {
     private volatile long version;
     private volatile long lastAckedVersion;
     private volatile String replicaNode;
-    private volatile boolean dirty;
     private volatile int mailboxDepth;
     private volatile long mailboxBytes;
     private volatile long lastSentStateVersion;
@@ -183,11 +182,12 @@ final class ActorCell {
     }
 
     boolean isDirty() {
-        return dirty;
-    }
-
-    void clearDirty() {
-        dirty = false;
+        // Dirty means "a processed version has not been acknowledged". Deriving it from the
+        // two counters removes the read-then-clear race: an ack for an older version can never
+        // hide a newer one. Read the acknowledgement first so a version that advances in
+        // between is still seen as dirty.
+        long acked = lastAckedVersion;
+        return version > acked;
     }
 
     int mailboxDepth() {
@@ -366,7 +366,6 @@ final class ActorCell {
                                             + " from " + message.sender(), e);
                         }
                         version++;
-                        dirty = true;
                     }
                 } finally {
                     synchronized (mailboxLock) {
