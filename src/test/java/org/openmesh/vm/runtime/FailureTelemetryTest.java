@@ -3,42 +3,24 @@ package org.openmesh.vm.runtime;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-import java.util.List;
-import java.util.concurrent.CopyOnWriteArrayList;
-import java.util.logging.Handler;
 import java.util.logging.Level;
 import java.util.logging.LogRecord;
 import java.util.logging.Logger;
 import org.junit.jupiter.api.Test;
+import org.openmesh.vm.TestLogs;
 import org.openmesh.vm.TestSupport;
 import org.openmesh.vm.api.Actor;
 import org.openmesh.vm.api.ActorId;
 
 class FailureTelemetryTest {
 
-    private static final class CapturingHandler extends Handler {
-        private final List<LogRecord> records = new CopyOnWriteArrayList<>();
-
-        @Override
-        public void publish(LogRecord record) {
-            records.add(record);
-        }
-
-        @Override
-        public void flush() {
-        }
-
-        @Override
-        public void close() {
-        }
-    }
 
     @Test
     void actorFailuresKeepTheThrowableAndDropsAreWarnings() throws Exception {
         Logger actorLogger = Logger.getLogger(ActorCell.class.getName());
         Logger nodeLogger = Logger.getLogger(OpenMeshNode.class.getName());
-        CapturingHandler actorRecords = new CapturingHandler();
-        CapturingHandler nodeRecords = new CapturingHandler();
+        TestLogs.CapturingHandler actorRecords = new TestLogs.CapturingHandler();
+        TestLogs.CapturingHandler nodeRecords = new TestLogs.CapturingHandler();
         Level actorLevel = actorLogger.getLevel();
         Level nodeLevel = nodeLogger.getLevel();
         actorLogger.setLevel(Level.ALL);

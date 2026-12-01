@@ -5,26 +5,11 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.time.Duration;
 import org.junit.jupiter.api.Test;
+import org.openmesh.vm.TestActors;
 import org.openmesh.vm.TestSupport;
-import org.openmesh.vm.api.Actor;
-import org.openmesh.vm.api.ActorContext;
 import org.openmesh.vm.api.ActorId;
-import org.openmesh.vm.api.Message;
 
 class TimerIsolationTest {
-
-    static final class SlowActor implements Actor {
-        @Override
-        public void onMessage(ActorContext context, Message message) {
-            try {
-                Thread.sleep(3_000);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                return;
-            }
-            context.state().writeLong(0, context.state().readLong(0) + 1);
-        }
-    }
 
     @Test
     void aSlowActorDoesNotStarveHeartbeats() throws Exception {
@@ -32,7 +17,7 @@ class TimerIsolationTest {
         int portB = TestSupport.freePort();
         try (OpenMeshNode a = TestSupport.counterNode("a", portA)
                 .peer("b", "127.0.0.1", portB)
-                .actorType("slow", SlowActor::new)
+                .actorType("slow", () -> new TestActors.Slow(3_000))
                 .build();
              OpenMeshNode b = TestSupport.counterNode("b", portB)
                      .peer("a", "127.0.0.1", portA)
