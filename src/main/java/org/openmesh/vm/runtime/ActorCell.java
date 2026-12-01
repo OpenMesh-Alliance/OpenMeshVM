@@ -84,6 +84,7 @@ final class ActorCell {
     private boolean closed;
     private final AtomicBoolean syncScheduled = new AtomicBoolean();
     private final AtomicLong syncIds = new AtomicLong();
+    private final Object ackLock = new Object();
 
     ActorCell(ActorId id, String type, String ownerNode, long epoch, boolean durable,
               Actor behavior, ActorState state, ActorContext context, int maxMailboxSize,
@@ -140,7 +141,7 @@ final class ActorCell {
     }
 
     void markAcked(long value) {
-        synchronized (stateLock) {
+        synchronized (ackLock) {
             lastAckedVersion = Math.max(lastAckedVersion, value);
             replicaSynced = true;
         }
