@@ -73,6 +73,18 @@ class StoreMembershipTest {
     }
 
     @Test
+    void deadThenNewEpochIsRestartNotFence() {
+        StoreMembership membership = new StoreMembership("a", PEERS, 1024, 3);
+        membership.onHello("b", 7L, 3, 1024);
+        membership.onTimeout("b");
+        membership.onHello("b", 8L, 3, 1024);
+
+        assertTrue(membership.takeRestarted().contains("b"));
+        assertTrue(membership.takeFenced().isEmpty());
+        assertFalse(membership.fenced("b"));
+    }
+
+    @Test
     void aShortReconnectIsNeitherFencedNorRestarted() {
         StoreMembership membership = new StoreMembership("a", PEERS, 1024, 3);
         membership.onHello("b", 7L, 3, 1024);

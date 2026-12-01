@@ -23,6 +23,14 @@ import java.util.concurrent.ThreadLocalRandom;
  * disconnect that was never declared dead is neither. The fenced and restarted peers are drained
  * with {@link #takeFenced()} and {@link #takeRestarted()}, so a caller processes each transition
  * exactly once.</p>
+ *
+ * <p><strong>Thread safety.</strong> The runtime feeds membership from several executors
+ * ({@code onPeerConnected}, {@code onPeerDisconnected}, {@code onHeartbeat}, {@code onLeave},
+ * {@code onMessage}), so {@link #onHello}, {@link #onTimeout}, and {@link #tick} may run on
+ * different threads. Every method that reads or mutates the membership state is
+ * {@code synchronized} on the instance; readers build an immutable snapshot under the lock and
+ * never call out while holding it. {@link #storeEpoch()} is the one exception: it reads a final
+ * field and is safe without locking.</p>
  */
 final class StoreMembership {
 
@@ -53,7 +61,7 @@ final class StoreMembership {
         this.storeEpoch = ThreadLocalRandom.current().nextLong(1, Long.MAX_VALUE);
     }
 
-    /** Returns this node's process-scoped store epoch. */
+    /** Returns this node's process-scoped store epoch. Safe without locking: it reads a final field. */
     long storeEpoch() {
         return storeEpoch;
     }
@@ -64,7 +72,7 @@ final class StoreMembership {
      * peer is enabled and classified as a restart (new epoch), a fence (was dead, same epoch), or
      * neither.
      */
-    void onHello(String peer, long peerEpoch, int peerReplicaFactor, int peerShardCount) {
+    synchronized void onHello(String peer, long peerEpoch, int peerReplicaFactor, int peerShardCount) {
         Objects.requireNonNull(peer, "peer");
         if (!configuredPeers.contains(peer)) {
             return;
@@ -78,6 +86,9 @@ final class StoreMembership {
         alive.add(peer);
         enabled.add(peer);
         if (previous == null) {
+            // First matching hello, even after a timeout: the peer never attributed data to this
+            // epoch, so there is no prior life to fence and no restart to record. Classifying it
+            // as "neither" is safe — it holds no stale state for this epoch.
             return;
         }
         if (previous != peerEpoch) {
@@ -88,7 +99,7 @@ final class StoreMembership {
     }
 
     /** Marks a configured peer as dead and removes it from the live view. */
-    void onTimeout(String peer) {
+    synchronized void onTimeout(String peer) {
         Objects.requireNonNull(peer, "peer");
         if (!configuredPeers.contains(peer)) {
             return;
@@ -101,7 +112,7 @@ final class StoreMembership {
      * Replaces the live view with {@code alivePeers} and records {@code deadPeers}. A peer that was
      * declared dead stays dead until it re-hellos, even if a later tick lists it as alive.
      */
-    void tick(Set<String> alivePeers, Set<String> deadPeers) {
+    synchronized void tick(Set<String> alivePeers, Set<String> deadPeers) {
         Objects.requireNonNull(alivePeers, "alivePeers");
         Objects.requireNonNull(deadPeers, "deadPeers");
         alive.clear();
@@ -118,7 +129,7 @@ final class StoreMembership {
     }
 
     /** Returns this node plus every enabled peer. */
-    Set<String> storeEnabledNodes() {
+    synchronized Set<String> storeEnabledNodes() {
         LinkedHashSet<String> nodes = new LinkedHashSet<>();
         nodes.add(selfId);
         nodes.addAll(enabled);
@@ -126,7 +137,7 @@ final class StoreMembership {
     }
 
     /** Returns this node plus every enabled peer that is alive and not declared dead. */
-    Set<String> liveStoreNodes() {
+    synchronized Set<String> liveStoreNodes() {
         LinkedHashSet<String> nodes = new LinkedHashSet<>();
         nodes.add(selfId);
         for (String peer : enabled) {
@@ -138,17 +149,17 @@ final class StoreMembership {
     }
 
     /** Returns whether {@code peer} is currently fenced (not yet drained). */
-    boolean fenced(String peer) {
+    synchronized boolean fenced(String peer) {
         return fenced.contains(peer);
     }
 
     /** Returns and clears the fenced peers. */
-    Set<String> takeFenced() {
+    synchronized Set<String> takeFenced() {
         return drain(fenced);
     }
 
     /** Returns and clears the restarted peers. */
-    Set<String> takeRestarted() {
+    synchronized Set<String> takeRestarted() {
         return drain(restarted);
     }
 
