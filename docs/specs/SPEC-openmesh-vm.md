@@ -144,14 +144,14 @@ There are 18 message types in v0, as listed above.
 
 ### 3.2 Threading
 
-- Transport: virtual threads for accept/read; one serial outbound writer per peer (heartbeat/`LEAVE` on a priority queue); inbound frames other than liveness/placement are serialized per peer on the actor executor so a handler waiting on an actor lock cannot block heartbeats.
+- Transport: virtual threads for accept/read; one serial outbound writer per peer (heartbeat/`LEAVE` on a priority queue); inbound frames other than liveness/placement are serialized per peer on the actor executor so a handler waiting on an actor lock cannot block heartbeats. Both nodes may connect to each other at once: the socket initiated by the lexicographically smaller node id wins, and session registration is serialized per peer so both sides keep the same socket. A writer that stays blocked for more than 5 s closes its session, so a peer that stops reading cannot starve heartbeats indefinitely.
 - Actors: a shared `ExecutorService` of virtual threads; per-actor `scheduled` flag guarantees serial execution and ordering.
 - Snapshots pair state (under `stateLock`) and mailbox (under `mailboxLock`); queries use a state-only view plus the volatile mailbox depth. `HEARTBEAT`, `LEAVE`, `PLACEMENT`, and `HELLO` bypass the per-peer inbound queue.
 - Timers: heartbeat/tell-retry and replication each have their own single-thread scheduled executor. The split is deliberate: a replication snapshot waiting on a slow actor must not starve heartbeats. Neither timer mutates actor state without the actor lock.
 
 ## 4. Tech Stack
 
-- Java 21 (LTS) language level; built with JDK 25 locally via `--release 21`.
+- Java 21 (LTS) language level; built with JDK 21 and JDK 25 via `--release 21`. CI runs both.
 - Maven 3.9+, wrapped in the repo (`mvnw.cmd` / `mvnw`).
 - Runtime dependencies: **none**.
 - Test dependencies: JUnit 5 (Jupiter), Maven Surefire.

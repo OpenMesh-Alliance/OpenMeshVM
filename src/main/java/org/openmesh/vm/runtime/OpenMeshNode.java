@@ -374,6 +374,11 @@ public final class OpenMeshNode implements AutoCloseable {
         return directory.size();
     }
 
+    /** Diagnostic view of the transport sessions; used by connection regression tests. */
+    java.util.List<TcpTransport.SessionInfo> transportSessions() {
+        return transport.sessions();
+    }
+
     boolean isReplicated(ActorId actor) {
         ActorCell cell = cells.get(actor);
         return cell != null && cell.replicaNode() != null;

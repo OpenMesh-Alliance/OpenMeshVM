@@ -11,6 +11,7 @@ import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.SocketTimeoutException;
 import java.util.Arrays;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
@@ -35,6 +36,8 @@ public final class TcpTransport implements Transport {
     private static final int CONNECT_TIMEOUT_MS = 2_000;
     private static final int MAX_OUTBOUND_FRAMES = 4_096;
     private static final int READ_TIMEOUT_MS = 30_000;
+    private static final long WRITE_TIMEOUT_NANOS = 5_000_000_000L;
+    private static final long WRITE_WATCHDOG_INTERVAL_MS = 250;
 
     private final String selfId;
     private final int requestedPort;
@@ -44,6 +47,7 @@ public final class TcpTransport implements Transport {
     private final Map<String, Session> sessions = new ConcurrentHashMap<>();
     private final java.util.Set<String> allowedIds = java.util.concurrent.ConcurrentHashMap.newKeySet();
     private final Map<String, Object> connectLocks = new ConcurrentHashMap<>();
+    private final Map<String, Object> sessionLocks = new ConcurrentHashMap<>();
     private final Map<String, OutboundQueue> outbound = new ConcurrentHashMap<>();
     private final AtomicBoolean running = new AtomicBoolean();
     private final java.util.concurrent.atomic.AtomicLong droppedFrames =
@@ -88,6 +92,22 @@ public final class TcpTransport implements Transport {
         return droppedFrames.get();
     }
 
+    /** Diagnostic view of the current sessions, one per connected peer. */
+    public List<SessionInfo> sessions() {
+        List<SessionInfo> info = new java.util.ArrayList<>();
+        for (Map.Entry<String, Session> entry : sessions.entrySet()) {
+            Session session = entry.getValue();
+            info.add(new SessionInfo(entry.getKey(), session.initiator(),
+                    session.socket.getLocalPort(), session.socket.getPort(), session.closed()));
+        }
+        return List.copyOf(info);
+    }
+
+    /** One established session as seen by the transport; used by connection diagnostics. */
+    public record SessionInfo(String peerId, String initiator, int localPort, int remotePort,
+                              boolean closed) {
+    }
+
     /** Caps concurrent inbound TCP connections; excess accepts are closed immediately. */
     public TcpTransport maxInboundConnections(int connections) {
         if (connections < 1) {
@@ -113,6 +133,39 @@ public final class TcpTransport implements Transport {
         Thread.ofVirtual()
                 .name("openmesh-tcp-" + selfId + "-accept")
                 .start(this::acceptLoop);
+        Thread.ofVirtual()
+                .name("openmesh-tcp-" + selfId + "-write-watchdog")
+                .start(this::writeWatchdog);
+    }
+
+    /**
+     * Aborts a session whose writer has been blocked for too long.
+     *
+     * <p>A blocking {@code Socket} has no write timeout. If the peer stops reading (for example
+     * because it kept a different socket after a simultaneous connect), the serial writer would
+     * stay parked forever and heartbeat/LEAVE frames behind the large frame would never leave.
+     * Closing the session turns that into an ordinary failed frame and lets liveness recover.</p>
+     */
+    private void writeWatchdog() {
+        while (running.get()) {
+            try {
+                Thread.sleep(WRITE_WATCHDOG_INTERVAL_MS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return;
+            }
+            for (Map.Entry<String, Session> entry : sessions.entrySet()) {
+                Session session = entry.getValue();
+                if (session.writeBlockedLongerThan(WRITE_TIMEOUT_NANOS)) {
+                    LOG.log(System.Logger.Level.WARNING,
+                            "[" + selfId + "] write to " + entry.getKey()
+                                    + " blocked for more than "
+                                    + TimeUnit.NANOSECONDS.toSeconds(WRITE_TIMEOUT_NANOS)
+                                    + " s; closing the session");
+                    closeSession(entry.getKey(), session);
+                }
+            }
+        }
     }
 
     @Override
@@ -309,29 +362,49 @@ public final class TcpTransport implements Transport {
      * Two nodes may connect to each other at the same time. Both sides must agree which socket
      * survives, otherwise each side closes the other's connection. The socket initiated by the
      * lexicographically smaller node id wins; the losing socket is closed on both sides.
+     *
+     * <p>Registration is serialized per peer: the accept thread and the outbound writer may
+     * register two sockets concurrently, and a torn read-modify-write could leave each side with
+     * a different winner and a peer reading a socket the other side never writes. When both
+     * sockets exist, the one initiated by the lexicographically smaller node id wins; when only
+     * one exists, both sides use it.</p>
      */
     private Session register(String peerId, Session candidate, String initiator) {
-        Session previous = sessions.get(peerId);
-        if (previous != null && previous.closed()) {
-            sessions.remove(peerId, previous);
-            previous = null;
+        Object lock = sessionLocks.computeIfAbsent(peerId, ignored -> new Object());
+        synchronized (lock) {
+            Session previous = sessions.get(peerId);
+            if (previous != null && previous.closed()) {
+                sessions.remove(peerId, previous);
+                previous = null;
+            }
+            String preferred = selfId.compareTo(peerId) < 0 ? selfId : peerId;
+            if (previous != null && previous != candidate
+                    && preferred.equals(previous.initiator())
+                    && !preferred.equals(candidate.initiator())) {
+                if (LOG.isLoggable(System.Logger.Level.DEBUG)) {
+                    LOG.log(System.Logger.Level.DEBUG, "[" + selfId + "] session for " + peerId
+                            + ": keeping " + previous.initiator() + ", dropping "
+                            + candidate.initiator());
+                }
+                candidate.close();
+                return previous;
+            }
+            if (LOG.isLoggable(System.Logger.Level.DEBUG)) {
+                LOG.log(System.Logger.Level.DEBUG, "[" + selfId + "] session for " + peerId
+                        + ": keeping " + candidate.initiator() + " (was "
+                        + (previous == null ? "none" : previous.initiator()) + ")");
+            }
+            sessions.put(peerId, candidate);
+            if (previous != null && previous != candidate) {
+                previous.close();
+            }
+            return candidate;
         }
-        String preferred = selfId.compareTo(peerId) < 0 ? selfId : peerId;
-        if (previous != null && previous != candidate
-                && preferred.equals(previous.initiator())
-                && !preferred.equals(candidate.initiator())) {
-            candidate.close();
-            return previous;
-        }
-        sessions.put(peerId, candidate);
-        if (previous != null && previous != candidate) {
-            previous.close();
-        }
-        return candidate;
     }
 
     private void startReader(String peerId, Session session) {
-        Thread.ofVirtual()
+        Thread.ofPlatform()
+                .daemon(true)
                 .name("openmesh-tcp-" + selfId + "-reader-" + peerId)
                 .start(() -> readLoop(peerId, session));
     }
@@ -432,7 +505,8 @@ public final class TcpTransport implements Transport {
 
         private OutboundQueue(String peerId) {
             this.peerId = peerId;
-            this.worker = Thread.ofVirtual()
+            this.worker = Thread.ofPlatform()
+                    .daemon(true)
                     .name("openmesh-tcp-" + selfId + "-out-" + peerId)
                     .start(this::run);
         }
@@ -526,6 +600,8 @@ public final class TcpTransport implements Transport {
         private final DataOutputStream out;
         private volatile String initiator = "";
         private volatile boolean countsAgainstInbound;
+        private volatile boolean writing;
+        private volatile long writeStartedNanos;
 
         private Session(Socket socket, DataInputStream in, DataOutputStream out) {
             this.socket = socket;
@@ -546,10 +622,20 @@ public final class TcpTransport implements Transport {
         }
 
         private synchronized void write(WireMessage message) throws IOException {
-            byte[] payload = Codec.encode(message);
-            out.writeInt(payload.length);
-            out.write(payload);
-            out.flush();
+            writing = true;
+            writeStartedNanos = System.nanoTime();
+            try {
+                byte[] payload = Codec.encode(message);
+                out.writeInt(payload.length);
+                out.write(payload);
+                out.flush();
+            } finally {
+                writing = false;
+            }
+        }
+
+        private boolean writeBlockedLongerThan(long nanos) {
+            return writing && System.nanoTime() - writeStartedNanos > nanos;
         }
 
         private boolean closed() {
