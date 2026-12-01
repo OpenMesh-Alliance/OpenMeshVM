@@ -26,11 +26,13 @@ class EpochBoundTest {
             a.start();
             b.start();
             ActorId actor = a.createActor("victim", CounterActor.TYPE, false);
+            ActorId marker = a.createActor("marker", CounterActor.TYPE, false);
 
             try (TestPeer evil = TestPeer.connect("evil", a.port())) {
                 evil.send(new WireMessage.Placement(actor, "a", Long.MAX_VALUE, false,
                         CounterActor.TYPE));
-                Thread.sleep(200);
+                evil.send(new WireMessage.Tell(marker, 1, CounterActor.delta(1)));
+                TestSupport.awaitValue(a, marker, 1);
             }
 
             assertEquals(1, a.placement(actor).orElseThrow().epoch(),
@@ -55,14 +57,15 @@ class EpochBoundTest {
             a.start();
             b.start();
             ActorId actor = a.createActor("victim", CounterActor.TYPE, false);
+            ActorId marker = a.createActor("marker", CounterActor.TYPE, false);
 
             try (TestPeer evil = TestPeer.connect("evil", a.port())) {
                 evil.send(new WireMessage.Placement(actor, "a", maxEpoch, false,
                         CounterActor.TYPE));
-                Thread.sleep(100);
                 evil.send(new WireMessage.Placement(actor, "a", maxEpoch - 1, false,
                         CounterActor.TYPE));
-                Thread.sleep(200);
+                evil.send(new WireMessage.Tell(marker, 1, CounterActor.delta(1)));
+                TestSupport.awaitValue(a, marker, 1);
             }
 
             assertEquals(1, a.placement(actor).orElseThrow().epoch(),
@@ -89,12 +92,14 @@ class EpochBoundTest {
             b.start();
             ActorId squat = ActorId.of("squat");
             ActorId squatSync = ActorId.of("squat-sync");
+            ActorId marker = a.createActor("marker", CounterActor.TYPE, false);
             try (TestPeer evil = TestPeer.connect("evil", a.port())) {
                 evil.send(new WireMessage.Placement(squat, "a", maxEpoch, false,
                         CounterActor.TYPE));
                 evil.send(new WireMessage.StateSync(squatSync, "evil", maxEpoch - 1, false,
                         CounterActor.TYPE, 0, true, 0, new byte[0], java.util.List.of(), 1));
-                Thread.sleep(200);
+                evil.send(new WireMessage.Tell(marker, 1, CounterActor.delta(1)));
+                TestSupport.awaitValue(a, marker, 1);
             }
 
             assertTrue(a.placement(squat).isEmpty(),

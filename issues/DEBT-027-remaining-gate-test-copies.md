@@ -3,7 +3,7 @@ id: DEBT-027
 title: "Finish migrating the remaining gate-actor test copies"
 category: debt
 severity: low
-status: open
+status: fixed
 labels: [tests, duplication, maintainability]
 files:
   - "src/test/java/org/openmesh/vm/runtime/ResourceLimitTest.java:22"
@@ -36,8 +36,14 @@ DEBT-021 added `TestActors.Gate`/`Blocking`/`Slow` but nine tests still define t
 
 ## Acceptance Criteria
 
-- [ ] Every listed test uses `TestActors` with instance latches.
-- [ ] No local `implements Actor` latch class remains in those files.
-- [ ] The suite stays green.
+- [x] Every listed test uses `TestActors` with instance latches.
+- [x] No local `implements Actor` latch class remains in those files.
+- [x] The suite stays green.
 
 ## Fix
+
+## Fix
+
+All nine listed tests now use `TestActors.Gate`/`Blocking`/`Slow` with instance latches; `TestActors.Gate` gained an optional per-subsequent-message delay for the migration test. No local latch actor remains in those files.
+
+Verification: `.\mvnw.cmd test` (156 tests, 0 failures).

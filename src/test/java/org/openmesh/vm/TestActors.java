@@ -21,10 +21,17 @@ public final class TestActors {
 
         private final CountDownLatch entered;
         private final CountDownLatch release;
+        private final long subsequentMessageDelayMillis;
 
         public Gate(CountDownLatch entered, CountDownLatch release) {
+            this(entered, release, 0);
+        }
+
+        public Gate(CountDownLatch entered, CountDownLatch release,
+                    long subsequentMessageDelayMillis) {
             this.entered = entered;
             this.release = release;
+            this.subsequentMessageDelayMillis = subsequentMessageDelayMillis;
         }
 
         @Override
@@ -34,6 +41,13 @@ public final class TestActors {
                 entered.countDown();
                 try {
                     release.await(10, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return;
+                }
+            } else if (subsequentMessageDelayMillis > 0) {
+                try {
+                    Thread.sleep(subsequentMessageDelayMillis);
                 } catch (InterruptedException e) {
                     Thread.currentThread().interrupt();
                     return;

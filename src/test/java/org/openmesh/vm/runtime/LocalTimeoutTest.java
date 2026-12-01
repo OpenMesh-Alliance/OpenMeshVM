@@ -7,38 +7,22 @@ import java.time.Duration;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Test;
+import org.openmesh.vm.TestActors;
 import org.openmesh.vm.TestSupport;
-import org.openmesh.vm.api.Actor;
-import org.openmesh.vm.api.ActorContext;
 import org.openmesh.vm.api.ActorId;
-import org.openmesh.vm.api.Message;
 
 class LocalTimeoutTest {
 
-    private static CountDownLatch entered;
-    private static CountDownLatch release;
-
-    static final class Gate implements Actor {
-        @Override
-        public void onMessage(ActorContext context, Message message) {
-            entered.countDown();
-            try {
-                release.await(10, TimeUnit.SECONDS);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-            }
-        }
-    }
-
     @Test
     void localQueryAndFlushHonourTheirDeadline() throws Exception {
-        entered = new CountDownLatch(1);
-        release = new CountDownLatch(1);
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        TestActors.Blocking gate = new TestActors.Blocking(entered, release);
         int portA = TestSupport.freePort();
         int portB = TestSupport.freePort();
         try (OpenMeshNode a = TestSupport.counterNode("a", portA)
                 .peer("b", "127.0.0.1", portB)
-                .actorType("gate", Gate::new)
+                .actorType("gate", () -> gate)
                 .build();
              OpenMeshNode b = TestSupport.counterNode("b", portB)
                      .peer("a", "127.0.0.1", portA)

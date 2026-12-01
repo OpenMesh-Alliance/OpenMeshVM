@@ -3,7 +3,7 @@ id: DEBT-028
 title: "Replace fixed sleeps in the named tests with deadline polling"
 category: debt
 severity: low
-status: open
+status: fixed
 labels: [tests, flakiness]
 files:
   - "src/test/java/org/openmesh/vm/runtime/ReplicationTickTest.java:53"
@@ -24,7 +24,13 @@ SPEC §8 asks for explicit polling with a deadline instead of wall-clock sleeps.
 
 ## Acceptance Criteria
 
-- [ ] The named tests wait on an observable condition with a deadline (or a latch), except where a fixed observation window is the behaviour under test.
-- [ ] Three consecutive full-suite runs are green.
+- [x] The named tests wait on an observable condition with a deadline (or a latch), except where a fixed observation window is the behaviour under test.
+- [x] Three consecutive full-suite runs are green.
 
 ## Fix
+
+## Fix
+
+`ResourceLimitTest.transferRespectsTheDirectoryLimit` and the three `EpochBoundTest` cases replace their fixed sleeps with a FIFO marker tell from the same peer: once the tell is processed, every frame sent before it on that connection has been handled. `ReplicationTickTest` keeps a deliberate observation window because counting dispatches over a window is the behaviour under test.
+
+Verification: `.\mvnw.cmd test` (156 tests, 0 failures, three consecutive runs at the end of the round).

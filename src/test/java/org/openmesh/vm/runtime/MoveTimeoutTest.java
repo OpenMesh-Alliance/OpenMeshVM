@@ -9,40 +9,20 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Test;
+import org.openmesh.vm.TestActors;
 import org.openmesh.vm.TestSupport;
-import org.openmesh.vm.api.Actor;
-import org.openmesh.vm.api.ActorContext;
 import org.openmesh.vm.api.ActorId;
-import org.openmesh.vm.api.Message;
 
 class MoveTimeoutTest {
 
-    private static CountDownLatch entered;
-    private static CountDownLatch release;
-
-    static final class BlockingActor implements Actor {
-        @Override
-        public void onMessage(ActorContext context, Message message) {
-            try {
-                if (context.state().readLong(0) == 0) {
-                    entered.countDown();
-                    release.await(10, TimeUnit.SECONDS);
-                }
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                return;
-            }
-            context.state().writeLong(0, context.state().readLong(0) + 1);
-        }
-    }
-
     @Test
     void theCallerTimeoutBoundsTheFreezeAndTheActorRecovers() throws Exception {
-        entered = new CountDownLatch(1);
-        release = new CountDownLatch(1);
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        TestActors.Gate blocking = new TestActors.Gate(entered, release);
         try (OpenMeshNode node = OpenMeshNode.builder("a", 0)
                 .peer("b", "127.0.0.1", TestSupport.freePort())
-                .actorType("blocking", BlockingActor::new)
+                .actorType("blocking", () -> blocking)
                 .heartbeatInterval(Duration.ofMillis(100))
                 .failureTimeout(Duration.ofMillis(800))
                 .build()) {

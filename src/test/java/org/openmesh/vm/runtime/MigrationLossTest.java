@@ -10,46 +10,22 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Test;
+import org.openmesh.vm.TestActors;
 import org.openmesh.vm.TestSupport;
-import org.openmesh.vm.api.Actor;
-import org.openmesh.vm.api.ActorContext;
 import org.openmesh.vm.api.ActorId;
-import org.openmesh.vm.api.ActorState;
-import org.openmesh.vm.api.Message;
 
 class MigrationLossTest {
 
-    private static CountDownLatch entered;
-    private static CountDownLatch release;
-
-    /** Blocks on the first message, then processes each further message slowly. */
-    static final class BlockingActor implements Actor {
-        @Override
-        public void onMessage(ActorContext context, Message message) {
-            ActorState state = context.state();
-            try {
-                if (state.readLong(0) == 0) {
-                    entered.countDown();
-                    release.await(10, TimeUnit.SECONDS);
-                } else {
-                    Thread.sleep(5);
-                }
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                throw new IllegalStateException("interrupted", e);
-            }
-            state.writeLong(0, state.readLong(0) + 1);
-        }
-    }
-
     @Test
     void failedMovePreservesTheDrainedMailbox() throws Exception {
-        entered = new CountDownLatch(1);
-        release = new CountDownLatch(1);
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        // Blocks on the first message, then processes each further message slowly.
+        TestActors.Gate blocking = new TestActors.Gate(entered, release, 5);
         int deadPort = TestSupport.freePort();
         try (OpenMeshNode node = OpenMeshNode.builder("a", 0)
                 .peer("b", "127.0.0.1", deadPort)
-                .actorType("blocking", BlockingActor::new)
+                .actorType("blocking", () -> blocking)
                 .heartbeatInterval(Duration.ofMillis(100))
                 .failureTimeout(Duration.ofMillis(800))
                 .callTimeout(Duration.ofSeconds(2))

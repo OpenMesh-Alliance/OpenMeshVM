@@ -10,42 +10,23 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Test;
+import org.openmesh.vm.TestActors;
 import org.openmesh.vm.TestPeer;
 import org.openmesh.vm.TestSupport;
-import org.openmesh.vm.api.Actor;
-import org.openmesh.vm.api.ActorContext;
 import org.openmesh.vm.api.ActorId;
-import org.openmesh.vm.api.Message;
 import org.openmesh.vm.transport.WireMessage;
 
 class MoveTargetDeathTest {
 
-    private static CountDownLatch entered;
-    private static CountDownLatch release;
-
-    static final class Gate implements Actor {
-        @Override
-        public void onMessage(ActorContext context, Message message) {
-            if (context.state().readLong(0) == 0) {
-                entered.countDown();
-                try {
-                    release.await(10, TimeUnit.SECONDS);
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                }
-            }
-            context.state().writeLong(0, context.state().readLong(0) + 1);
-        }
-    }
-
     @Test
     void aTargetDyingBeforeTheLateMailboxAckLeavesTheSourceServing() throws Exception {
-        entered = new CountDownLatch(1);
-        release = new CountDownLatch(1);
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        TestActors.Gate gate = new TestActors.Gate(entered, release);
         int portB = TestSupport.freePort();
         try (OpenMeshNode a = TestSupport.counterNode("a", 0)
                 .peer("b", "127.0.0.1", portB)
-                .actorType("gate", Gate::new)
+                .actorType("gate", () -> gate)
                 .failureTimeout(Duration.ofMillis(300))
                 .callTimeout(Duration.ofSeconds(5))
                 .build()) {

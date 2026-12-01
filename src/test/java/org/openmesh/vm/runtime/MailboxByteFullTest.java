@@ -6,35 +6,19 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Test;
+import org.openmesh.vm.TestActors;
 import org.openmesh.vm.TestSupport;
-import org.openmesh.vm.api.Actor;
-import org.openmesh.vm.api.ActorContext;
 import org.openmesh.vm.api.ActorId;
-import org.openmesh.vm.api.Message;
 
 class MailboxByteFullTest {
 
-    private static CountDownLatch entered;
-    private static CountDownLatch release;
-
-    static final class Gate implements Actor {
-        @Override
-        public void onMessage(ActorContext context, Message message) {
-            entered.countDown();
-            try {
-                release.await(10, TimeUnit.SECONDS);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-            }
-        }
-    }
-
     @Test
     void aByteFullTellIsRejectedInsteadOfDeferred() throws Exception {
-        entered = new CountDownLatch(1);
-        release = new CountDownLatch(1);
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        TestActors.Blocking gate = new TestActors.Blocking(entered, release);
         try (OpenMeshNode node = TestSupport.counterNode("a", 0)
-                .actorType("gate", Gate::new)
+                .actorType("gate", () -> gate)
                 .maxMailboxBytes(100)
                 .build()) {
             node.start();

@@ -11,39 +11,23 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Test;
+import org.openmesh.vm.TestActors;
 import org.openmesh.vm.TestPeer;
 import org.openmesh.vm.TestSupport;
-import org.openmesh.vm.api.Actor;
-import org.openmesh.vm.api.ActorContext;
 import org.openmesh.vm.api.ActorId;
-import org.openmesh.vm.api.Message;
 import org.openmesh.vm.transport.WireMessage;
 
 class MailboxPushBackoffTest {
 
-    private static CountDownLatch entered;
-    private static CountDownLatch release;
-
-    static final class BlockingActor implements Actor {
-        @Override
-        public void onMessage(ActorContext context, Message message) {
-            entered.countDown();
-            try {
-                release.await(10, TimeUnit.SECONDS);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-            }
-        }
-    }
-
     @Test
     void aLostAckDoesNotResendTheWholeMailboxEveryTick() throws Exception {
-        entered = new CountDownLatch(1);
-        release = new CountDownLatch(1);
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        TestActors.Blocking blocking = new TestActors.Blocking(entered, release);
         int portB = TestSupport.freePort();
         try (OpenMeshNode node = OpenMeshNode.builder("a", 0)
                 .peer("b", "127.0.0.1", portB)
-                .actorType("blocking", BlockingActor::new)
+                .actorType("blocking", () -> blocking)
                 .heartbeatInterval(Duration.ofMillis(100))
                 .failureTimeout(Duration.ofSeconds(5))
                 .retryInterval(Duration.ofMillis(20))

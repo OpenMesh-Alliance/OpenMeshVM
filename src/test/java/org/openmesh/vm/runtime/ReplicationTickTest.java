@@ -5,11 +5,9 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.time.Duration;
 import org.junit.jupiter.api.Test;
+import org.openmesh.vm.TestActors;
 import org.openmesh.vm.TestSupport;
-import org.openmesh.vm.api.Actor;
-import org.openmesh.vm.api.ActorContext;
 import org.openmesh.vm.api.ActorId;
-import org.openmesh.vm.api.Message;
 import org.openmesh.vm.demo.CounterActor;
 
 /**
@@ -19,26 +17,18 @@ import org.openmesh.vm.demo.CounterActor;
  */
 class ReplicationTickTest {
 
-    static final class SlowActor implements Actor {
-        @Override
-        public void onMessage(ActorContext context, Message message) throws InterruptedException {
-            Thread.sleep(150);
-            long count = context.state().readLong(0);
-            context.state().writeLong(0, count + 1);
-        }
-    }
-
     @Test
     void aBackloggedDurableActorDoesNotDispatchNoopReplicationTasks() {
+        TestActors.Slow slowActor = new TestActors.Slow(150);
         int portA = TestSupport.freePort();
         int portB = TestSupport.freePort();
         try (OpenMeshNode a = TestSupport.counterNode("a", portA)
                 .peer("b", "127.0.0.1", portB)
-                .actorType("slow", SlowActor::new)
+                .actorType("slow", () -> slowActor)
                 .build();
              OpenMeshNode b = TestSupport.counterNode("b", portB)
                      .peer("a", "127.0.0.1", portA)
-                     .actorType("slow", SlowActor::new)
+                     .actorType("slow", () -> slowActor)
                      .build()) {
             a.start();
             b.start();
