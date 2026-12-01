@@ -100,6 +100,7 @@ public final class OpenMeshNode implements AutoCloseable {
     private final AtomicLong droppedUnknownActor = new AtomicLong();
     private final long incarnation = System.currentTimeMillis();
     private static final long LAG_WARNING_INTERVAL_NANOS = TimeUnit.SECONDS.toNanos(5);
+    private static final int REPLICA_REPAIR_BATCH = 64;
     private volatile long lastLagWarningNanos;
 
     private volatile boolean started;
@@ -1681,6 +1682,7 @@ public final class OpenMeshNode implements AutoCloseable {
     }
 
     private void assignMissingReplicas() {
+        int assigned = 0;
         for (ActorCell cell : cells.values()) {
             if (cell.replicaNode() != null || closed) {
                 continue;
@@ -1693,6 +1695,19 @@ public final class OpenMeshNode implements AutoCloseable {
             LOG.log(System.Logger.Level.INFO,
                     "[" + selfId + "] assigned replica " + replica + " to " + cell.id());
             sendSync(cell, true);
+            if (++assigned >= REPLICA_REPAIR_BATCH) {
+                scheduleMissingReplicasLater();
+                return;
+            }
+        }
+    }
+
+    private void scheduleMissingReplicasLater() {
+        try {
+            timer.schedule(() -> safeTick("replica-assignment", this::assignMissingReplicas),
+                    10, TimeUnit.MILLISECONDS);
+        } catch (RejectedExecutionException e) {
+            LOG.log(System.Logger.Level.DEBUG, "replica assignment skipped during shutdown");
         }
     }
 
@@ -1711,8 +1726,20 @@ public final class OpenMeshNode implements AutoCloseable {
     }
 
     private void handleReplicaDeath(String deadNode) {
+        List<ActorCell> affected = new ArrayList<>();
         for (ActorCell cell : cells.values()) {
-            if (!deadNode.equals(cell.replicaNode())) {
+            if (deadNode.equals(cell.replicaNode())) {
+                affected.add(cell);
+            }
+        }
+        repairReplicaDeathBatch(affected, 0, deadNode);
+    }
+
+    private void repairReplicaDeathBatch(List<ActorCell> affected, int start, String deadNode) {
+        int end = Math.min(start + REPLICA_REPAIR_BATCH, affected.size());
+        for (int i = start; i < end; i++) {
+            ActorCell cell = affected.get(i);
+            if (closed || !deadNode.equals(cell.replicaNode())) {
                 continue;
             }
             String replacement = chooseReplica(cell.id());
@@ -1728,6 +1755,15 @@ public final class OpenMeshNode implements AutoCloseable {
                                 + " and has no replacement; it is no longer durable");
                 failFlushWaiters(cell.id(),
                         "replica " + deadNode + " died and no replacement is available");
+            }
+        }
+        if (end < affected.size()) {
+            try {
+                timer.schedule(() -> safeTick("replica-repair",
+                        () -> repairReplicaDeathBatch(affected, end, deadNode)),
+                        10, TimeUnit.MILLISECONDS);
+            } catch (RejectedExecutionException e) {
+                LOG.log(System.Logger.Level.DEBUG, "replica repair skipped during shutdown");
             }
         }
     }

@@ -3,7 +3,7 @@ id: PERF-014
 title: "Pace replica assignment and resync bursts"
 category: debt
 severity: medium
-status: open
+status: fixed
 labels: [performance, replication, failover, backpressure]
 files:
   - "src/main/java/org/openmesh/vm/runtime/OpenMeshNode.java:1605"
@@ -52,4 +52,8 @@ One unpaced task per burst.
 
 ## Fix
 
-<!-- Filled in the same commit as the fix. -->
+Replica assignment and replica-death repair now process at most 64 actors per task and reschedule
+the remainder 10 ms later, bounding the full-snapshot burst while still converging. Added
+`ReplicaResyncTest` (200 actors created before the peer arrives, all replicas installed).
+
+Verification: `.\mvnw.cmd test` → 129 tests, 0 failures.
