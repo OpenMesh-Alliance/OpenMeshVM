@@ -68,6 +68,7 @@ The first user is the author. The product target is a platform third parties bui
 
 - `tell` is fire-and-forget from the caller's perspective. The runtime retries **while an owner is reachable**:
   - Every cross-node `TELL` carries a message id and its sender; the receiver acknowledges after enqueueing.
+  - A payload that cannot fit a `TELL` frame is rejected immediately with `IllegalArgumentException`; a local encode failure drops only that frame and never closes a healthy session.
   - The sender retries unacknowledged messages with exponential backoff (starting at 200 ms, doubling, capped at 1 s) until the default 5 s deadline, re-resolving the owner each time.
   - The receiver deduplicates best effort by `(sender, messageId)`. Duplicates are allowed by the contract.
 - Continuous replication is state-only. The mailbox reaches a replica on the initial sync, on `flush`, and on migration. A message acknowledged by an owner that dies before the next `flush` can be lost. `flush` sends state plus the current mailbox but does not drain or process pending messages.

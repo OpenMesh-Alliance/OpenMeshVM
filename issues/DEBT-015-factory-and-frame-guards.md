@@ -46,3 +46,18 @@ Leaks and oversized frames.
 `newCell` frees the block when the factory throws or returns null; `Codec.encode` checks the final length; `Codec.readMailbox` bounds the count by the remaining payload.
 
 Tests: `FactoryLeakTest`, `CodecTest.rejectsMailboxCountBeyondTheRemainingPayload`. Verification: `.\mvnw.cmd test` (84 tests, 0 failures).
+
+## Regression (2026-12-01, round 2)
+
+The codec guard from the original fix landed, but an oversized `tell` is still accepted into the retry loop, and the outbound writer treats the local `ProtocolException` from encoding as a session failure. One 17 MiB tell closes the peer session on every retry (observed 7 times in 5 s) and discards unrelated queued frames.
+
+- `src/main/java/org/openmesh/vm/runtime/OpenMeshNode.java:275` - `tell` does not validate the payload.
+- `src/main/java/org/openmesh/vm/transport/TcpTransport.java:665` - any runtime exception closes the session.
+
+## Fix (2026-12-01, round 2)
+
+`tell` computes the resulting `TELL` frame size and rejects a payload that cannot fit with `IllegalArgumentException` before creating a pending tell. `TcpTransport` handles `ProtocolException` (a local encode failure) by dropping only that frame and keeping the session; I/O failures still close it.
+
+Test: `OversizedTellTest` (payload rejection and "the next frame is still delivered with the session intact"). Specification §2.5 documents the rejection.
+
+Verification: `.\mvnw.cmd test`.

@@ -662,6 +662,14 @@ public final class TcpTransport implements Transport {
                 try {
                     session = ensureSession(peerId);
                     session.write(frame.message);
+                } catch (ProtocolException e) {
+                    // A local encoding failure (for example a frame over the wire limit) says
+                    // nothing about the peer; close the session only for I/O failures.
+                    droppedFrames.incrementAndGet();
+                    LOG.log(System.Logger.Level.WARNING,
+                            "[" + selfId + "] cannot encode "
+                                    + frame.message.getClass().getSimpleName() + " for " + peerId
+                                    + "; dropping the frame: " + e.getMessage());
                 } catch (IOException | RuntimeException e) {
                     droppedFrames.incrementAndGet();
                     if (session != null) {

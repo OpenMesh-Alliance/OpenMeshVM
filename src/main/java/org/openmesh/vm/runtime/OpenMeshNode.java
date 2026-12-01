@@ -278,6 +278,14 @@ public final class OpenMeshNode implements AutoCloseable {
      */
     public void tell(ActorId actor, byte[] payload) {
         ensureStarted();
+        Objects.requireNonNull(actor, "actor");
+        Objects.requireNonNull(payload, "payload");
+        long frame = 1L + 4 + utf8Length(actor.value()) + 8 + 4 + payload.length;
+        if (frame > org.openmesh.vm.transport.Codec.MAX_BYTES) {
+            throw new IllegalArgumentException("message for " + actor
+                    + " exceeds the wire frame limit (" + frame + " > "
+                    + org.openmesh.vm.transport.Codec.MAX_BYTES + " bytes)");
+        }
         Message message = new Message(messageIds.incrementAndGet(), selfId, payload);
         routeTell(actor, message);
     }
