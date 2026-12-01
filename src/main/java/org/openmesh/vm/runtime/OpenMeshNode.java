@@ -45,6 +45,7 @@ public final class OpenMeshNode implements AutoCloseable {
     private static final long MAX_EPOCH = Long.MAX_VALUE - 1_000_000L;
     /** Replica repairs sent per batch; the pump defers while the outbound queue is pressured. */
     private static final int MAX_REPAIRS_PER_BATCH = 128;
+    private static final long REPAIR_BATCH_BYTES = 16L * 1024 * 1024;
     private static final int REPAIR_QUEUE_PRESSURE = 2_048;
     private static final long REPAIR_PUMP_DELAY_MS = 25;
     /**
@@ -1877,8 +1878,9 @@ public final class OpenMeshNode implements AutoCloseable {
 
     /**
      * Sends queued replica snapshots in small batches and defers while the outbound queue is
-     * under pressure, so a large replica repair does not burst-copy the whole directory or drop
-     * frames at the queue bound.
+     * under pressure. Each copy is dispatched to the actor executor so the single replication
+     * timer never blocks on a full mailbox, and a batch is capped by both a frame count and an
+     * estimated byte budget.
      */
     private void pumpReplicaRepairs() {
         if (closed) {
@@ -1889,6 +1891,7 @@ public final class OpenMeshNode implements AutoCloseable {
             return;
         }
         int sent = 0;
+        long batchBytes = 0;
         ActorId actor;
         while (sent < MAX_REPAIRS_PER_BATCH && (actor = repairQueue.poll()) != null) {
             repairQueued.remove(actor);
@@ -1896,7 +1899,18 @@ public final class OpenMeshNode implements AutoCloseable {
             if (cell == null || !cell.durable() || cell.replicaNode() == null) {
                 continue;
             }
-            sendSync(cell, true);
+            long estimate = cell.estimatedSnapshotBytes();
+            if (sent > 0 && batchBytes + estimate > REPAIR_BATCH_BYTES) {
+                scheduleReplicaRepair(actor);
+                break;
+            }
+            batchBytes += estimate;
+            try {
+                actorExecutor.execute(() -> sendSync(cell, true));
+            } catch (RejectedExecutionException e) {
+                LOG.log(System.Logger.Level.DEBUG, "replica repair skipped during shutdown");
+                break;
+            }
             sent++;
         }
         if (!repairQueue.isEmpty()) {

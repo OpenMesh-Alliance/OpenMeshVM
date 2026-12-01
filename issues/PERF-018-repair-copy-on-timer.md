@@ -3,7 +3,7 @@ id: PERF-018
 title: "Keep replica-repair snapshot copies off the replication timer and bound them by bytes"
 category: debt
 severity: medium
-status: open
+status: fixed
 labels: [performance, replication, repair, scheduling]
 files:
   - "src/main/java/org/openmesh/vm/runtime/OpenMeshNode.java:1824"
@@ -36,8 +36,14 @@ Copies happen on the replication thread, and the only backpressure is `outboundQ
 
 ## Acceptance Criteria
 
-- [ ] Repair copies run off the replication timer.
-- [ ] A repair batch is bounded by a retained-byte budget, not only 128 frames.
-- [ ] `ReplicaRepairTest` still converges and the suite passes.
+- [x] Repair copies run off the replication timer.
+- [x] A repair batch is bounded by a retained-byte budget, not only 128 frames.
+- [x] `ReplicaRepairTest` still converges and the suite passes.
 
 ## Fix
+
+## Fix
+
+`pumpReplicaRepairs` only dequeues and dispatches: each snapshot is copied on the actor executor, so the single replication timer never blocks on a full mailbox. A batch now also stops at an estimated-byte budget (`REPAIR_BATCH_BYTES`, 16 MiB) using `ActorCell.estimatedSnapshotBytes()` (state capacity plus mailbox bytes) in addition to the 128-frame cap and the outbound-queue pressure check.
+
+Verification: `.\mvnw.cmd test`; `ReplicaRepairTest` and `FastRestartTest` stay green.

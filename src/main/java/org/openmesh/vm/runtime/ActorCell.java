@@ -200,6 +200,11 @@ final class ActorCell {
         return mailboxDepth;
     }
 
+    /** Cheap upper-bound estimate of the bytes a full snapshot will copy right now. */
+    long estimatedSnapshotBytes() {
+        return (long) state.capacity() + mailboxBytes;
+    }
+
     boolean beginSync() {
         return syncScheduled.compareAndSet(false, true);
     }
