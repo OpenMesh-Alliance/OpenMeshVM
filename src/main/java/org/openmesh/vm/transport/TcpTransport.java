@@ -57,7 +57,6 @@ public final class TcpTransport implements Transport {
 
     private final String selfId;
     private final int requestedPort;
-    private final AtomicInteger openInbound = new AtomicInteger();
     private volatile int maxInboundConnections = 1_024;
     private final Map<String, InetSocketAddress> peers = new ConcurrentHashMap<>();
     private final Map<String, Session> sessions = new ConcurrentHashMap<>();
@@ -190,8 +189,6 @@ public final class TcpTransport implements Transport {
         try {
             Handshake handshake = handshake(connection.socket(), null, null);
             if (handshake.owner()) {
-                openInbound.incrementAndGet();
-                handshake.session().countsAgainstInbound = true;
                 handedOff = true;
                 readLoop(handshake.peerId(), handshake.session());
             }
@@ -504,9 +501,6 @@ public final class TcpTransport implements Transport {
         } finally {
             boolean removed = sessions.remove(peerId, session);
             session.close();
-            if (session.countsAgainstInbound) {
-                openInbound.decrementAndGet();
-            }
             if (removed && running.get()) {
                 disconnectHandler.accept(peerId);
             }
@@ -855,7 +849,6 @@ public final class TcpTransport implements Transport {
         private final DataInputStream in;
         private final DataOutputStream out;
         private volatile String initiator = "";
-        private volatile boolean countsAgainstInbound;
         private volatile boolean writing;
         private volatile long writeProgressNanos;
 
