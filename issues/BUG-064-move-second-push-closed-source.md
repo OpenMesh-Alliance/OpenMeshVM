@@ -40,3 +40,8 @@ Two races remained in the push handoff. First, `retryTells` removed the pending 
 
 Tests: `FailedMoveAfterPushAckTest` (acked batch + lost second push + stale ack; exact total), `MoveTargetDeathTest` (push timeout), `CodecTest` (pushId round-trip).
 
+
+## Round-5 final review fix (2026-12-01)
+
+The push-timeout task now calls `failMove(context, ...)`, which fails only the context it was scheduled for (`moves.get(actor) == context` plus `moves.remove(actor, context)`), so a weakly-consistent stale entry cannot fail a newer healthy move. Ack handling matches the current entry by `pushId` because retries replace the record; a stale duplicate is ignored instead of missing a valid ack.
+

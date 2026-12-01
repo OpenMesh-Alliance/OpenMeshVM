@@ -672,10 +672,20 @@ public final class OpenMeshNode implements AutoCloseable {
 
     private void failMove(ActorId actor, String reason) {
         MoveContext context = moves.get(actor);
-        if (context == null) {
-            return;
+        if (context != null) {
+            failMove(context, reason);
         }
+    }
+
+    /**
+     * Fails the given move only if it is still the registered one. A stale timer entry must not
+     * fail a newer move for the same actor.
+     */
+    private void failMove(MoveContext context, String reason) {
         synchronized (context) {
+            if (moves.get(context.cell.id()) != context) {
+                return;
+            }
             ActorCell.Snapshot snapshot = context.snapshot;
             if (snapshot == null) {
                 // The move is still freezing; initiateMove unwinds after the freeze because it
@@ -683,15 +693,15 @@ public final class OpenMeshNode implements AutoCloseable {
                 context.failureReason = reason;
                 return;
             }
-            if (!moves.remove(actor, context)) {
+            if (!moves.remove(context.cell.id(), context)) {
                 return;
             }
             cancel(context.timeout);
             List<Message> restore = new ArrayList<>(snapshot.mailbox());
             restore.addAll(context.delivered);
-            PendingPush pending = pendingPushes.get(actor);
+            PendingPush pending = pendingPushes.get(context.cell.id());
             if (pending != null && pending.context == context) {
-                pendingPushes.remove(actor, pending);
+                pendingPushes.remove(context.cell.id(), pending);
                 // An open cell still holds these messages in its mailbox. If a push had already
                 // closed it, the drained messages exist only in the cancelled push.
                 if (context.cell.isClosed()) {
@@ -889,7 +899,8 @@ public final class OpenMeshNode implements AutoCloseable {
                                 + " late messages could not be delivered");
                 // Let failMove remove the pending entry under the context lock: it must still
                 // see the pushed messages so a closed source cell can be restored with them.
-                failMove(push.actor, "mailbox push timed out for " + push.actor);
+                // Pass the context: a stale timer entry must not fail a newer move.
+                failMove(push.context, "mailbox push timed out for " + push.actor);
                 PendingPush leftover = pendingPushes.get(push.actor);
                 if (leftover != null && leftover.context == push.context) {
                     pendingPushes.remove(push.actor, leftover);
@@ -1904,17 +1915,21 @@ public final class OpenMeshNode implements AutoCloseable {
                 return;
             }
             // Remove only while holding the context lock: a concurrent failMove must either
-            // see this push (and restore its messages) or see it already acknowledged.
-            if (!pendingPushes.remove(ack.actor(), push)) {
+            // see this push (and restore its messages) or see it already acknowledged. A retry
+            // may have replaced the record with an identical batch, so match by pushId.
+            PendingPush current = pendingPushes.get(ack.actor());
+            if (current == null || current.context != push.context
+                    || current.pushId != ack.pushId()) {
                 return;
             }
+            pendingPushes.remove(ack.actor(), current);
             ActorCell cell = push.context.cell;
             // Drop exactly the messages the target acknowledged; the mailbox stays open so
             // a later failure can still restore it. Keep the acknowledged batch on the
             // context: if a later push fails, the move is unwound and these messages must
             // survive on the source (they exist on a target that may be gone).
-            push.context.delivered.addAll(push.messages);
-            ActorCell.MailboxView remaining = cell.removeDelivered(push.messages);
+            push.context.delivered.addAll(current.messages);
+            ActorCell.MailboxView remaining = cell.removeDelivered(current.messages);
             if (remaining.messages().isEmpty()) {
                 List<Message> raced = cell.closeAndDrain();
                 if (!raced.isEmpty()) {
