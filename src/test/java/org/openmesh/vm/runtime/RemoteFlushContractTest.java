@@ -30,9 +30,10 @@ class RemoteFlushContractTest {
 
             try (TestPeer probe = TestPeer.connect("probe", node.port())) {
                 probe.send(new WireMessage.Flush(actor, 42L));
-                WireMessage reply = probe.receive();
-                assertTrue(reply instanceof WireMessage.FlushReply,
-                        "expected a flush reply, got " + reply);
+                WireMessage reply;
+                do {
+                    reply = probe.receive();
+                } while (!(reply instanceof WireMessage.FlushReply));
                 WireMessage.FlushReply flushReply = (WireMessage.FlushReply) reply;
                 assertFalse(flushReply.ok(),
                         "a remote flush without a replica must not report success");

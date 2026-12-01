@@ -35,6 +35,7 @@ public final class TcpTransport implements Transport {
     private static final int HANDSHAKE_TIMEOUT_MS = 5_000;
     private static final int CONNECT_TIMEOUT_MS = 2_000;
     private static final int MAX_OUTBOUND_FRAMES = 4_096;
+    private static final int MAX_CONTROL_FRAMES = 1_024;
     private static final int READ_TIMEOUT_MS = 30_000;
     private static final long WRITE_TIMEOUT_NANOS = 5_000_000_000L;
     private static final long WRITE_WATCHDOG_INTERVAL_MS = 250;
@@ -90,7 +91,7 @@ public final class TcpTransport implements Transport {
     public int outboundQueueDepth() {
         int depth = 0;
         for (OutboundQueue queue : outbound.values()) {
-            depth += queue.queue.size() + queue.priority.size();
+            depth += queue.queue.size() + queue.control.size() + queue.priority.size();
         }
         return depth;
     }
@@ -541,11 +542,39 @@ public final class TcpTransport implements Transport {
     private record Handshake(String peerId, Session session, boolean owner) {
     }
 
+    /** Outbound classes: liveness is never dropped behind work, control goes before bulk data. */
+    private enum OutboundClass {
+        LIVENESS("liveness"), CONTROL("control"), DATA("data");
+
+        private final String label;
+
+        OutboundClass(String label) {
+            this.label = label;
+        }
+    }
+
+    private static OutboundClass outboundClass(WireMessage message) {
+        if (message instanceof WireMessage.Heartbeat || message instanceof WireMessage.Leave) {
+            return OutboundClass.LIVENESS;
+        }
+        if (message instanceof WireMessage.Query || message instanceof WireMessage.QueryReply
+                || message instanceof WireMessage.Move || message instanceof WireMessage.MoveReply
+                || message instanceof WireMessage.Flush || message instanceof WireMessage.FlushReply
+                || message instanceof WireMessage.TellAck || message instanceof WireMessage.StateAck
+                || message instanceof WireMessage.TransferAck
+                || message instanceof WireMessage.MailboxPushAck) {
+            return OutboundClass.CONTROL;
+        }
+        return OutboundClass.DATA;
+    }
+
     private final class OutboundQueue {
 
         private final String peerId;
         private final BlockingQueue<OutboundFrame> queue =
                 new LinkedBlockingQueue<>(MAX_OUTBOUND_FRAMES);
+        private final BlockingQueue<OutboundFrame> control =
+                new LinkedBlockingQueue<>(MAX_CONTROL_FRAMES);
         private final BlockingQueue<OutboundFrame> priority =
                 new LinkedBlockingQueue<>(256);
         private final Thread worker;
@@ -561,9 +590,11 @@ public final class TcpTransport implements Transport {
 
         private void enqueue(WireMessage message) {
             OutboundFrame frame = new OutboundFrame(message);
-            boolean urgent = message instanceof WireMessage.Heartbeat
-                    || message instanceof WireMessage.Leave;
-            BlockingQueue<OutboundFrame> target = urgent ? priority : queue;
+            BlockingQueue<OutboundFrame> target = switch (outboundClass(message)) {
+                case LIVENESS -> priority;
+                case CONTROL -> control;
+                case DATA -> queue;
+            };
             if (!target.offer(frame)) {
                 droppedFrames.incrementAndGet();
                 long now = System.nanoTime();
@@ -571,7 +602,8 @@ public final class TcpTransport implements Transport {
                 if (now - previous > 1_000_000_000L
                         && lastDropWarnNanos.compareAndSet(previous, now)) {
                     LOG.log(System.Logger.Level.WARNING,
-                            "outbound queue for " + peerId + " is full; dropping "
+                            "outbound " + outboundClass(message).label + " queue for " + peerId
+                                    + " is full; dropping "
                                     + message.getClass().getSimpleName() + " frames");
                 }
             }
@@ -580,6 +612,9 @@ public final class TcpTransport implements Transport {
         private void run() {
             while (running.get()) {
                 OutboundFrame frame = priority.poll();
+                if (frame == null) {
+                    frame = control.poll();
+                }
                 if (frame == null) {
                     try {
                         frame = queue.poll(200, TimeUnit.MILLISECONDS);
@@ -618,7 +653,8 @@ public final class TcpTransport implements Transport {
         }
 
         private synchronized void awaitIdle(long deadlineNanos) {
-            while ((!queue.isEmpty() || !priority.isEmpty() || inFlight > 0)
+            while ((!queue.isEmpty() || !control.isEmpty() || !priority.isEmpty()
+                    || inFlight > 0)
                     && System.nanoTime() < deadlineNanos) {
                 long remainingMs = Math.max(1,
                         (deadlineNanos - System.nanoTime()) / 1_000_000L);
@@ -634,6 +670,7 @@ public final class TcpTransport implements Transport {
         private void stop() {
             worker.interrupt();
             queue.clear();
+            control.clear();
             priority.clear();
         }
     }
