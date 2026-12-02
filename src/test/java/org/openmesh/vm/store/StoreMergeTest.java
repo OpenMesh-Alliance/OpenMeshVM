@@ -103,6 +103,44 @@ class StoreMergeTest {
     }
 
     @Test
+    void sameTypeRepairAdoptsHigherTypeHlc() {
+        TestClock clock = new TestClock(1_000_000);
+        KeyspaceBackend r1 = new KeyspaceBackend("a", 1L, options(), clock);
+        KeyspaceBackend r2 = new KeyspaceBackend("b", 1L, options(), clock);
+        KeyspaceBackend r3 = new KeyspaceBackend("c", 1L, options(), clock);
+        byte[] key = bytes("k");
+
+        // r1 creates BYTES at T1 = 1_000_000.
+        r1.put(key, bytes("v1"));
+
+        // r3 creates a COUNTER at T3 = 1_000_500: the delete+recreate stamp that lands in the gap.
+        clock.advance(500);
+        r3.incr(key, 1);
+
+        // r2 creates BYTES at T2 = 1_001_000.
+        clock.advance(500);
+        r2.put(key, bytes("v2"));
+
+        // A read repair pushes r2's same-type state (higher typeHlc) into r1.
+        r1.mergeEntry(key, r2.snapshotFull(key));
+
+        Hlc t2 = new Hlc(1_001_000, 0, "b");
+        assertArrayEquals(bytes("v2"), r1.get(key), "the same-type value merge is unchanged");
+        assertArrayEquals(t2.encode(), r1.snapshotFull(key).typeHlc,
+                "the same-type repair adopts the higher typeHlc");
+
+        // A later type change at T3 (inside the old gap) must resolve identically on both
+        // replicas: because T3 < T2, both keep BYTES instead of one diverging to COUNTER.
+        EntryState counter = r3.snapshotFull(key);
+        r1.mergeEntry(key, counter);
+        r2.mergeEntry(key, counter);
+        assertArrayEquals(bytes("v2"), r1.get(key), "r1 rejects the older type change");
+        assertArrayEquals(bytes("v2"), r2.get(key), "r2 rejects the older type change");
+        assertArrayEquals(r1.snapshotFull(key).typeHlc, r2.snapshotFull(key).typeHlc,
+                "both replicas resolve the type envelope identically");
+    }
+
+    @Test
     void stateMergeDoesNotResurrectTombstone() {
         TestClock clock = new TestClock(1_000_000);
         KeyspaceBackend backend = new KeyspaceBackend("a", 1L, options(), clock);

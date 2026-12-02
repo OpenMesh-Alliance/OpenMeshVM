@@ -229,6 +229,7 @@ public final class Store implements StoreBackend, AutoCloseable {
     public byte[] get(byte[] key, ReadMode mode) {
         Objects.requireNonNull(key, "key");
         Objects.requireNonNull(mode, "mode");
+        ensureOpen();
         return valueOf(key, readState(key, mode));
     }
 
@@ -241,6 +242,7 @@ public final class Store implements StoreBackend, AutoCloseable {
     public List<byte[]> getAll(List<byte[]> keys, ReadMode mode) {
         Objects.requireNonNull(keys, "keys");
         Objects.requireNonNull(mode, "mode");
+        ensureOpen();
         if (mode == ReadMode.MERGED) {
             // A merged batch merges per key; it cannot fan out through one per-shard batch.
             List<byte[]> results = new ArrayList<>(keys.size());
@@ -283,6 +285,7 @@ public final class Store implements StoreBackend, AutoCloseable {
     public long getCounter(byte[] key, ReadMode mode) {
         Objects.requireNonNull(key, "key");
         Objects.requireNonNull(mode, "mode");
+        ensureOpen();
         return counterOf(key, readState(key, mode));
     }
 
@@ -315,6 +318,7 @@ public final class Store implements StoreBackend, AutoCloseable {
     public List<byte[]> members(byte[] key, ReadMode mode) {
         Objects.requireNonNull(key, "key");
         Objects.requireNonNull(mode, "mode");
+        ensureOpen();
         return membersOf(key, readState(key, mode));
     }
 
@@ -437,6 +441,13 @@ public final class Store implements StoreBackend, AutoCloseable {
 
     // ---- Write path internals ----
 
+    /** Fails fast on a closed store, so a read racing {@link #close()} never registers a pending read. */
+    private void ensureOpen() {
+        if (closed) {
+            throw new StoreException("store is closed");
+        }
+    }
+
     private WireMessage.StoreOpId nextOpId() {
         return new WireMessage.StoreOpId(selfId, storeEpoch, opSeq.incrementAndGet());
     }
@@ -446,9 +457,7 @@ public final class Store implements StoreBackend, AutoCloseable {
      * locally (when a replica) or forward to the first replica and await its ack.
      */
     private void write(byte[] key, int opcode, byte[] delta) {
-        if (closed) {
-            throw new StoreException("store is closed");
-        }
+        ensureOpen();
         WireMessage.StoreOpId opId = nextOpId();
         int shard = ring.shard(key);
         List<String> replicas = ring.replicas(shard, membership.liveStoreNodes());
@@ -770,10 +779,12 @@ public final class Store implements StoreBackend, AutoCloseable {
             services.send(from, new WireMessage.StoreReadBatchReply(batch.requestId(), entries,
                     truncated));
         } catch (RuntimeException e) {
-            LOG.log(System.Logger.Level.WARNING,
-                    "[" + selfId + "] failed to serve store batch read from " + from + ": " + e);
-            services.send(from, new WireMessage.StoreReadBatchReply(batch.requestId(), List.of(),
-                    false));
+            // A batch reply cannot carry an error field, so an empty non-truncated reply would be
+            // misread by the requester as "all keys were absent". Fail loudly instead: log and
+            // rethrow so the reply is never sent and the requester's timeout surfaces the failure.
+            LOG.log(System.Logger.Level.ERROR,
+                    "[" + selfId + "] failed to serve store batch read from " + from + ": " + e, e);
+            throw e;
         }
     }
 

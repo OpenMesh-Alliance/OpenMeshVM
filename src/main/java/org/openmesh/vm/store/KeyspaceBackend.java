@@ -473,15 +473,50 @@ final class KeyspaceBackend implements StoreBackend {
                 mergeDeadline(entry, remote.deadlineMillis, remoteDeadlineHlc);
                 return;
             }
+            boolean sameTypeHigherStamp = remoteType == entry.type()
+                    && remoteTypeHlc.compareTo(entry.typeHlc()) > 0;
             if (remoteType == entry.type()) {
                 mergeState(entry, remoteType, remote.state);
             }
             entry.versions(entry.versions().merge(remoteVersions));
             mergeLiveness(entry, remote.deleted, remoteTombstone);
             mergeDeadline(entry, remote.deadlineMillis, remoteDeadlineHlc);
+            if (sameTypeHigherStamp) {
+                adoptHigherTypeHlc(key, entry, remoteType, remoteTypeHlc);
+            }
         } finally {
             lock.unlock();
         }
+    }
+
+    /**
+     * Rebuilds {@code entry} with a higher {@code typeHlc} while the type stays the same. The type
+     * stamp is fixed for an entry's life, so it is recreated; the merged CRDT state, version
+     * vector, liveness (tombstone) stamp and deadline are carried over unchanged. Adopting the
+     * higher stamp on a same-type merge keeps every replica's type envelope identical, so a later
+     * delete+recreate with a new type resolves the same way on all of them instead of diverging in
+     * the stamp gap.
+     */
+    private void adoptHigherTypeHlc(byte[] key, StoreEntry entry, CrdtType type, Hlc typeHlc) {
+        byte[] state = entry.state() == null ? EMPTY : entry.state().toByteArray();
+        VersionVector versions = entry.versions();
+        boolean deleted = entry.deleted();
+        Hlc tombstoneHlc = entry.tombstoneHlc();
+        long deadlineMillis = entry.deadlineMillis();
+        Hlc deadlineHlc = entry.deadlineHlc();
+
+        keyspace.remove(key);
+        StoreEntry rebuilt = createEntry(key, type, typeHlc);
+        if (state.length > 0) {
+            writeState(rebuilt, state);
+        }
+        rebuilt.versions(versions);
+        if (deleted) {
+            rebuilt.markDeleted(tombstoneHlc);
+        } else {
+            rebuilt.markLive(tombstoneHlc);
+        }
+        rebuilt.deadline(deadlineMillis, deadlineHlc);
     }
 
     private void mergeState(StoreEntry entry, CrdtType type, byte[] stateBytes) {

@@ -8,6 +8,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -201,6 +202,31 @@ class StoreReadPathTest {
     }
 
     @Test
+    void closedStoreReadsFailFastBeforeSending() {
+        RecordingServices services = new RecordingServices("a", Set.of("b", "c"));
+        Store store = new Store(options(), services);
+        store.start();
+        store.onMessage("b", new WireMessage.StoreHello("b", 1L, 2, 1024, List.of()));
+        store.onMessage("c", new WireMessage.StoreHello("c", 1L, 2, 1024, List.of()));
+        store.onHeartbeat("b");
+        store.onHeartbeat("c");
+
+        Ring ring = new Ring(1024, 2);
+        byte[] key = CollectionKeys.plain(bytes(keyWhere(ring, replicas -> !replicas.contains("a"))));
+
+        store.close();
+        services.clear();
+
+        StoreException exception = assertThrows(StoreException.class,
+                () -> store.get(key, ReadMode.ONE));
+        assertTrue(exception.getMessage().contains("closed"), "the read fails fast on a closed store");
+        assertThrows(StoreException.class, () -> store.getCounter(key, ReadMode.ONE));
+        assertThrows(StoreException.class, () -> store.members(key, ReadMode.ONE));
+        assertThrows(StoreException.class, () -> store.getAll(List.of(key), ReadMode.ONE));
+        assertEquals(0, services.sentCount(), "no read may be sent once the store is closed");
+    }
+
+    @Test
     void getCounterAndMembersRouteFromNonReplica() {
         int portA = TestSupport.freePort();
         int portB = TestSupport.freePort();
@@ -301,6 +327,63 @@ class StoreReadPathTest {
             }
         }
         return false;
+    }
+
+    /** A {@link NodeServices} whose peers are always "alive", whose {@code send} succeeds and records. */
+    private static final class RecordingServices implements NodeServices {
+        private final String selfId;
+        private final Set<String> peers;
+        private final List<WireMessage> sent = new ArrayList<>();
+        private final ScheduledExecutorService scheduler =
+                Executors.newSingleThreadScheduledExecutor(r -> {
+                    Thread thread = new Thread(r, "recording-store-timer");
+                    thread.setDaemon(true);
+                    return thread;
+                });
+
+        RecordingServices(String selfId, Set<String> peers) {
+            this.selfId = selfId;
+            this.peers = peers;
+        }
+
+        @Override
+        public String selfId() {
+            return selfId;
+        }
+
+        @Override
+        public Set<String> configuredPeers() {
+            return peers;
+        }
+
+        @Override
+        public Set<String> alivePeers() {
+            return peers;
+        }
+
+        @Override
+        public Set<String> deadPeers() {
+            return Set.of();
+        }
+
+        @Override
+        public boolean send(String peer, WireMessage message) {
+            sent.add(message);
+            return true; // "reachable": a frame would be sent, but no reply is ever delivered
+        }
+
+        @Override
+        public ScheduledExecutorService maintenanceScheduler() {
+            return scheduler;
+        }
+
+        void clear() {
+            sent.clear();
+        }
+
+        int sentCount() {
+            return sent.size();
+        }
     }
 
     /** A {@link NodeServices} whose peers are always "alive" but whose {@code send} drops frames. */
