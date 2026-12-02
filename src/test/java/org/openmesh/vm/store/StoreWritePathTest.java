@@ -1,6 +1,7 @@
 package org.openmesh.vm.store;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -312,6 +313,42 @@ class StoreWritePathTest {
                     "pending replication tickets to be released after the writes settle");
             assertTrue(a.store().pendingTicketCount() <= 5,
                     "pending tickets must not grow with each write");
+        }
+    }
+
+    @Test
+    void absentKeyNoOpsDoNotFailOrLeak() {
+        int portA = TestSupport.freePort();
+        int portB = TestSupport.freePort();
+        int portC = TestSupport.freePort();
+        Map<String, Integer> ports = Map.of("a", portA, "b", portB, "c", portC);
+        try (OpenMeshNode a = node("a", portA, ports).build();
+             OpenMeshNode b = node("b", portB, ports).build();
+             OpenMeshNode c = node("c", portC, ports).build()) {
+            a.start();
+            b.start();
+            c.start();
+            awaitAllConnected(a, b, c);
+            awaitStoreMembership(3, a, b, c);
+
+            // No-ops on an absent key must not throw and must not leak replication tickets.
+            assertDoesNotThrow(() -> a.store().expire("never-written", Duration.ofSeconds(60)));
+            assertDoesNotThrow(() -> a.store().persist("never-written"));
+            assertDoesNotThrow(() -> a.store().removeMember("never-written", bytes("m")));
+
+            // removeMember on a tombstoned key is likewise a no-op (the key stays tombstoned).
+            a.store().add("tombstoned-set", bytes("m"));
+            a.store().delete("tombstoned-set");
+            assertDoesNotThrow(() -> a.store().removeMember("tombstoned-set", bytes("m")));
+
+            TestSupport.await(TestSupport.WAIT,
+                    () -> a.store().pendingTicketCount() == 0,
+                    "no-op writes to release their replication tickets");
+            assertEquals(0, a.store().pendingTicketCount(),
+                    "no-op writes must not leak replication tickets");
+            assertNull(a.store().get("never-written"), "the absent key stays absent");
+            assertTrue(b.store().members("tombstoned-set").isEmpty(),
+                    "the tombstoned set stays absent on the replicas");
         }
     }
 

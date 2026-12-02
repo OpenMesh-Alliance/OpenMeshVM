@@ -92,6 +92,9 @@ final class EntryState {
     static EntryState decodeBody(byte[] body) {
         ByteBuffer buffer = ByteBuffer.wrap(body);
         int type = buffer.getInt();
+        if (type == 0) {
+            return absent();
+        }
         byte[] typeHlc = readBytes(buffer);
         byte[] envelope = readBytes(buffer);
         byte[] versions = readBytes(buffer);
@@ -99,6 +102,11 @@ final class EntryState {
         StateMeta meta = decodeEnvelope(envelope);
         return new EntryState(type, typeHlc, meta.state(), versions, deadlineMillis,
                 meta.deadlineHlc(), meta.deleted(), meta.tombstoneHlc());
+    }
+
+    /** The absent/no-op marker: a body whose leading {@code type} is 0 (the 4-byte {@code ABSENT_BODY}). */
+    private static EntryState absent() {
+        return new EntryState(0, EMPTY, EMPTY, EMPTY, StoreEntry.NO_DEADLINE, null, false, null);
     }
 
     /** Encodes the state envelope carried in {@code StoreState.state}. */

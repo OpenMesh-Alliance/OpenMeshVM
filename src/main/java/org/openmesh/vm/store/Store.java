@@ -478,8 +478,10 @@ public final class Store implements StoreBackend, AutoCloseable {
 
     private void handleOpAck(String from, WireMessage.StoreOpAck ack) {
         ReplicationTicket ticket = tickets.get(ack.opId());
-        if (ticket != null && ack.ok()) {
-            ticket.ack(from);
+        if (ticket != null) {
+            // A failed ack still settles the ticket (so it cannot leak), but it is not counted as
+            // a successful ack, so awaitReplication keeps waiting and lets its timeout decide.
+            ticket.respond(from, ack.ok());
             if (ticket.settled()) {
                 tickets.remove(ack.opId(), ticket);
             }
@@ -640,14 +642,15 @@ public final class Store implements StoreBackend, AutoCloseable {
     // ---- Replication ticket ----
 
     /**
-     * Tracks the replicas that have acknowledged one write, so {@link #awaitReplication} can wait
-     * for a count of acks without double-counting a replica that acks more than once. A ticket is
-     * released once every expected replica has acked (or the write is awaited/timed out), so the
-     * per-op ticket map does not grow with each write.
+     * Tracks the replicas that have responded to one write, so {@link #awaitReplication} can wait
+     * for a count of successful acks without double-counting a replica that acks more than once. A
+     * ticket is released once every expected replica has <em>responded</em> (successfully or not), so
+     * a failed ack cannot leak it; only successful acks count toward {@link #awaitReplication}.
      */
     private static final class ReplicationTicket {
         private final Object monitor = new Object();
-        private final Set<String> acked = new HashSet<>();
+        private final Set<String> acked = new HashSet<>();     // successful acks only
+        private final Set<String> responded = new HashSet<>(); // successful or failed acks
         private final int expected;
         private final WireMessage.StoreOpId opId;
         private final ByteKey key;
@@ -657,13 +660,15 @@ public final class Store implements StoreBackend, AutoCloseable {
             this.key = key;
             this.expected = expected;
             if (firstAck != null) {
+                responded.add(firstAck);
                 acked.add(firstAck);
             }
         }
 
-        void ack(String replica) {
+        void respond(String replica, boolean ok) {
             synchronized (monitor) {
-                if (acked.add(replica)) {
+                responded.add(replica);
+                if (ok && acked.add(replica)) {
                     monitor.notifyAll();
                 }
             }
@@ -677,7 +682,7 @@ public final class Store implements StoreBackend, AutoCloseable {
 
         boolean settled() {
             synchronized (monitor) {
-                return acked.size() >= expected;
+                return responded.size() >= expected;
             }
         }
     }
