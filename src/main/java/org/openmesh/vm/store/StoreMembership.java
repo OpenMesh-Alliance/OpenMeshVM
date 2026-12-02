@@ -168,6 +168,11 @@ final class StoreMembership {
         return fenced.contains(peer);
     }
 
+    /** Returns whether {@code peer} has been declared dead (and not yet re-hello'd). */
+    synchronized boolean isDead(String peer) {
+        return dead.contains(peer);
+    }
+
     /** Returns and clears the fenced peers. */
     synchronized Set<String> takeFenced() {
         return drain(fenced);

@@ -28,6 +28,8 @@ final class StoreCluster implements AutoCloseable {
     private final Map<String, Store> stores = new LinkedHashMap<>();
     private final Map<String, Router> routers = new java.util.HashMap<>();
     private final Set<String> blocked = ConcurrentHashMap.newKeySet();
+    private final Set<String> down = ConcurrentHashMap.newKeySet();
+    private final Set<String> dead = ConcurrentHashMap.newKeySet();
     private final List<WireMessage> sent = new CopyOnWriteArrayList<>();
     private final ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor(r -> {
         Thread thread = new Thread(r, "store-cluster-timer");
@@ -84,6 +86,51 @@ final class StoreCluster implements AutoCloseable {
         blocked.remove(from + "->" + to);
     }
 
+    /** Makes {@code from -> to} sends fail (unreachable), like a closed socket. */
+    void down(String from, String to) {
+        down.add(from + "->" + to);
+    }
+
+    /** Restores delivery for {@code from -> to} and notifies {@code from} that {@code to} reconnected. */
+    void up(String from, String to) {
+        down.remove(from + "->" + to);
+    }
+
+    /** Notifies {@code from} that a fresh session with {@code to} opened. */
+    void reconnect(String from, String to) {
+        stores.get(from).onPeerConnected(to);
+    }
+
+    /** Marks {@code peers} dead in the shared membership view every router reads. */
+    void markDead(String... peers) {
+        for (String peer : peers) {
+            dead.add(peer);
+        }
+    }
+
+    /** Marks {@code peers} live again in the shared membership view. */
+    void markAlive(String... peers) {
+        for (String peer : peers) {
+            dead.remove(peer);
+        }
+    }
+
+    /** Delivers one {@code STORE_HELLO} from {@code to} into {@code from}'s store. */
+    void hello(String from, String to) {
+        hello(from, to, 1L);
+    }
+
+    /** Delivers one {@code STORE_HELLO} (with {@code epoch}) from {@code to} into {@code from}'s store. */
+    void hello(String from, String to, long epoch) {
+        stores.get(from).onMessage(to, new WireMessage.StoreHello(to, epoch, options.replicaFactor(),
+                options.shardCount(), List.of()));
+    }
+
+    /** Delivers one heartbeat from {@code to} into {@code from}'s store. */
+    void heartbeat(String from, String to) {
+        stores.get(from).onHeartbeat(to);
+    }
+
     /** Counts the frames of {@code type} the router has delivered (or dropped). */
     long framesOf(Class<? extends WireMessage> type) {
         return sent.stream().filter(type::isInstance).count();
@@ -132,17 +179,22 @@ final class StoreCluster implements AutoCloseable {
 
         @Override
         public Set<String> alivePeers() {
-            return others;
+            Set<String> alive = new HashSet<>(others);
+            alive.removeAll(dead);
+            return Set.copyOf(alive);
         }
 
         @Override
         public Set<String> deadPeers() {
-            return Set.of();
+            return Set.copyOf(dead);
         }
 
         @Override
         public boolean send(String peer, WireMessage message) {
             sent.add(message);
+            if (down.contains(selfId + "->" + peer)) {
+                return false; // unreachable, like a closed socket
+            }
             if (blocked.contains(selfId + "->" + peer)) {
                 return true; // dropped silently, like a lost frame
             }

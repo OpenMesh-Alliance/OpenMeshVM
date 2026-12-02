@@ -52,8 +52,17 @@ import org.openmesh.vm.transport.WireSize;
  * as one ack and waits for {@code n} total acks within the timeout; an impossible count (more than
  * the live replicas) or an expired deadline throws {@link StoreUnavailableException}. A plain
  * write acks the caller after the local/first-replica apply and replicates to the remaining live
- * replicas asynchronously. Dead replicas are skipped (no hints yet; Task 14); anti-entropy repairs
- * the gap later.</p>
+ * replicas asynchronously. A replica whose {@code send} fails is left a bounded {@link HintStore}
+ * hint, replayed when it reconnects (discarded when it was fenced); anti-entropy repairs what a
+ * hint misses.</p>
+ *
+ * <p><strong>Readiness (Task 14).</strong> Every {@code (node, shard)} is {@code UNBOOTSTRAPPED},
+ * {@code SYNCING} or {@code READY} (see {@link ShardReadiness}). A node serves reads for a shard
+ * only when {@code READY}; a read routes to the first ready replica and throws
+ * {@link StoreUnavailableException} — never "not found" — when none is ready. A cold shard is
+ * seeded by the first write it accepts; a replica newly entering a shard's set bootstraps it from
+ * a ready donor with a {@code StoreRangeSync} request/reply ({@code BEGIN}/{@code ENTRIES}/
+ * {@code END}), and a replica leaving the set stops serving but keeps its data as a donor.</p>
  */
 public final class Store implements StoreBackend, AutoCloseable {
 
@@ -73,6 +82,46 @@ public final class Store implements StoreBackend, AutoCloseable {
     /** The body of an {@code APPLY_STATE} op for an absent key: a type id of 0 means "no-op". */
     private static final byte[] ABSENT_BODY = ByteBuffer.allocate(Integer.BYTES).putInt(0).array();
 
+    /**
+     * Reserved {@code StoreReadReply} type signalling "this replica is not READY for the shard",
+     * distinct from "not found" ({@code found=false}, valid type). The requester re-routes to the
+     * next replica; if none is ready it throws {@link StoreUnavailableException}. The value is
+     * negative so it can never collide with a real {@link CrdtType} id and needs no wire change.
+     */
+    private static final int NOT_READY_TYPE = -1;
+
+    /** Marker carried by a {@code StoreOpAck.error} when a replica refuses a forwarded write. */
+    private static final String NOT_READY = "not-ready";
+
+    /** Soft bounds for the hint buffer (per-node). */
+    private static final int MAX_HINTS = 100_000;
+    private static final long MAX_HINT_BYTES = 256L << 20;
+
+    // ---- StoreRangeSync reason values (stable wire ints) ----
+    //
+    // reason=REQUEST is the bootstrap request/reply flow this task implements: the requester sends
+    // StoreRangeSync(reason=REQUEST, phase=BEGIN, empty entries); a ready donor streams
+    // StoreRangeSync(reason=REQUEST, phase=ENTRIES, batches) then StoreRangeSync(..., phase=END,
+    // empty); the requester acks StoreRangeSyncAck(phase=END). A donor that is not ready refuses
+    // with StoreRangeSyncAck(phase=NAK). reason=FENCE is reserved for the anti-resurrection resync
+    // a fenced peer must perform before serving (Task 16); it is documented here but not sent yet.
+
+    /** {@code StoreRangeSync.reason}: a bootstrap request/reply. */
+    private static final int REASON_REQUEST = 1;
+    /** {@code StoreRangeSync.reason}: reserved — a fenced peer is told to discard and resync. */
+    private static final int REASON_FENCE = 2;
+
+    // ---- StoreRangeSync phase values (stable wire ints) ----
+
+    /** Requester {@code ->} donor: "start streaming this shard range" (empty entries). */
+    private static final int PHASE_BEGIN = 1;
+    /** Donor {@code ->} requester: a paced batch of full {@code StoreState}s. */
+    private static final int PHASE_ENTRIES = 2;
+    /** Donor {@code ->} requester: "done" (empty entries); the requester acks this phase. */
+    private static final int PHASE_END = 3;
+    /** Donor {@code ->} requester (as an ack): "not ready / not a replica"; the requester aborts. */
+    private static final int PHASE_NAK = 4;
+
     private final StoreOptions options;
     private final NodeServices services;
     private final String selfId;
@@ -87,21 +136,25 @@ public final class Store implements StoreBackend, AutoCloseable {
     private final AtomicLong opSeq = new AtomicLong();
     /** Monotonic request id for the counter read-back. */
     private final AtomicLong readSeq = new AtomicLong();
+    /** Monotonic sync id for range-sync bootstraps. */
+    private final AtomicLong syncSeq = new AtomicLong();
+
+    /** Bounded hint buffer, replayed to a returning replica or discarded when it is fenced. */
+    private final HintStore hints;
 
     /** In-flight replication tickets, keyed by op id for ack correlation. */
     private final java.util.Map<WireMessage.StoreOpId, ReplicationTicket> tickets =
             new ConcurrentHashMap<>();
     /** The latest write's replication ticket per key, for {@link #awaitReplication}. */
     private final java.util.Map<ByteKey, ReplicationTicket> lastWrite = new ConcurrentHashMap<>();
-    /** Futures awaited by a forwarded write, keyed by op id. */
-    private final java.util.Map<WireMessage.StoreOpId, CompletableFuture<Void>> pendingAcks =
-            new ConcurrentHashMap<>();
     /** Futures awaited by a routed read, keyed by request id. */
     private final java.util.Map<Long, CompletableFuture<WireMessage.StoreReadReply>> pendingReads =
             new ConcurrentHashMap<>();
     /** Futures awaited by a batch read, keyed by request id. */
     private final java.util.Map<Long, CompletableFuture<WireMessage.StoreReadBatchReply>> pendingBatches =
             new ConcurrentHashMap<>();
+    /** In-flight bootstrap syncs, keyed by sync id. */
+    private final java.util.Map<Long, PendingSync> pendingSyncs = new ConcurrentHashMap<>();
 
     /** Peers we have replied to with our own hello this session; cleared on reconnect. */
     private final Set<String> repliedTo = ConcurrentHashMap.newKeySet();
@@ -120,6 +173,7 @@ public final class Store implements StoreBackend, AutoCloseable {
         this.backend = new KeyspaceBackend(selfId, storeEpoch, options, System::currentTimeMillis);
         this.ring = new Ring(options.shardCount(), options.replicaFactor());
         this.readiness = new ShardReadiness(options.shardCount());
+        this.hints = new HintStore(options.hintTtl().toMillis(), MAX_HINTS, MAX_HINT_BYTES);
         this.clusterStore = new ClusterStore(this, options);
     }
 
@@ -129,6 +183,7 @@ public final class Store implements StoreBackend, AutoCloseable {
             throw new IllegalStateException("store already started");
         }
         started = true;
+        reconcileReadiness();
     }
 
     /** The plain-key facade over this store, exposed to callers as {@code OpenMeshNode#store()}. */
@@ -139,6 +194,21 @@ public final class Store implements StoreBackend, AutoCloseable {
     /** Test/observability hook: the number of pending replication tickets. */
     int pendingTicketCount() {
         return tickets.size();
+    }
+
+    /** Test/observability hook: the number of buffered hints across all targets. */
+    int hintCount() {
+        return hints.size();
+    }
+
+    /** Test/observability hook: the readiness state of {@code shard} on this node. */
+    ShardReadiness.State readinessState(int shard) {
+        return readiness.state(shard);
+    }
+
+    /** Test/observability hook: whether {@code shard} is {@code READY} on this node. */
+    boolean isShardReady(int shard) {
+        return readiness.isReady(shard);
     }
 
     // ---- Membership and session events, fed by the owning node ----
@@ -154,6 +224,18 @@ public final class Store implements StoreBackend, AutoCloseable {
         repliedTo.remove(peer);
         sendHello(peer);
         armHelloDeadline(peer);
+        // A peer that was declared dead reconnects as fenced (same epoch) or restarted (new
+        // epoch); its queued hints are stale and must not be replayed. A short disconnect that
+        // was never marked dead replays its hints in order.
+        if (membership.isDead(peer)) {
+            hints.discard(peer);
+        } else {
+            for (WireMessage.StoreState state : hints.drain(peer)) {
+                services.send(peer, state);
+            }
+        }
+        // A pending bootstrap whose donor was unreachable is retried now that the peer is back.
+        retryBootstraps(peer);
     }
 
     /** Refresh the live/dead view from the node after a heartbeat; never invent our own dead set. */
@@ -211,6 +293,14 @@ public final class Store implements StoreBackend, AutoCloseable {
         }
         if (message instanceof WireMessage.StoreState state) {
             handleState(from, state);
+            return;
+        }
+        if (message instanceof WireMessage.StoreRangeSync sync) {
+            handleRangeSync(from, sync);
+            return;
+        }
+        if (message instanceof WireMessage.StoreRangeSyncAck ack) {
+            handleRangeSyncAck(from, ack);
             return;
         }
         LOG.log(System.Logger.Level.DEBUG,
@@ -387,17 +477,27 @@ public final class Store implements StoreBackend, AutoCloseable {
     public StoreStats stats() {
         StoreStats local = backend.stats();
         int liveReplicas = Math.min(ring.replicaFactor(), membership.liveStoreNodes().size());
+        int ready = 0;
+        int syncing = 0;
+        for (int shard = 0; shard < options.shardCount(); shard++) {
+            switch (readiness.state(shard)) {
+                case READY -> ready++;
+                case SYNCING -> syncing++;
+                default -> {
+                }
+            }
+        }
         return new StoreStats(
                 local.keys(),
                 local.bytes(),
                 local.shards(),
-                local.readyShards(),
-                local.syncShards(),
+                ready,
+                syncing,
                 liveReplicas,
                 local.deltasOut(),
                 local.deltasDropped(),
-                local.hints(),
-                local.hintBytes(),
+                hints.size(),
+                hints.bytes(),
                 local.repairs(),
                 local.repairAgeMillis(),
                 local.digestBytes(),
@@ -422,10 +522,6 @@ public final class Store implements StoreBackend, AutoCloseable {
         }
         helloTimers.clear();
         repliedTo.clear();
-        for (CompletableFuture<Void> pending : pendingAcks.values()) {
-            pending.completeExceptionally(new StoreException("store closed"));
-        }
-        pendingAcks.clear();
         for (CompletableFuture<WireMessage.StoreReadReply> pending : pendingReads.values()) {
             pending.completeExceptionally(new StoreException("store closed"));
         }
@@ -436,6 +532,7 @@ public final class Store implements StoreBackend, AutoCloseable {
         pendingBatches.clear();
         tickets.clear();
         lastWrite.clear();
+        pendingSyncs.clear();
         backend.close();
     }
 
@@ -454,7 +551,8 @@ public final class Store implements StoreBackend, AutoCloseable {
 
     /**
      * Routes one write: assign the origin, resolve the shard's live replica set, then apply
-     * locally (when a replica) or forward to the first replica and await its ack.
+     * locally when this node is a {@code READY} (or cold, seeding) replica, or forward to the
+     * first replica that accepts it. A forwarded write is acknowledged when one replica applies.
      */
     private void write(byte[] key, int opcode, byte[] delta) {
         ensureOpen();
@@ -465,8 +563,13 @@ public final class Store implements StoreBackend, AutoCloseable {
             throw new StoreUnavailableException("no live replica for key " + describe(key));
         }
         ByteKey byteKey = new ByteKey(key);
+        boolean selfReplica = replicas.contains(selfId);
+        // A replica applies a write at any readiness: the apply is an idempotent CRDT merge, and
+        // readiness gates only read-serving. A cold (UNBOOTSTRAPPED) replica seeds on the first
+        // write it accepts.
+        boolean selfApplies = selfReplica;
         ReplicationTicket ticket = new ReplicationTicket(opId, byteKey, replicas.size(),
-                replicas.contains(selfId) ? selfId : null);
+                selfApplies ? selfId : null);
         tickets.put(opId, ticket);
         lastWrite.put(byteKey, ticket);
         if (ticket.settled()) {
@@ -474,42 +577,72 @@ public final class Store implements StoreBackend, AutoCloseable {
             tickets.remove(opId, ticket);
         }
 
-        if (replicas.contains(selfId)) {
+        if (selfApplies) {
+            // Applying a write makes this replica READY: it seeds a cold shard on the first
+            // write, or converges a shard it is still fetching.
+            readiness.markReady(shard);
             applyAndReplicate(key, opId, opcode, delta);
             return;
         }
-        String first = replicas.get(0);
-        CompletableFuture<Void> ack = new CompletableFuture<>();
-        pendingAcks.put(opId, ack);
-        if (!services.send(first, new WireMessage.StoreOp(opId, key, opcode, delta))) {
-            pendingAcks.remove(opId);
-            release(ticket);
-            throw new StoreUnavailableException(
-                    "cannot reach replica " + first + " for key " + describe(key));
+        // Not a local applier: forward to the first replica that accepts the write.
+        forwardOrSeed(key, opId, opcode, delta, replicas, ticket);
+    }
+
+    /**
+     * Forwards a raw op to each live replica in hash order until one applies it (and acks). This
+     * is only reached when this node is <em>not</em> a replica of the key's shard, so if no
+     * replica accepts, the write throws {@link StoreUnavailableException} rather than applying
+     * locally.
+     */
+    private void forwardOrSeed(byte[] key, WireMessage.StoreOpId opId, int opcode, byte[] delta,
+            List<String> replicas, ReplicationTicket ticket) {
+        WireMessage.StoreOp op = new WireMessage.StoreOp(opId, key, opcode, delta);
+        for (String replica : replicas) {
+            if (replica.equals(selfId)) {
+                continue;
+            }
+            if (forwardToReplica(replica, op, ticket)) {
+                return;
+            }
         }
-        try {
-            ack.get(WRITE_ACK_TIMEOUT_MILLIS, TimeUnit.MILLISECONDS);
-        } catch (TimeoutException e) {
-            pendingAcks.remove(opId);
-            release(ticket);
-            throw new StoreUnavailableException(
-                    "write to " + describe(key) + " timed out awaiting replica " + first, e);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            pendingAcks.remove(opId);
-            release(ticket);
-            throw new StoreUnavailableException("write to " + describe(key) + " interrupted", e);
-        } catch (ExecutionException e) {
-            pendingAcks.remove(opId);
-            release(ticket);
-            throw new StoreUnavailableException(
-                    "replica rejected write to " + describe(key), e.getCause());
+        release(ticket);
+        throw new StoreUnavailableException("no ready replica for key " + describe(key));
+    }
+
+    /**
+     * Sends {@code op} to {@code replica} and waits for that replica's ack. Returns {@code true}
+     * when the replica applied (acked {@code ok}); {@code false} when it refused as not-ready,
+     * was unreachable, or did not answer in time — the caller then tries the next replica.
+     */
+    private boolean forwardToReplica(String replica, WireMessage.StoreOp op,
+            ReplicationTicket ticket) {
+        if (!services.send(replica, op)) {
+            return false;
         }
+        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(WRITE_ACK_TIMEOUT_MILLIS);
+        synchronized (ticket.monitor) {
+            while (!ticket.hasResponded(replica)) {
+                long remaining = deadline - System.nanoTime();
+                if (remaining <= 0) {
+                    return false;
+                }
+                try {
+                    TimeUnit.NANOSECONDS.timedWait(ticket.monitor, remaining);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new StoreUnavailableException(
+                            "write to " + describe(op.key()) + " interrupted", e);
+                }
+            }
+        }
+        return ticket.acked(replica);
     }
 
     /**
      * Applies a raw op locally with its origin, snapshots the resulting entry, and replicates the
-     * full state to every other live replica of the key's shard.
+     * full state to every other live replica of the key's shard. A replica whose {@code send}
+     * fails is left a bounded hint for replay on reconnect; anti-entropy repairs what a hint
+     * misses.
      */
     private void applyAndReplicate(byte[] key, WireMessage.StoreOpId opId, int opcode,
             byte[] delta) {
@@ -519,9 +652,14 @@ public final class Store implements StoreBackend, AutoCloseable {
         int shard = ring.shard(key);
         List<String> replicas = ring.replicas(shard, membership.liveStoreNodes());
         for (String replica : replicas) {
-            if (!replica.equals(selfId)) {
-                services.send(replica, new WireMessage.StoreOp(opId, key, StoreOpcode.APPLY_STATE,
-                        body));
+            if (replica.equals(selfId)) {
+                continue;
+            }
+            if (!services.send(replica, new WireMessage.StoreOp(opId, key, StoreOpcode.APPLY_STATE,
+                    body))) {
+                if (snap != null) {
+                    hints.add(replica, snap.toStoreState(0L, key));
+                }
             }
         }
     }
@@ -531,7 +669,18 @@ public final class Store implements StoreBackend, AutoCloseable {
         try {
             if (op.opcode() == StoreOpcode.APPLY_STATE) {
                 backend.mergeEntry(op.key(), EntryState.decodeBody(op.delta()));
+                markReadyOnData(op.key());
             } else {
+                int shard = ring.shard(op.key());
+                if (!ring.isReplica(shard, selfId, membership.liveStoreNodes())) {
+                    // Not a replica: refuse so the coordinator re-routes.
+                    services.send(op.opId().nodeId(),
+                            new WireMessage.StoreOpAck(op.key(), op.opId(), false, NOT_READY));
+                    return;
+                }
+                // Applying a write makes this replica READY: it seeds a cold shard or converges a
+                // shard it is still fetching (the in-flight bootstrap merges the rest on top).
+                readiness.markReady(shard);
                 applyAndReplicate(op.key(), op.opId(), op.opcode(), op.delta());
             }
             services.send(op.opId().nodeId(), new WireMessage.StoreOpAck(op.key(), op.opId(),
@@ -554,14 +703,6 @@ public final class Store implements StoreBackend, AutoCloseable {
                 tickets.remove(ack.opId(), ticket);
             }
         }
-        CompletableFuture<Void> pending = pendingAcks.remove(ack.opId());
-        if (pending != null) {
-            if (ack.ok()) {
-                pending.complete(null);
-            } else {
-                pending.completeExceptionally(new StoreException(String.valueOf(ack.error())));
-            }
-        }
     }
 
     // ---- Read path (Task 13): LOCAL / ONE / MERGED reads, batch reads, read repair ----
@@ -581,10 +722,35 @@ public final class Store implements StoreBackend, AutoCloseable {
         if (mode == ReadMode.MERGED) {
             return mergedRead(key, replicas);
         }
-        if (replicas.contains(selfId)) {
+        if (replicas.contains(selfId) && readiness.isReady(shard)) {
             return backend.snapshotFull(key);
         }
-        return readFromReplica(key, replicas.get(0), mode);
+        return readFromReadyReplica(key, replicas, mode);
+    }
+
+    /**
+     * Routes a {@code LOCAL}/{@code ONE} read to the first replica that is {@code READY}, in hash
+     * order. A replica that answers "not ready" (or is unreachable) is skipped; if none is ready
+     * and reachable the read throws {@link StoreUnavailableException} — never a silent "not found".
+     */
+    private EntryState readFromReadyReplica(byte[] key, List<String> replicas, ReadMode mode) {
+        StoreUnavailableException last = null;
+        for (String replica : replicas) {
+            if (replica.equals(selfId)) {
+                continue; // self is not READY here (checked by the caller)
+            }
+            try {
+                return readFromReplica(key, replica, mode);
+            } catch (NotReadyException e) {
+                continue; // not a read target; try the next replica
+            } catch (StoreUnavailableException e) {
+                last = e; // unreachable or timed out; try the next replica
+            }
+        }
+        if (last != null) {
+            throw last;
+        }
+        throw new StoreUnavailableException("no ready replica for key " + describe(key));
     }
 
     /** Queries one replica for the full entry state, awaiting its {@code StoreReadReply}. */
@@ -625,15 +791,21 @@ public final class Store implements StoreBackend, AutoCloseable {
         EntryState merged = null;
         int reached = 0;
         List<ReplicaState> states = new ArrayList<>(replicas.size());
+        int shard = ring.shard(key);
         for (String replica : replicas) {
             EntryState state;
             if (replica.equals(selfId)) {
+                if (!readiness.isReady(shard)) {
+                    continue; // self is not a read target
+                }
                 state = backend.snapshotFull(key);
                 reached++;
             } else {
                 try {
                     state = readFromReplica(key, replica, ReadMode.MERGED);
                     reached++;
+                } catch (NotReadyException e) {
+                    continue; // not a read target
                 } catch (StoreUnavailableException e) {
                     continue; // unreachable: merge what is reachable; anti-entropy repairs later
                 }
@@ -642,7 +814,7 @@ public final class Store implements StoreBackend, AutoCloseable {
             merged = EntryState.merge(merged, state);
         }
         if (reached == 0) {
-            throw new StoreUnavailableException("no reachable replica for key " + describe(key));
+            throw new StoreUnavailableException("no reachable ready replica for key " + describe(key));
         }
         for (ReplicaState replica : states) {
             if (replica.replica.equals(selfId) || merged == null
@@ -664,7 +836,12 @@ public final class Store implements StoreBackend, AutoCloseable {
             if (replicas.isEmpty()) {
                 throw new StoreUnavailableException("no live replica for key " + describe(key));
             }
-            String target = replicas.contains(selfId) ? selfId : replicas.get(0);
+            String target;
+            if (replicas.contains(selfId) && readiness.isReady(shard)) {
+                target = selfId;
+            } else {
+                target = replicas.get(0);
+            }
             byReplica.computeIfAbsent(target, ignored -> new ArrayList<>()).add(key);
         }
         Map<ByteKey, byte[]> values = new java.util.HashMap<>();
@@ -712,8 +889,13 @@ public final class Store implements StoreBackend, AutoCloseable {
             int mapped = Math.min(batch.size(), reply.entries().size());
             for (int i = 0; i < mapped; i++) {
                 byte[] key = batch.get(i);
-                values.put(new ByteKey(key),
-                        valueOf(key, toEntryState(reply.entries().get(i), key)));
+                try {
+                    values.put(new ByteKey(key),
+                            valueOf(key, toEntryState(reply.entries().get(i), key)));
+                } catch (NotReadyException e) {
+                    throw new StoreUnavailableException(
+                            "no ready replica for key " + describe(key), e);
+                }
             }
             if (reply.truncated()) {
                 // The replica answered fewer keys than requested; re-request the remainder.
@@ -790,6 +972,13 @@ public final class Store implements StoreBackend, AutoCloseable {
 
     /** Reads the local entry as a {@code StoreReadReply}, absent keys reporting {@code found=false}. */
     private WireMessage.StoreReadReply readReply(long requestId, byte[] key) {
+        int shard = ring.shard(key);
+        if (!readiness.isReady(shard)) {
+            // Not ready: refuse with a reserved type so the requester re-routes instead of
+            // mistaking our absence of data for "not found".
+            return new WireMessage.StoreReadReply(requestId, false, NOT_READY_TYPE, EMPTY,
+                    EMPTY, EMPTY, StoreEntry.NO_DEADLINE);
+        }
         EntryState snap = backend.snapshotFull(key);
         if (snap == null) {
             return new WireMessage.StoreReadReply(requestId, false, CrdtType.BYTES.id(), EMPTY,
@@ -818,6 +1007,7 @@ public final class Store implements StoreBackend, AutoCloseable {
     private void handleState(String from, WireMessage.StoreState state) {
         try {
             backend.merge(state);
+            markReadyOnData(state.key());
         } catch (RuntimeException e) {
             LOG.log(System.Logger.Level.WARNING,
                     "[" + selfId + "] failed to merge store state from " + from + ": " + e);
@@ -826,6 +1016,9 @@ public final class Store implements StoreBackend, AutoCloseable {
 
     /** Converts a {@code StoreReadReply} into the entry state it carries (null when absent). */
     private static EntryState toEntryState(WireMessage.StoreReadReply reply, byte[] key) {
+        if (reply.type() == NOT_READY_TYPE) {
+            throw new NotReadyException();
+        }
         if (!reply.found()) {
             return null;
         }
@@ -910,6 +1103,9 @@ public final class Store implements StoreBackend, AutoCloseable {
         if (repliedTo.add(from)) {
             sendHello(from);
         }
+        // A newly enabled peer changes the live set and therefore the replica sets: re-derive
+        // readiness for every shard.
+        reconcileReadiness();
     }
 
     private void sendHello(String peer) {
@@ -959,12 +1155,191 @@ public final class Store implements StoreBackend, AutoCloseable {
             return;
         }
         membership.tick(services.alivePeers(), services.deadPeers());
+        reconcileReadiness();
     }
 
     /** Removes a ticket from both the per-op and per-key maps once it is no longer needed. */
     private void release(ReplicationTicket ticket) {
         tickets.remove(ticket.opId, ticket);
         lastWrite.remove(ticket.key, ticket);
+    }
+
+    // ---- Readiness and bootstrap ----
+
+    /**
+     * Re-derives every shard's readiness from the current live set. A shard this node is no longer
+     * a replica of stops serving ({@code UNBOOTSTRAPPED}, data kept as a bootstrap donor); a shard
+     * it is a replica of but does not yet hold is either marked {@code READY} (a true single-node
+     * store, the only holder) or bootstrapped from a ready donor. A cold shard — no ready donor —
+     * stays {@code UNBOOTSTRAPPED} until the first write seeds it.
+     */
+    private void reconcileReadiness() {
+        if (closed) {
+            return;
+        }
+        Set<String> live = membership.liveStoreNodes();
+        boolean alone = live.size() == 1;
+        for (int shard = 0; shard < options.shardCount(); shard++) {
+            boolean replica = ring.isReplica(shard, selfId, live);
+            if (!replica) {
+                if (readiness.state(shard) != ShardReadiness.State.UNBOOTSTRAPPED) {
+                    readiness.reset(shard);
+                    abandonSync(shard);
+                }
+                continue;
+            }
+            ShardReadiness.State state = readiness.state(shard);
+            if (state == ShardReadiness.State.READY || state == ShardReadiness.State.SYNCING) {
+                continue;
+            }
+            if (alone && services.configuredPeers().isEmpty()) {
+                // A true single-node store is the only holder: nothing to fetch.
+                readiness.markReady(shard);
+            } else if (!alone) {
+                bootstrapShard(shard);
+            }
+        }
+    }
+
+    /**
+     * Begins fetching {@code shard} from a ready replica: mark {@code SYNCING}, pick the first
+     * other replica in hash order as donor, and send a {@code StoreRangeSync(reason=REQUEST,
+     * phase=BEGIN)}. If the donor is unreachable the shard stays {@code SYNCING} and is retried on
+     * the donor's reconnect; if the donor answers {@code NAK} (it is not ready either) the shard
+     * returns to {@code UNBOOTSTRAPPED} (cold).
+     */
+    private void bootstrapShard(int shard) {
+        Set<String> live = membership.liveStoreNodes();
+        String donor = null;
+        for (String replica : ring.replicas(shard, live)) {
+            if (!replica.equals(selfId)) {
+                donor = replica;
+                break;
+            }
+        }
+        if (donor == null) {
+            return; // no donor candidate; the caller leaves it cold or marks it ready
+        }
+        readiness.markSyncing(shard);
+        long syncId = syncSeq.incrementAndGet();
+        pendingSyncs.put(syncId, new PendingSync(shard, donor));
+        services.send(donor, new WireMessage.StoreRangeSync(syncId, REASON_REQUEST, shard, 1,
+                PHASE_BEGIN, List.of()));
+    }
+
+    /** Retries a pending bootstrap whose donor {@code peer} just reconnected. */
+    private void retryBootstraps(String peer) {
+        for (Map.Entry<Long, PendingSync> entry : List.copyOf(pendingSyncs.entrySet())) {
+            PendingSync pending = entry.getValue();
+            if (pending.donor.equals(peer)) {
+                services.send(peer, new WireMessage.StoreRangeSync(entry.getKey(), REASON_REQUEST,
+                        pending.shard, 1, PHASE_BEGIN, List.of()));
+            }
+        }
+    }
+
+    /** Drops any in-flight sync for {@code shard} (the node left the shard's replica set). */
+    private void abandonSync(int shard) {
+        pendingSyncs.entrySet().removeIf(entry -> entry.getValue().shard == shard);
+    }
+
+    /** Marks {@code key}'s shard {@code READY} if this node is a replica and it was not bootstrapped. */
+    private void markReadyOnData(byte[] key) {
+        int shard = ring.shard(key);
+        if (ring.isReplica(shard, selfId, membership.liveStoreNodes())
+                && readiness.state(shard) == ShardReadiness.State.UNBOOTSTRAPPED) {
+            readiness.markReady(shard);
+        }
+    }
+
+    /** Handles a {@code StoreRangeSync}: a bootstrap request (donor side) or a stream (requester side). */
+    private void handleRangeSync(String from, WireMessage.StoreRangeSync sync) {
+        if (sync.reason() == REASON_REQUEST && sync.phase() == PHASE_BEGIN) {
+            serveBootstrap(from, sync);
+            return;
+        }
+        PendingSync pending = pendingSyncs.get(sync.syncId());
+        if (pending == null) {
+            return; // unknown or late frame; ignore
+        }
+        if (sync.phase() == PHASE_ENTRIES) {
+            for (WireMessage.StoreState state : sync.entries()) {
+                try {
+                    backend.merge(state);
+                } catch (RuntimeException e) {
+                    LOG.log(System.Logger.Level.WARNING,
+                            "[" + selfId + "] failed to merge bootstrap entry from " + from
+                                    + ": " + e);
+                }
+            }
+        } else if (sync.phase() == PHASE_END) {
+            pendingSyncs.remove(sync.syncId(), pending);
+            for (int shard = sync.shardFrom(); shard < sync.shardFrom() + sync.shardCount(); shard++) {
+                readiness.markReady(shard);
+            }
+            services.send(from, new WireMessage.StoreRangeSyncAck(sync.syncId(), sync.shardFrom(),
+                    sync.shardCount(), PHASE_END));
+        }
+    }
+
+    /** Serves a bootstrap request: streams the requested shards in bounded, key-ordered pages. */
+    private void serveBootstrap(String from, WireMessage.StoreRangeSync sync) {
+        int shardFrom = sync.shardFrom();
+        int count = sync.shardCount();
+        if (count < 1 || shardFrom < 0 || shardFrom + count > options.shardCount()) {
+            return; // malformed range
+        }
+        for (int shard = shardFrom; shard < shardFrom + count; shard++) {
+            if (!readiness.isReady(shard)) {
+                // Not ready: refuse so the requester stays cold and its first write seeds.
+                services.send(from, new WireMessage.StoreRangeSyncAck(sync.syncId(), shardFrom,
+                        count, PHASE_NAK));
+                return;
+            }
+        }
+        long syncId = sync.syncId();
+        int limit = options.maxBatchKeys();
+        for (int shard = shardFrom; shard < shardFrom + count; shard++) {
+            int offset = 0;
+            while (true) {
+                List<WireMessage.StoreState> batch = backend.rangeStates(shard, offset, limit,
+                        syncId);
+                if (batch.isEmpty()) {
+                    break;
+                }
+                services.send(from, new WireMessage.StoreRangeSync(syncId, REASON_REQUEST,
+                        shardFrom, count, PHASE_ENTRIES, batch));
+                if (batch.size() < limit) {
+                    break;
+                }
+                offset += limit;
+            }
+        }
+        services.send(from, new WireMessage.StoreRangeSync(syncId, REASON_REQUEST, shardFrom,
+                count, PHASE_END, List.of()));
+    }
+
+    /** Handles a {@code StoreRangeSyncAck}: a donor's {@code NAK} aborts a bootstrap. */
+    private void handleRangeSyncAck(String from, WireMessage.StoreRangeSyncAck ack) {
+        if (ack.phase() == PHASE_NAK) {
+            PendingSync pending = pendingSyncs.remove(ack.syncId());
+            // A NAK is stale if the shard was seeded (or fetched) while the request was in
+            // flight: only an in-progress bootstrap returns the shard to UNBOOTSTRAPPED.
+            if (pending != null && readiness.state(pending.shard) == ShardReadiness.State.SYNCING) {
+                readiness.reset(pending.shard);
+            }
+        }
+    }
+
+    /** A bootstrap in flight: the shard being fetched and the donor streaming it. */
+    private record PendingSync(int shard, String donor) {
+    }
+
+    /** A read target answered "not ready"; the requester tries the next replica. */
+    private static final class NotReadyException extends RuntimeException {
+        NotReadyException() {
+            super("not ready");
+        }
     }
 
     // ---- Replication ticket ----
@@ -996,9 +1371,22 @@ public final class Store implements StoreBackend, AutoCloseable {
         void respond(String replica, boolean ok) {
             synchronized (monitor) {
                 responded.add(replica);
-                if (ok && acked.add(replica)) {
-                    monitor.notifyAll();
+                if (ok) {
+                    acked.add(replica);
                 }
+                monitor.notifyAll();
+            }
+        }
+
+        boolean hasResponded(String replica) {
+            synchronized (monitor) {
+                return responded.contains(replica);
+            }
+        }
+
+        boolean acked(String replica) {
+            synchronized (monitor) {
+                return acked.contains(replica);
             }
         }
 

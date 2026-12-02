@@ -598,6 +598,21 @@ final class KeyspaceBackend implements StoreBackend {
     }
 
     /**
+     * Snapshots a bounded, key-ordered page of shard {@code shard} as {@code StoreState} frames for
+     * a range-sync bootstrap. The page is {@code [offset, offset + limit)} of the shard's entries
+     * sorted by unsigned key bytes; {@link Keyspace#entries} copies and sorts the shard's entries
+     * without holding a global lock, so a donor scan is paced and never blocks other keys.
+     */
+    List<WireMessage.StoreState> rangeStates(int shard, int offset, int limit, long syncId) {
+        List<StoreEntry> entries = keyspace.entries(shard, offset, limit);
+        List<WireMessage.StoreState> states = new ArrayList<>(entries.size());
+        for (StoreEntry entry : entries) {
+            states.add(EntryState.snapshot(entry).toStoreState(syncId, entry.key().bytes()));
+        }
+        return states;
+    }
+
+    /**
      * Closes the backing {@link Keyspace}, freeing every entry's off-heap state and the allocator.
      * Idempotent. Package-private: only the owning {@link Store} (which owns this backend) closes
      * it, as part of the node lifecycle.
