@@ -598,18 +598,26 @@ final class KeyspaceBackend implements StoreBackend {
     }
 
     /**
-     * Snapshots a bounded, key-ordered page of shard {@code shard} as {@code StoreState} frames for
-     * a range-sync bootstrap. The page is {@code [offset, offset + limit)} of the shard's entries
-     * sorted by unsigned key bytes; {@link Keyspace#entries} copies and sorts the shard's entries
-     * without holding a global lock, so a donor scan is paced and never blocks other keys.
+     * Snapshots the key bytes of shard {@code shard} in stable unsigned-key order. The sorted key
+     * list is a snapshot: a donor pages over it by index, so a concurrent write to the shard
+     * cannot shift the order and make the pagination skip a key.
      */
-    List<WireMessage.StoreState> rangeStates(int shard, int offset, int limit, long syncId) {
-        List<StoreEntry> entries = keyspace.entries(shard, offset, limit);
-        List<WireMessage.StoreState> states = new ArrayList<>(entries.size());
+    List<byte[]> shardKeys(int shard) {
+        List<StoreEntry> entries = keyspace.entries(shard, 0, Integer.MAX_VALUE);
+        List<byte[]> keys = new ArrayList<>(entries.size());
         for (StoreEntry entry : entries) {
-            states.add(EntryState.snapshot(entry).toStoreState(syncId, entry.key().bytes()));
+            keys.add(entry.key().bytes());
         }
-        return states;
+        return keys;
+    }
+
+    /**
+     * Snapshots {@code key} as a {@code StoreState} for a range sync, or {@code null} when the key
+     * is absent (e.g. removed concurrently with the donor scan).
+     */
+    WireMessage.StoreState snapshotForSync(byte[] key, long syncId) {
+        EntryState snap = snapshotFull(key);
+        return snap == null ? null : snap.toStoreState(syncId, key);
     }
 
     /**

@@ -6,6 +6,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.LongSupplier;
@@ -15,21 +16,24 @@ import org.openmesh.vm.transport.WireMessage;
  * A bounded, per-target buffer of anti-entropy hints.
  *
  * <p>A hint is the full {@link WireMessage.StoreState} of an entry that was applied locally but
- * could not be replicated to a target replica (its {@code send} failed). Replaying a hint is just
- * sending the {@code StoreState} back to the target, whose merge is idempotent and commutative, so
- * a replay that races a later delta still converges. Hints are an optimization: anti-entropy is
- * the fallback that repairs anything a dropped hint missed.</p>
+ * could not be replicated to a target replica (its {@code send} failed, or the replica was not
+ * live). Replaying a hint is just sending the {@code StoreState} back to the target, whose merge is
+ * idempotent and commutative, so a replay that races a later delta still converges. Hints are an
+ * optimization: anti-entropy is the fallback that repairs anything a dropped hint missed.</p>
  *
  * <p>Hints are bounded by a global count and a global byte budget; the oldest hint is dropped
  * first (oldest across targets, by expiry stamp, which is monotonic for a monotonic clock). Each
- * hint expires after the configured TTL; expiry is lazy — it runs before {@link #add} and
- * {@link #drain} — so an expired hint is never replayed, and the buffer never grows without
- * bound. {@link #discard} drops a target's hints outright, used when the target reconnects as
- * fenced (or restarted) and its queued deltas must not be replayed.</p>
+ * hint expires after the configured TTL; expiry is lazy (before {@link #add} and {@link #drain})
+ * and swept by the node-owned maintenance task. {@link #discard} drops a target's hints outright,
+ * used when the target reconnects as fenced (or restarted) and its queued deltas must not be
+ * replayed.</p>
  *
- * <p>Thread safety: every method may run on a different thread. The per-target deques are
- * guarded by their own monitor; the global count and byte totals are atomics. A caller observes
- * an approximate total at any instant, which is sufficient for a soft budget.</p>
+ * <p>Thread safety: the global count and byte totals are atomics. A target's queue is mutated only
+ * through {@link ConcurrentHashMap#compute}/{@link ConcurrentHashMap#computeIfPresent} (which hold
+ * the bin lock) or, for {@link #drain}/{@link #discard}, a {@code remove} that takes exclusive
+ * ownership of the queue, so {@link #expire} can never drop a hint that a concurrent {@link #add}
+ * just re-inserted, and {@code dropOldest} re-fetches its target under the bin lock rather than
+ * dereferencing a stale queue.</p>
  */
 final class HintStore {
 
@@ -75,12 +79,15 @@ final class HintStore {
         if (size > maxBytes) {
             return; // a single oversized hint can never fit
         }
-        ArrayDeque<Hint> queue = hints.computeIfAbsent(target, ignored -> new ArrayDeque<>());
-        synchronized (queue) {
-            queue.addLast(new Hint(state, now + ttlMillis, size));
+        hints.compute(target, (key, queue) -> {
+            ArrayDeque<Hint> q = queue == null ? new ArrayDeque<>() : queue;
+            synchronized (q) {
+                q.addLast(new Hint(state, now + ttlMillis, size));
+            }
             count.incrementAndGet();
             bytes.addAndGet(size);
-        }
+            return q;
+        });
         enforceBounds();
     }
 
@@ -136,22 +143,20 @@ final class HintStore {
     }
 
     private void expire(long now) {
-        List<String> emptied = new ArrayList<>();
-        for (Map.Entry<String, ArrayDeque<Hint>> entry : hints.entrySet()) {
-            ArrayDeque<Hint> queue = entry.getValue();
-            synchronized (queue) {
-                while (!queue.isEmpty() && queue.peekFirst().expiresAt <= now) {
-                    Hint hint = queue.pollFirst();
-                    count.decrementAndGet();
-                    bytes.addAndGet(-hint.size);
+        for (String target : List.copyOf(hints.keySet())) {
+            // computeIfPresent holds the bin lock, so the drop-expired-and-remove-if-empty is
+            // atomic with respect to a concurrent add for the same target: an add that re-fills
+            // the queue either runs before this (queue non-empty, kept) or after (fresh queue).
+            hints.computeIfPresent(target, (key, queue) -> {
+                synchronized (queue) {
+                    while (!queue.isEmpty() && queue.peekFirst().expiresAt <= now) {
+                        Hint hint = queue.pollFirst();
+                        count.decrementAndGet();
+                        bytes.addAndGet(-hint.size);
+                    }
+                    return queue.isEmpty() ? null : queue;
                 }
-                if (queue.isEmpty()) {
-                    emptied.add(entry.getKey());
-                }
-            }
-        }
-        for (String target : emptied) {
-            hints.remove(target);
+            });
         }
     }
 
@@ -181,18 +186,21 @@ final class HintStore {
         if (oldestTarget == null) {
             return false;
         }
-        ArrayDeque<Hint> queue = hints.get(oldestTarget);
-        synchronized (queue) {
-            Hint removed = queue.pollFirst();
-            if (removed != null) {
-                count.decrementAndGet();
-                bytes.addAndGet(-removed.size);
+        AtomicBoolean dropped = new AtomicBoolean(false);
+        // Re-resolve the target under the bin lock: the queue may have been drained or expired
+        // since the peek above, so a plain get() could be null or already-empty.
+        hints.computeIfPresent(oldestTarget, (key, queue) -> {
+            synchronized (queue) {
+                if (!queue.isEmpty()) {
+                    Hint removed = queue.pollFirst();
+                    count.decrementAndGet();
+                    bytes.addAndGet(-removed.size);
+                    dropped.set(true);
+                }
+                return queue.isEmpty() ? null : queue;
             }
-            if (queue.isEmpty()) {
-                hints.remove(oldestTarget, queue);
-            }
-        }
-        return true;
+        });
+        return dropped.get();
     }
 
     /** Rough retained-byte estimate for a {@code StoreState}: the array payloads plus overhead. */

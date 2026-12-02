@@ -30,6 +30,7 @@ final class StoreCluster implements AutoCloseable {
     private final Set<String> blocked = ConcurrentHashMap.newKeySet();
     private final Set<String> down = ConcurrentHashMap.newKeySet();
     private final Set<String> dead = ConcurrentHashMap.newKeySet();
+    private final Set<String> notAlive = ConcurrentHashMap.newKeySet();
     private final List<WireMessage> sent = new CopyOnWriteArrayList<>();
     private final ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor(r -> {
         Thread thread = new Thread(r, "store-cluster-timer");
@@ -112,6 +113,14 @@ final class StoreCluster implements AutoCloseable {
     void markAlive(String... peers) {
         for (String peer : peers) {
             dead.remove(peer);
+            notAlive.remove(peer);
+        }
+    }
+
+    /** Marks {@code peers} enabled-but-not-alive: excluded from the live set, not declared dead. */
+    void markNotAlive(String... peers) {
+        for (String peer : peers) {
+            notAlive.add(peer);
         }
     }
 
@@ -181,6 +190,7 @@ final class StoreCluster implements AutoCloseable {
         public Set<String> alivePeers() {
             Set<String> alive = new HashSet<>(others);
             alive.removeAll(dead);
+            alive.removeAll(notAlive);
             return Set.copyOf(alive);
         }
 
