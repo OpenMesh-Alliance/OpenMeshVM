@@ -143,6 +143,9 @@ public final class Store implements StoreBackend, AutoCloseable {
     private final ShardReadiness readiness;
     private final ClusterStore clusterStore;
 
+    /** Shard-scoped anti-entropy and repair, driven by the maintenance scheduler (Task 15). */
+    private final AntiEntropy antiEntropy;
+
     /** Monotonic per-process origin sequence; each write consumes one. Starts at 1. */
     private final AtomicLong opSeq = new AtomicLong();
     /** Monotonic request id for the counter read-back. */
@@ -180,6 +183,9 @@ public final class Store implements StoreBackend, AutoCloseable {
     /** Periodic maintenance: hint expiry sweep and stale-bootstrap cleanup. */
     private ScheduledFuture<?> maintenanceTask;
 
+    /** The next scheduled anti-entropy round (self-rescheduling with jitter). */
+    private ScheduledFuture<?> antiEntropyTask;
+
     private volatile boolean started;
     private volatile boolean closed;
 
@@ -196,6 +202,8 @@ public final class Store implements StoreBackend, AutoCloseable {
         this.wasReplica = new boolean[options.shardCount()];
         this.hints = new HintStore(options.hintTtl().toMillis(), MAX_HINTS, MAX_HINT_BYTES);
         this.clusterStore = new ClusterStore(this, options);
+        this.antiEntropy = new AntiEntropy(options, selfId, ring, membership, readiness, backend,
+                services, this::markReadyOnData, syncSeq);
     }
 
     /** Marks the store started. Nothing else to start; timers and anti-entropy arrive later. */
@@ -213,6 +221,28 @@ public final class Store implements StoreBackend, AutoCloseable {
         } catch (RejectedExecutionException e) {
             LOG.log(System.Logger.Level.DEBUG,
                     "[" + selfId + "] store maintenance sweep skipped during shutdown");
+        }
+        // Anti-entropy: one round per live peer every antiEntropyInterval, jittered per round so
+        // peers do not exchange in lockstep. Each round is a one-shot that re-schedules itself.
+        scheduleAntiEntropyRound();
+    }
+
+    /** Schedules the next anti-entropy round with per-round jitter, storing its future for cancel. */
+    private void scheduleAntiEntropyRound() {
+        if (closed) {
+            return;
+        }
+        long interval = options.antiEntropyInterval().toMillis();
+        long jitter = interval <= 1 ? 0
+                : java.util.concurrent.ThreadLocalRandom.current().nextLong(0, interval / 2 + 1);
+        try {
+            antiEntropyTask = services.maintenanceScheduler().schedule(() -> {
+                antiEntropy.runRound();
+                scheduleAntiEntropyRound();
+            }, interval + jitter, TimeUnit.MILLISECONDS);
+        } catch (RejectedExecutionException e) {
+            LOG.log(System.Logger.Level.DEBUG,
+                    "[" + selfId + "] store anti-entropy round skipped during shutdown");
         }
     }
 
@@ -239,6 +269,16 @@ public final class Store implements StoreBackend, AutoCloseable {
     /** Test/observability hook: whether {@code shard} is {@code READY} on this node. */
     boolean isShardReady(int shard) {
         return readiness.isReady(shard);
+    }
+
+    /** Test/observability hook: runs one anti-entropy exchange with {@code peer}. */
+    void runAntiEntropyOnce(String peer) {
+        antiEntropy.runOnce(peer);
+    }
+
+    /** Test/observability hook: in-flight anti-entropy exchanges plus key-digest accumulators. */
+    int antiEntropyPendingCount() {
+        return antiEntropy.pendingCount();
     }
 
     // ---- Membership and session events, fed by the owning node ----
@@ -327,7 +367,24 @@ public final class Store implements StoreBackend, AutoCloseable {
             return;
         }
         if (message instanceof WireMessage.StoreState state) {
-            handleState(from, state);
+            if (state.syncId() != 0) {
+                // Anti-entropy repair (a full state delivered for a mismatching key).
+                antiEntropy.onState(from, state);
+            } else {
+                handleState(from, state);
+            }
+            return;
+        }
+        if (message instanceof WireMessage.StoreShardDigest digest) {
+            antiEntropy.onShardDigest(from, digest);
+            return;
+        }
+        if (message instanceof WireMessage.StoreKeyDigest digest) {
+            antiEntropy.onKeyDigest(from, digest);
+            return;
+        }
+        if (message instanceof WireMessage.StoreStateAck ack) {
+            antiEntropy.onStateAck(from, ack);
             return;
         }
         if (message instanceof WireMessage.StoreRangeSync sync) {
@@ -533,9 +590,9 @@ public final class Store implements StoreBackend, AutoCloseable {
                 local.deltasDropped(),
                 hints.size(),
                 hints.bytes(),
-                local.repairs(),
-                local.repairAgeMillis(),
-                local.digestBytes(),
+                antiEntropy.repairs(),
+                antiEntropy.repairAgeMillis(),
+                antiEntropy.digestBytes(),
                 local.collections(),
                 local.indexBytes(),
                 local.sweeps(),
@@ -556,6 +613,11 @@ public final class Store implements StoreBackend, AutoCloseable {
             maintenanceTask.cancel(false);
             maintenanceTask = null;
         }
+        if (antiEntropyTask != null) {
+            antiEntropyTask.cancel(false);
+            antiEntropyTask = null;
+        }
+        antiEntropy.close();
         for (ScheduledFuture<?> timer : helloTimers.values()) {
             timer.cancel(false);
         }
@@ -1411,17 +1473,18 @@ public final class Store implements StoreBackend, AutoCloseable {
         }
     }
 
-    /** Periodic maintenance: sweep expired hints and abandon stale bootstraps. */
+    /** Periodic maintenance: sweep expired hints, abandon stale bootstraps and anti-entropy exchanges. */
     private void maintenanceSweep() {
         if (closed) {
             return;
         }
         hints.expire();
         expirePendingSyncs();
+        antiEntropy.expire();
     }
 
     /** Marks {@code key}'s shard {@code READY} if this node is a replica and it was not bootstrapped. */
-    private void markReadyOnData(byte[] key) {
+    void markReadyOnData(byte[] key) {
         int shard = ring.shard(key);
         if (ring.isReplica(shard, selfId, membership.liveStoreNodes())
                 && readiness.state(shard) == ShardReadiness.State.UNBOOTSTRAPPED) {
