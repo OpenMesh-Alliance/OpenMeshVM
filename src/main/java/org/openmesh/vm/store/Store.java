@@ -1329,9 +1329,12 @@ public final class Store implements StoreBackend, AutoCloseable {
             if (replica && !was) {
                 if (singleNodeStore) {
                     readiness.markReady(shard);
-                } else if (wasMultiNode) {
-                    // Entered the set via a live-set change in a running cluster: fetch from a
-                    // ready donor. A cold first-connect does not bootstrap — the first write seeds.
+                } else if (wasMultiNode && readiness.state(shard) == ShardReadiness.State.UNBOOTSTRAPPED) {
+                    // Entered the set via a live-set change in a running cluster and genuinely
+                    // needs data: fetch from a ready donor. A READY shard that re-enters (the node
+                    // kept it as a donor while it was alone) stays READY — it must not be dropped
+                    // to SYNCING/UNBOOTSTRAPPED by a re-bootstrap. A cold first-connect does not
+                    // bootstrap either — the first write seeds.
                     bootstrapShard(shard);
                 }
             } else if (!replica && was) {
@@ -1356,6 +1359,11 @@ public final class Store implements StoreBackend, AutoCloseable {
      * returns to {@code UNBOOTSTRAPPED} (cold).
      */
     private void bootstrapShard(int shard) {
+        if (readiness.isReady(shard)) {
+            // Never re-bootstrap a READY shard: it already holds the data, and a NAK from a
+            // cold/restarted donor would otherwise drop it back to UNBOOTSTRAPPED.
+            return;
+        }
         Set<String> live = membership.liveStoreNodes();
         String donor = null;
         for (String replica : ring.replicas(shard, live)) {

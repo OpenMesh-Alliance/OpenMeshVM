@@ -81,6 +81,37 @@ class StoreReadinessTest {
     }
 
     @Test
+    void survivorStaysReadyWhenPeerDiesAndReturns() {
+        try (StoreCluster cluster = new StoreCluster(options(), "a", "b")) {
+            cluster.connect();
+            byte[] key = CollectionKeys.plain(bytes("k"));
+            int shard = new Ring(1024, 2).shard(key);
+
+            // a holds the value; b never receives it (a -> b unreachable), so b is cold.
+            cluster.down("a", "b");
+            cluster.node("a").put(key, bytes("v"));
+            assertTrue(cluster.node("a").isShardReady(shard));
+            assertFalse(cluster.node("b").isShardReady(shard));
+            cluster.up("a", "b");
+
+            // b dies: a is briefly alone, which resets its entering bookkeeping.
+            cluster.markDead("b");
+            cluster.heartbeat("a", "b");
+
+            // b returns cold (restarted, so it would NAK a bootstrap): a re-enters the shard but
+            // must stay READY rather than being dropped to UNBOOTSTRAPPED by a re-bootstrap.
+            cluster.markAlive("b");
+            cluster.hello("a", "b", 2L);
+            cluster.heartbeat("a", "b");
+
+            assertTrue(cluster.node("a").isShardReady(shard),
+                    "the survivor stays READY when the cold peer returns");
+            assertArrayEquals(bytes("v"), cluster.node("a").get(key, ReadMode.ONE),
+                    "the survivor still serves the value without a new write");
+        }
+    }
+
+    @Test
     void enteringReplicaIsSyncingAndDoesNotServeLocalUntilItFetches() {
         try (StoreCluster cluster = new StoreCluster(options(), "a", "b", "c")) {
             cluster.connect();
