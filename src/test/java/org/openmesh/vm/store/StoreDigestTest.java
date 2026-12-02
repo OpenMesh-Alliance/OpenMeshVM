@@ -6,12 +6,15 @@ import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
 import org.junit.jupiter.api.Test;
+import org.openmesh.vm.TestSupport;
 import org.openmesh.vm.transport.WireMessage;
 
 /**
@@ -140,6 +143,11 @@ class StoreDigestTest {
 
             cluster.node("a").runAntiEntropyOnce("b");
 
+            TestSupport.await(Duration.ofSeconds(2),
+                    () -> keys.stream().allMatch(
+                            k -> Arrays.equals(bytes("v"), cluster.node("b").get(k, ReadMode.LOCAL))),
+                    "the chunked exchange repairs every key, so it is resumable to completion");
+
             Set<ByteKey> seen = new HashSet<>();
             boolean sawTerminator = false;
             for (WireMessage.StoreKeyDigest digest : cluster.frames(WireMessage.StoreKeyDigest.class)) {
@@ -174,6 +182,9 @@ class StoreDigestTest {
             long before = cluster.frames(WireMessage.StoreState.class).stream()
                     .filter(state -> state.syncId() != 0).count();
             cluster.node("a").runAntiEntropyOnce("b");
+            TestSupport.await(Duration.ofSeconds(2),
+                    () -> cluster.node("a").antiEntropyPendingCount() == 0,
+                    "the equal-root exchange completes");
             long after = cluster.frames(WireMessage.StoreState.class).stream()
                     .filter(state -> state.syncId() != 0).count();
 

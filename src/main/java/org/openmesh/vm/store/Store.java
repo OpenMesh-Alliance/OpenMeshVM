@@ -12,6 +12,8 @@ import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
@@ -146,6 +148,10 @@ public final class Store implements StoreBackend, AutoCloseable {
     /** Shard-scoped anti-entropy and repair, driven by the maintenance scheduler (Task 15). */
     private final AntiEntropy antiEntropy;
 
+    /** Dedicated executor for off-heap keyspace scans (digests and repair), so a scan never blocks
+     * the per-peer data queue or the single-thread maintenance scheduler. Closed with the store. */
+    private final ExecutorService scanExecutor;
+
     /** Monotonic per-process origin sequence; each write consumes one. Starts at 1. */
     private final AtomicLong opSeq = new AtomicLong();
     /** Monotonic request id for the counter read-back. */
@@ -202,8 +208,9 @@ public final class Store implements StoreBackend, AutoCloseable {
         this.wasReplica = new boolean[options.shardCount()];
         this.hints = new HintStore(options.hintTtl().toMillis(), MAX_HINTS, MAX_HINT_BYTES);
         this.clusterStore = new ClusterStore(this, options);
+        this.scanExecutor = Executors.newVirtualThreadPerTaskExecutor();
         this.antiEntropy = new AntiEntropy(options, selfId, ring, membership, readiness, backend,
-                services, this::markReadyOnData, syncSeq);
+                services, this::markReadyOnData, syncSeq, scanExecutor);
     }
 
     /** Marks the store started. Nothing else to start; timers and anti-entropy arrive later. */
@@ -274,6 +281,16 @@ public final class Store implements StoreBackend, AutoCloseable {
     /** Test/observability hook: runs one anti-entropy exchange with {@code peer}. */
     void runAntiEntropyOnce(String peer) {
         antiEntropy.runOnce(peer);
+    }
+
+    /** Test/observability hook: runs a full anti-entropy round over every live peer. */
+    void runAntiEntropyRound() {
+        antiEntropy.runRound();
+    }
+
+    /** Test/observability hook: shortens the exchange timeout so retries can be observed quickly. */
+    void setAntiEntropyExchangeTimeoutMillis(long millis) {
+        antiEntropy.setExchangeTimeoutMillis(millis);
     }
 
     /** Test/observability hook: in-flight anti-entropy exchanges plus key-digest accumulators. */
@@ -618,6 +635,7 @@ public final class Store implements StoreBackend, AutoCloseable {
             antiEntropyTask = null;
         }
         antiEntropy.close();
+        scanExecutor.shutdownNow();
         for (ScheduledFuture<?> timer : helloTimers.values()) {
             timer.cancel(false);
         }

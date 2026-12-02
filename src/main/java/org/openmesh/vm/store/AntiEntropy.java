@@ -7,6 +7,8 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 import org.openmesh.vm.transport.WireMessage;
@@ -31,17 +33,25 @@ import org.openmesh.vm.transport.WireMessage;
  * differently is pushed both ways and merged idempotently. A delete is repaired as a tombstone
  * because the state hash covers the liveness stamp and the merge resolves it by HLC.</p>
  *
- * <p>Anti-entropy is paced against outbound pressure ({@code send} returning {@code false} retries
- * briefly and then gives up until the next round), and its pending work — the outstanding shard
- * digests and the in-progress key-digest accumulators — is bounded by the exchange timeout and
- * cleared on close.</p>
+ * <p><strong>Threading.</strong> The message handlers ({@link #onShardDigest}, {@link #onKeyDigest},
+ * {@link #onState}) run on the peer's inbound data-queue thread, which must never block on a full
+ * keyspace scan. They therefore do the minimal bookkeeping inline (correlating the reply, buffering
+ * a bounded key-digest page) and offload every O(keys) scan — the shard digest, the key-digest
+ * pages, and the repair scan — to a dedicated {@link ExecutorService} the owning store provides and
+ * shuts down. The scan is chunked and checks {@link #closed} so a close interrupts it, and it
+ * retries only briefly against a full outbound queue.</p>
+ *
+ * <p><strong>Bounding.</strong> Pending work — the outstanding shard digests and the in-progress
+ * key-digest accumulators — is bounded by one exchange per peer and the exchange timeout
+ * ({@link #setExchangeTimeoutMillis}), which {@link #runRound} enforces each round so a lost reply
+ * is retried within one interval rather than waiting for the hint sweep.</p>
  */
 final class AntiEntropy {
 
     private static final System.Logger LOG = System.getLogger(AntiEntropy.class.getName());
 
-    /** How long an exchange may stay pending before it is abandoned and retried later. */
-    private static final long EXCHANGE_TIMEOUT_MILLIS = 10_000L;
+    /** Default how long an exchange may stay pending before it is abandoned and retried. */
+    static final long DEFAULT_EXCHANGE_TIMEOUT_MILLIS = 10_000L;
 
     /** How many times a paced send retries a full outbound queue before giving up. */
     private static final int SEND_RETRIES = 8;
@@ -59,6 +69,7 @@ final class AntiEntropy {
     private final NodeServices services;
     private final Consumer<byte[]> onData; // markReadyOnData semantics
     private final AtomicLong syncSeq;
+    private final ExecutorService scanExecutor;
 
     /** Outstanding shard-digest exchanges this node initiated, keyed by sync id (for reply
      * correlation and timeout). */
@@ -72,11 +83,14 @@ final class AntiEntropy {
     /** Bytes of key digest this node has sent. */
     private final AtomicLong digestBytes = new AtomicLong();
 
+    /** Exchange timeout, overridable for tests. */
+    private volatile long exchangeTimeoutMillis = DEFAULT_EXCHANGE_TIMEOUT_MILLIS;
+
     private volatile boolean closed;
 
     AntiEntropy(StoreOptions options, String selfId, Ring ring, StoreMembership membership,
             ShardReadiness readiness, KeyspaceBackend backend, NodeServices services,
-            Consumer<byte[]> onData, AtomicLong syncSeq) {
+            Consumer<byte[]> onData, AtomicLong syncSeq, ExecutorService scanExecutor) {
         this.options = Objects.requireNonNull(options, "options");
         this.selfId = Objects.requireNonNull(selfId, "selfId");
         this.ring = Objects.requireNonNull(ring, "ring");
@@ -86,6 +100,7 @@ final class AntiEntropy {
         this.services = Objects.requireNonNull(services, "services");
         this.onData = Objects.requireNonNull(onData, "onData");
         this.syncSeq = Objects.requireNonNull(syncSeq, "syncSeq");
+        this.scanExecutor = Objects.requireNonNull(scanExecutor, "scanExecutor");
     }
 
     /** Initiates one exchange with every live peer. Called on the node's maintenance scheduler. */
@@ -93,6 +108,9 @@ final class AntiEntropy {
         if (closed) {
             return;
         }
+        // Enforce the exchange timeout from the round path, not the hint sweep, so a lost reply
+        // cannot block a peer for minutes.
+        expire();
         for (String peer : membership.liveStoreNodes()) {
             if (peer.equals(selfId)) {
                 continue;
@@ -101,8 +119,8 @@ final class AntiEntropy {
         }
     }
 
-    /** Test/observability hook: initiates a single exchange with {@code peer}, synchronously in an
-     * in-memory router (delivery is inline), so a caller can observe convergence directly. */
+    /** Test/observability hook: initiates a single exchange with {@code peer}. The scan runs on the
+     * scan executor, so an in-memory test observes convergence by awaiting it. */
     void runOnce(String peer) {
         if (closed) {
             return;
@@ -110,32 +128,43 @@ final class AntiEntropy {
         initiate(peer);
     }
 
-    /** Handles a {@code StoreShardDigest}: reply as responder, or compare as initiator. */
+    /** Handles a {@code StoreShardDigest}: correlate the reply inline, then offload the digest scan. */
     void onShardDigest(String from, WireMessage.StoreShardDigest digest) {
         if (closed) {
             return;
         }
         long syncId = digest.syncId();
         boolean isReply = exchanges.remove(syncId) != null;
-        ShardDigest mine = computeDigest(from);
-        if (!isReply) {
-            // A new exchange initiated by the peer: echo our digest back.
-            sendPaced(from, new WireMessage.StoreShardDigest(syncId, mine.root(), mine.shardHashes()));
-        }
-        if (mine.root() == digest.rootHash()) {
-            return; // equal roots: idle silence
-        }
-        long[] theirs = digest.shardHashes();
-        Set<String> live = membership.liveStoreNodes();
-        for (int shard = 0; shard < options.shardCount(); shard++) {
-            if (shard < theirs.length && theirs[shard] != mine.shardHashes()[shard]
-                    && isShared(shard, from, live)) {
-                sendKeyDigest(from, syncId, shard);
+        submit(() -> {
+            if (closed) {
+                return;
             }
-        }
+            ShardDigest mine = computeDigest(from);
+            if (closed) {
+                return;
+            }
+            if (!isReply) {
+                // A new exchange initiated by the peer: echo our digest back.
+                sendPaced(from, new WireMessage.StoreShardDigest(syncId, mine.root(), mine.shardHashes()));
+            }
+            if (mine.root() == digest.rootHash()) {
+                return; // equal roots: idle silence
+            }
+            long[] theirs = digest.shardHashes();
+            Set<String> live = membership.liveStoreNodes();
+            for (int shard = 0; shard < options.shardCount(); shard++) {
+                if (closed) {
+                    return;
+                }
+                if (shard < theirs.length && theirs[shard] != mine.shardHashes()[shard]
+                        && isShared(shard, from, live)) {
+                    sendKeyDigest(from, syncId, shard);
+                }
+            }
+        });
     }
 
-    /** Handles a {@code StoreKeyDigest}: accumulate pages, and repair on the terminator page. */
+    /** Handles a {@code StoreKeyDigest}: buffer the bounded page inline, offload the repair scan. */
     void onKeyDigest(String from, WireMessage.StoreKeyDigest digest) {
         if (closed) {
             return;
@@ -143,10 +172,15 @@ final class AntiEntropy {
         SyncShard key = new SyncShard(digest.syncId(), digest.shard());
         if (digest.cursor() == -1) {
             // Terminator: the peer's key digest is complete (possibly empty — a peer with no keys
-            // sends only the terminator). Repair against whatever was accumulated.
+            // sends only the terminator). Repair against whatever was accumulated, off the queue.
             KeyAcc acc = keyDigests.remove(key);
-            pushDiffs(from, digest.syncId(), digest.shard(),
-                    acc == null ? List.of() : acc.entries);
+            List<WireMessage.StoreKeyDigestEntry> remote = acc == null ? List.of() : acc.entries;
+            submit(() -> {
+                if (closed) {
+                    return;
+                }
+                pushDiffs(from, digest.syncId(), digest.shard(), remote);
+            });
             return;
         }
         keyDigests.compute(key, (ignored, existing) -> {
@@ -180,7 +214,7 @@ final class AntiEntropy {
 
     /** Abandons exchanges and key-digest accumulators that have outlived the exchange timeout. */
     void expire() {
-        long cutoff = System.currentTimeMillis() - EXCHANGE_TIMEOUT_MILLIS;
+        long cutoff = System.currentTimeMillis() - exchangeTimeoutMillis;
         exchanges.entrySet().removeIf(entry -> entry.getValue().startedAtMillis < cutoff);
         keyDigests.entrySet().removeIf(entry -> entry.getValue().startedAtMillis < cutoff);
     }
@@ -190,6 +224,11 @@ final class AntiEntropy {
         closed = true;
         exchanges.clear();
         keyDigests.clear();
+    }
+
+    /** Test hook: shortens the exchange timeout so a retry can be observed quickly. */
+    void setExchangeTimeoutMillis(long millis) {
+        this.exchangeTimeoutMillis = millis;
     }
 
     /** Number of full-state repairs pushed. */
@@ -221,11 +260,26 @@ final class AntiEntropy {
 
     // ---- Internals ----
 
-    /** Computes this node's digest over the shards shared with {@code peer}. */
+    /** Submits a scan task to the scan executor, dropping it when the store is closed. */
+    private void submit(Runnable task) {
+        if (closed) {
+            return;
+        }
+        try {
+            scanExecutor.execute(task);
+        } catch (RejectedExecutionException e) {
+            // The store is closing and the executor is shut down: drop the scan.
+        }
+    }
+
+    /** Computes this node's digest over the shards shared with {@code peer}. Interruptible on close. */
     private ShardDigest computeDigest(String peer) {
         Set<String> live = membership.liveStoreNodes();
         long[] shardHashes = new long[options.shardCount()];
         for (int shard = 0; shard < options.shardCount(); shard++) {
+            if (closed) {
+                return new ShardDigest(0L, shardHashes); // interrupted; caller re-checks closed
+            }
             if (isShared(shard, peer, live)) {
                 shardHashes[shard] = shardHash(shard);
             }
@@ -244,6 +298,9 @@ final class AntiEntropy {
         List<byte[]> keys = backend.shardKeys(shard);
         List<WireMessage.StoreKeyDigestEntry> entries = new ArrayList<>(keys.size());
         for (byte[] key : keys) {
+            if (closed) {
+                return 0L; // interrupted
+            }
             EntryState state = backend.snapshotFull(key);
             if (state == null) {
                 continue; // removed concurrently with the scan
@@ -264,12 +321,22 @@ final class AntiEntropy {
             }
         }
         long syncId = syncSeq.incrementAndGet();
-        ShardDigest digest = computeDigest(peer);
         exchanges.put(syncId, new Exchange(peer, System.currentTimeMillis()));
-        if (!sendPaced(peer, new WireMessage.StoreShardDigest(syncId, digest.root(),
-                digest.shardHashes()))) {
-            exchanges.remove(syncId);
-        }
+        submit(() -> {
+            if (closed) {
+                exchanges.remove(syncId);
+                return;
+            }
+            ShardDigest digest = computeDigest(peer);
+            if (closed) {
+                exchanges.remove(syncId);
+                return;
+            }
+            if (!sendPaced(peer, new WireMessage.StoreShardDigest(syncId, digest.root(),
+                    digest.shardHashes()))) {
+                exchanges.remove(syncId);
+            }
+        });
     }
 
     /** Pages this node's key digest for {@code shard} to {@code peer}, terminated by cursor -1. */
@@ -277,6 +344,9 @@ final class AntiEntropy {
         List<byte[]> keys = backend.shardKeys(shard);
         int limit = options.maxBatchKeys();
         for (int offset = 0; offset < keys.size(); offset += limit) {
+            if (closed) {
+                return;
+            }
             int end = Math.min(offset + limit, keys.size());
             List<WireMessage.StoreKeyDigestEntry> page = new ArrayList<>(end - offset);
             long pageBytes = 0;
@@ -310,6 +380,9 @@ final class AntiEntropy {
         List<byte[]> keys = backend.shardKeys(shard);
         int pushed = 0;
         for (byte[] key : keys) {
+            if (closed) {
+                return; // interrupted
+            }
             EntryState own = backend.snapshotFull(key);
             if (own == null) {
                 continue;
