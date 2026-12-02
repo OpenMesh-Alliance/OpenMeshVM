@@ -198,6 +198,11 @@ public final class ClusterStore {
         return backend.stats();
     }
 
+    /** Test/observability hook: the number of pending replication tickets on the cluster store. */
+    int pendingTicketCount() {
+        return backend instanceof Store store ? store.pendingTicketCount() : 0;
+    }
+
     /**
      * Returns a {@link CrdtMap} over the collection named {@code collection}, with {@link String}
      * keys and values encoded by {@code codec}.

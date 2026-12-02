@@ -40,10 +40,9 @@ import org.openmesh.vm.transport.WireMessage;
  * replicas as a {@code StoreOp} carrying the internal {@code APPLY_STATE} opcode (see
  * {@link StoreOpcode}), so the op's {@code StoreOpId} — and therefore the accepting node's id —
  * stays attached; each receiving replica merges the state and acknowledges with a
- * {@code StoreOpAck} sent to {@code opId.nodeId()}. This keeps the write path inside the existing
- * wire types (no new frame) and lets the accepting node count acks in both the local-replica and
- * forwarded cases. {@code StoreState}/{@code StoreStateAck} remain for the read/anti-entropy
- * paths (Tasks 13 and 15).</p>
+ * {@code StoreOpAck} sent to {@code opId.nodeId()}. The state body is the {@link EntryState}
+ * envelope, which carries the tombstone liveness stamp and the deadline HLC so a merge resolves
+ * delete/recreate and expire/persist by HLC.</p>
  *
  * <p><strong>Durability.</strong> {@link #awaitReplication} counts the local/first-replica apply
  * as one ack and waits for {@code n} total acks within the timeout; an impossible count (more than
@@ -62,7 +61,13 @@ public final class Store implements StoreBackend, AutoCloseable {
     /** How long a forwarded write waits for the first replica's {@code StoreOpAck}. */
     static final long WRITE_ACK_TIMEOUT_MILLIS = 5_000L;
 
+    /** How long a counter read-back waits for the applier's {@code StoreReadReply}. */
+    static final long READ_TIMEOUT_MILLIS = 5_000L;
+
     private static final byte[] EMPTY = new byte[0];
+
+    /** The body of an {@code APPLY_STATE} op for an absent key: a type id of 0 means "no-op". */
+    private static final byte[] ABSENT_BODY = ByteBuffer.allocate(Integer.BYTES).putInt(0).array();
 
     private final StoreOptions options;
     private final NodeServices services;
@@ -76,6 +81,8 @@ public final class Store implements StoreBackend, AutoCloseable {
 
     /** Monotonic per-process origin sequence; each write consumes one. Starts at 1. */
     private final AtomicLong opSeq = new AtomicLong();
+    /** Monotonic request id for the counter read-back. */
+    private final AtomicLong readSeq = new AtomicLong();
 
     /** In-flight replication tickets, keyed by op id for ack correlation. */
     private final java.util.Map<WireMessage.StoreOpId, ReplicationTicket> tickets =
@@ -84,6 +91,9 @@ public final class Store implements StoreBackend, AutoCloseable {
     private final java.util.Map<ByteKey, ReplicationTicket> lastWrite = new ConcurrentHashMap<>();
     /** Futures awaited by a forwarded write, keyed by op id. */
     private final java.util.Map<WireMessage.StoreOpId, CompletableFuture<Void>> pendingAcks =
+            new ConcurrentHashMap<>();
+    /** Futures awaited by a counter read-back, keyed by request id. */
+    private final java.util.Map<Long, CompletableFuture<Long>> pendingReads =
             new ConcurrentHashMap<>();
 
     /** Peers we have replied to with our own hello this session; cleared on reconnect. */
@@ -119,6 +129,11 @@ public final class Store implements StoreBackend, AutoCloseable {
         return clusterStore;
     }
 
+    /** Test/observability hook: the number of pending replication tickets. */
+    int pendingTicketCount() {
+        return tickets.size();
+    }
+
     // ---- Membership and session events, fed by the owning node ----
 
     /**
@@ -151,8 +166,9 @@ public final class Store implements StoreBackend, AutoCloseable {
 
     /**
      * Handles one store frame from {@code from}. {@code STORE_HELLO} completes the handshake;
-     * {@code STORE_OP} and {@code STORE_OP_ACK} drive the write path; the remaining store frames
-     * are decoded and ignored (logged at {@code DEBUG}) until Tasks 13-15.
+     * {@code STORE_OP}/{@code STORE_OP_ACK} drive the write path; {@code STORE_READ}/
+     * {@code STORE_READ_REPLY} serve the counter read-back; the remaining store frames are decoded
+     * and ignored (logged at {@code DEBUG}) until Tasks 13-15.
      */
     public void onMessage(String from, WireMessage message) {
         if (closed) {
@@ -168,6 +184,14 @@ public final class Store implements StoreBackend, AutoCloseable {
         }
         if (message instanceof WireMessage.StoreOpAck ack) {
             handleOpAck(from, ack);
+            return;
+        }
+        if (message instanceof WireMessage.StoreRead read) {
+            handleRead(from, read);
+            return;
+        }
+        if (message instanceof WireMessage.StoreReadReply reply) {
+            handleReadReply(from, reply);
             return;
         }
         LOG.log(System.Logger.Level.DEBUG,
@@ -206,7 +230,7 @@ public final class Store implements StoreBackend, AutoCloseable {
     public long incr(byte[] key, long delta) {
         Objects.requireNonNull(key, "key");
         write(key, StoreOpcode.INCR, encodeLong(delta));
-        return backend.getCounter(key);
+        return readCounter(key);
     }
 
     @Override
@@ -264,7 +288,8 @@ public final class Store implements StoreBackend, AutoCloseable {
         if (replicas <= 1) {
             return;
         }
-        ReplicationTicket ticket = lastWrite.get(new ByteKey(key));
+        ByteKey byteKey = new ByteKey(key);
+        ReplicationTicket ticket = lastWrite.get(byteKey);
         if (ticket == null) {
             throw new StoreUnavailableException(
                     "no write in flight for key " + describe(key));
@@ -272,15 +297,17 @@ public final class Store implements StoreBackend, AutoCloseable {
         int shard = ring.shard(key);
         List<String> liveReplicas = ring.replicas(shard, membership.liveStoreNodes());
         if (liveReplicas.size() < replicas) {
+            release(ticket);
             throw new StoreUnavailableException(
                     "only " + liveReplicas.size() + " live replicas for key " + describe(key)
                             + ", cannot await " + replicas);
         }
         long deadline = System.nanoTime() + timeout.toNanos();
         synchronized (ticket.monitor) {
-            while (ticket.acked.size() < replicas) {
+            while (ticket.ackedCount() < replicas) {
                 long remaining = deadline - System.nanoTime();
                 if (remaining <= 0) {
+                    release(ticket);
                     throw new StoreUnavailableException(
                             "timed out awaiting " + replicas + " replicas for key " + describe(key));
                 }
@@ -288,11 +315,13 @@ public final class Store implements StoreBackend, AutoCloseable {
                     TimeUnit.NANOSECONDS.timedWait(ticket.monitor, remaining);
                 } catch (InterruptedException e) {
                     Thread.currentThread().interrupt();
+                    release(ticket);
                     throw new StoreUnavailableException(
                             "interrupted awaiting replication for key " + describe(key), e);
                 }
             }
         }
+        release(ticket);
     }
 
     @Override
@@ -338,6 +367,10 @@ public final class Store implements StoreBackend, AutoCloseable {
             pending.completeExceptionally(new StoreException("store closed"));
         }
         pendingAcks.clear();
+        for (CompletableFuture<Long> pending : pendingReads.values()) {
+            pending.completeExceptionally(new StoreException("store closed"));
+        }
+        pendingReads.clear();
         tickets.clear();
         lastWrite.clear();
         backend.close();
@@ -361,12 +394,17 @@ public final class Store implements StoreBackend, AutoCloseable {
         int shard = ring.shard(key);
         List<String> replicas = ring.replicas(shard, membership.liveStoreNodes());
         if (replicas.isEmpty()) {
-            throw new StoreUnavailableException(
-                    "no live replica for key " + describe(key));
+            throw new StoreUnavailableException("no live replica for key " + describe(key));
         }
-        ReplicationTicket ticket = new ReplicationTicket(replicas.contains(selfId) ? selfId : null);
+        ByteKey byteKey = new ByteKey(key);
+        ReplicationTicket ticket = new ReplicationTicket(opId, byteKey, replicas.size(),
+                replicas.contains(selfId) ? selfId : null);
         tickets.put(opId, ticket);
-        lastWrite.put(new ByteKey(key), ticket);
+        lastWrite.put(byteKey, ticket);
+        if (ticket.settled()) {
+            // Already fully acknowledged (e.g. a single-node ring): nothing to await.
+            tickets.remove(opId, ticket);
+        }
 
         if (replicas.contains(selfId)) {
             applyAndReplicate(key, opId, opcode, delta);
@@ -375,20 +413,27 @@ public final class Store implements StoreBackend, AutoCloseable {
         String first = replicas.get(0);
         CompletableFuture<Void> ack = new CompletableFuture<>();
         pendingAcks.put(opId, ack);
-        services.send(first, new WireMessage.StoreOp(opId, key, opcode, delta));
+        if (!services.send(first, new WireMessage.StoreOp(opId, key, opcode, delta))) {
+            pendingAcks.remove(opId);
+            release(ticket);
+            throw new StoreUnavailableException(
+                    "cannot reach replica " + first + " for key " + describe(key));
+        }
         try {
             ack.get(WRITE_ACK_TIMEOUT_MILLIS, TimeUnit.MILLISECONDS);
         } catch (TimeoutException e) {
             pendingAcks.remove(opId);
+            release(ticket);
             throw new StoreUnavailableException(
                     "write to " + describe(key) + " timed out awaiting replica " + first, e);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             pendingAcks.remove(opId);
-            throw new StoreUnavailableException(
-                    "write to " + describe(key) + " interrupted", e);
+            release(ticket);
+            throw new StoreUnavailableException("write to " + describe(key) + " interrupted", e);
         } catch (ExecutionException e) {
             pendingAcks.remove(opId);
+            release(ticket);
             throw new StoreUnavailableException(
                     "replica rejected write to " + describe(key), e.getCause());
         }
@@ -401,14 +446,14 @@ public final class Store implements StoreBackend, AutoCloseable {
     private void applyAndReplicate(byte[] key, WireMessage.StoreOpId opId, int opcode,
             byte[] delta) {
         backend.apply(key, opId, opcode, delta);
-        KeyspaceBackend.EntrySnapshot snap = backend.snapshotFull(key);
+        EntryState snap = backend.snapshotFull(key);
+        byte[] body = snap == null ? ABSENT_BODY : snap.encodeBody();
         int shard = ring.shard(key);
         List<String> replicas = ring.replicas(shard, membership.liveStoreNodes());
-        byte[] stateDelta = encodeState(snap);
         for (String replica : replicas) {
             if (!replica.equals(selfId)) {
                 services.send(replica, new WireMessage.StoreOp(opId, key, StoreOpcode.APPLY_STATE,
-                        stateDelta));
+                        body));
             }
         }
     }
@@ -417,7 +462,7 @@ public final class Store implements StoreBackend, AutoCloseable {
     private void handleOp(String from, WireMessage.StoreOp op) {
         try {
             if (op.opcode() == StoreOpcode.APPLY_STATE) {
-                mergeState(op);
+                backend.mergeEntry(op.key(), EntryState.decodeBody(op.delta()));
             } else {
                 applyAndReplicate(op.key(), op.opId(), op.opcode(), op.delta());
             }
@@ -431,37 +476,82 @@ public final class Store implements StoreBackend, AutoCloseable {
         }
     }
 
-    private void mergeState(WireMessage.StoreOp op) {
-        ByteBuffer buffer = ByteBuffer.wrap(op.delta());
-        int type = buffer.getInt();
-        if (type == 0) {
-            // Empty state (a no-op apply on an absent key): nothing to merge, just ack.
-            return;
-        }
-        byte[] typeHlc = readBytes(buffer);
-        byte[] state = readBytes(buffer);
-        byte[] versions = readBytes(buffer);
-        long deadline = buffer.getLong();
-        boolean deleted = buffer.get() == 1;
-        byte[] tombstoneHlc = readBytes(buffer);
-        backend.mergeFull(op.key(), type, typeHlc, state, versions, deadline, deleted,
-                tombstoneHlc);
-    }
-
     private void handleOpAck(String from, WireMessage.StoreOpAck ack) {
         ReplicationTicket ticket = tickets.get(ack.opId());
         if (ticket != null && ack.ok()) {
             ticket.ack(from);
+            if (ticket.settled()) {
+                tickets.remove(ack.opId(), ticket);
+            }
         }
         CompletableFuture<Void> pending = pendingAcks.remove(ack.opId());
         if (pending != null) {
             if (ack.ok()) {
                 pending.complete(null);
             } else {
-                pending.completeExceptionally(new StoreException(
-                        String.valueOf(ack.error())));
+                pending.completeExceptionally(new StoreException(String.valueOf(ack.error())));
             }
         }
+    }
+
+    // ---- Counter read-back (minimal StoreRead round trip) ----
+
+    private long readCounter(byte[] key) {
+        int shard = ring.shard(key);
+        List<String> replicas = ring.replicas(shard, membership.liveStoreNodes());
+        if (replicas.isEmpty() || replicas.contains(selfId)) {
+            return backend.getCounter(key);
+        }
+        String target = replicas.get(0);
+        long requestId = readSeq.incrementAndGet();
+        CompletableFuture<Long> future = new CompletableFuture<>();
+        pendingReads.put(requestId, future);
+        if (!services.send(target, new WireMessage.StoreRead(key, requestId, ReadMode.ONE.ordinal()))) {
+            pendingReads.remove(requestId);
+            throw new StoreUnavailableException(
+                    "cannot reach replica " + target + " for counter read-back of " + describe(key));
+        }
+        try {
+            return future.get(READ_TIMEOUT_MILLIS, TimeUnit.MILLISECONDS);
+        } catch (TimeoutException e) {
+            pendingReads.remove(requestId);
+            throw new StoreUnavailableException(
+                    "counter read-back timed out for " + describe(key), e);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            pendingReads.remove(requestId);
+            throw new StoreUnavailableException(
+                    "counter read-back interrupted for " + describe(key), e);
+        } catch (ExecutionException e) {
+            pendingReads.remove(requestId);
+            throw new StoreUnavailableException(
+                    "counter read-back failed for " + describe(key), e.getCause());
+        }
+    }
+
+    /** Serves a {@code StoreRead} from the local backend (counter read-back; Task 13 generalizes). */
+    private void handleRead(String from, WireMessage.StoreRead read) {
+        try {
+            byte[] state = backend.counterState(read.key());
+            boolean found = state != null;
+            services.send(from, new WireMessage.StoreReadReply(read.requestId(), found,
+                    CrdtType.COUNTER.id(), EMPTY, found ? state : EMPTY, EMPTY,
+                    StoreEntry.NO_DEADLINE));
+        } catch (RuntimeException e) {
+            services.send(from, new WireMessage.StoreReadReply(read.requestId(), false,
+                    CrdtType.COUNTER.id(), EMPTY, EMPTY, EMPTY, StoreEntry.NO_DEADLINE));
+        }
+    }
+
+    private void handleReadReply(String from, WireMessage.StoreReadReply reply) {
+        CompletableFuture<Long> future = pendingReads.remove(reply.requestId());
+        if (future == null) {
+            return;
+        }
+        long value = reply.found() && reply.state().length > 0
+                ? PnCounter.decode(reply.state()).value()
+                : 0L;
+        future.complete(value);
     }
 
     // ---- Handshake internals ----
@@ -541,17 +631,31 @@ public final class Store implements StoreBackend, AutoCloseable {
         membership.tick(services.alivePeers(), services.deadPeers());
     }
 
+    /** Removes a ticket from both the per-op and per-key maps once it is no longer needed. */
+    private void release(ReplicationTicket ticket) {
+        tickets.remove(ticket.opId, ticket);
+        lastWrite.remove(ticket.key, ticket);
+    }
+
     // ---- Replication ticket ----
 
     /**
      * Tracks the replicas that have acknowledged one write, so {@link #awaitReplication} can wait
-     * for a count of acks without double-counting a replica that acks more than once.
+     * for a count of acks without double-counting a replica that acks more than once. A ticket is
+     * released once every expected replica has acked (or the write is awaited/timed out), so the
+     * per-op ticket map does not grow with each write.
      */
     private static final class ReplicationTicket {
         private final Object monitor = new Object();
         private final Set<String> acked = new HashSet<>();
+        private final int expected;
+        private final WireMessage.StoreOpId opId;
+        private final ByteKey key;
 
-        ReplicationTicket(String firstAck) {
+        ReplicationTicket(WireMessage.StoreOpId opId, ByteKey key, int expected, String firstAck) {
+            this.opId = opId;
+            this.key = key;
+            this.expected = expected;
             if (firstAck != null) {
                 acked.add(firstAck);
             }
@@ -564,50 +668,21 @@ public final class Store implements StoreBackend, AutoCloseable {
                 }
             }
         }
-    }
 
-    // ---- State body codec for the APPLY_STATE opcode ----
-
-    /** Encodes a full entry snapshot (or an empty state for an absent key) into {@code delta}. */
-    private static byte[] encodeState(KeyspaceBackend.EntrySnapshot snap) {
-        if (snap == null) {
-            // Absent key (a no-op apply): a type id of 0 tells the receiver to ack without merging
-            // and, crucially, without creating a spurious empty entry.
-            return ByteBuffer.allocate(Integer.BYTES).putInt(0).array();
+        int ackedCount() {
+            synchronized (monitor) {
+                return acked.size();
+            }
         }
-        return encodeState(snap.type(), snap.typeHlc(), snap.state(), snap.versions(),
-                snap.deadline(), snap.deleted(), snap.tombstoneHlc());
+
+        boolean settled() {
+            synchronized (monitor) {
+                return acked.size() >= expected;
+            }
+        }
     }
 
-    private static byte[] encodeState(int type, byte[] typeHlc, byte[] state, byte[] versions,
-            long deadline, boolean deleted, byte[] tombstoneHlc) {
-        int size = Integer.BYTES + Integer.BYTES + typeHlc.length
-                + Integer.BYTES + state.length
-                + Integer.BYTES + versions.length
-                + Long.BYTES + 1
-                + Integer.BYTES + tombstoneHlc.length;
-        ByteBuffer buffer = ByteBuffer.allocate(size);
-        buffer.putInt(type);
-        putBytes(buffer, typeHlc);
-        putBytes(buffer, state);
-        putBytes(buffer, versions);
-        buffer.putLong(deadline);
-        buffer.put((byte) (deleted ? 1 : 0));
-        putBytes(buffer, tombstoneHlc);
-        return buffer.array();
-    }
-
-    private static void putBytes(ByteBuffer buffer, byte[] bytes) {
-        buffer.putInt(bytes.length);
-        buffer.put(bytes);
-    }
-
-    private static byte[] readBytes(ByteBuffer buffer) {
-        int length = buffer.getInt();
-        byte[] bytes = new byte[length];
-        buffer.get(bytes);
-        return bytes;
-    }
+    // ---- Helpers ----
 
     private static byte[] encodeLong(long value) {
         return ByteBuffer.allocate(Long.BYTES).putLong(value).array();

@@ -4,6 +4,7 @@ import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
@@ -11,10 +12,13 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
 import java.util.function.Predicate;
 import org.junit.jupiter.api.Test;
 import org.openmesh.vm.TestSupport;
 import org.openmesh.vm.runtime.OpenMeshNode;
+import org.openmesh.vm.transport.WireMessage;
 
 /**
  * The multi-master write path on a three-node cluster with {@code R = 2}: a write on a
@@ -232,6 +236,129 @@ class StoreWritePathTest {
                     "the two increments to converge to their sum");
             assertEquals(7, a.store().getCounter("counter"));
             assertEquals(7, b.store().getCounter("counter"));
+        }
+    }
+
+    @Test
+    void incrOnNonReplicaReturnsTheAppliedValue() {
+        int portA = TestSupport.freePort();
+        int portB = TestSupport.freePort();
+        int portC = TestSupport.freePort();
+        Map<String, Integer> ports = Map.of("a", portA, "b", portB, "c", portC);
+        try (OpenMeshNode a = node("a", portA, ports).build();
+             OpenMeshNode b = node("b", portB, ports).build();
+             OpenMeshNode c = node("c", portC, ports).build()) {
+            a.start();
+            b.start();
+            c.start();
+            awaitAllConnected(a, b, c);
+            awaitStoreMembership(3, a, b, c);
+
+            Ring ring = new Ring(1024, 2);
+            String key = keyWhere(ring, replicas -> !replicas.contains("a"));
+
+            long value = a.store().incr(key, 7);
+            assertEquals(7L, value, "a non-replica must read the applied value back, not 0");
+
+            TestSupport.await(TestSupport.WAIT,
+                    () -> b.store().getCounter(key) == 7 && c.store().getCounter(key) == 7,
+                    "the replicas to converge on the incremented counter");
+        }
+    }
+
+    @Test
+    void writeThrowsWhenNoReplicaIsLive() {
+        // A store whose peers are "live" in membership but unreachable (send drops): a forwarded
+        // write for a key the accepting node does not own throws StoreUnavailableException.
+        FakeNodeServices services = new FakeNodeServices("a", Set.of("b", "c"));
+        Store store = new Store(options(), services);
+        store.start();
+        try {
+            store.onMessage("b", new WireMessage.StoreHello("b", 1L, 2, 1024, List.of()));
+            store.onMessage("c", new WireMessage.StoreHello("c", 1L, 2, 1024, List.of()));
+            store.onHeartbeat("b");
+            store.onHeartbeat("c");
+
+            Ring ring = new Ring(1024, 2);
+            String key = keyWhere(ring, replicas -> !replicas.contains("a"));
+            assertThrows(StoreUnavailableException.class,
+                    () -> store.put(CollectionKeys.plain(bytes(key)), bytes("v")));
+        } finally {
+            store.close();
+        }
+    }
+
+    @Test
+    void ticketsAreReleased() {
+        int portA = TestSupport.freePort();
+        int portB = TestSupport.freePort();
+        int portC = TestSupport.freePort();
+        Map<String, Integer> ports = Map.of("a", portA, "b", portB, "c", portC);
+        try (OpenMeshNode a = node("a", portA, ports).build();
+             OpenMeshNode b = node("b", portB, ports).build();
+             OpenMeshNode c = node("c", portC, ports).build()) {
+            a.start();
+            b.start();
+            c.start();
+            awaitAllConnected(a, b, c);
+            awaitStoreMembership(3, a, b, c);
+
+            for (int i = 0; i < 200; i++) {
+                a.store().put("k" + i, bytes("v" + i));
+            }
+
+            TestSupport.await(TestSupport.WAIT,
+                    () -> a.store().pendingTicketCount() <= 5,
+                    "pending replication tickets to be released after the writes settle");
+            assertTrue(a.store().pendingTicketCount() <= 5,
+                    "pending tickets must not grow with each write");
+        }
+    }
+
+    /** A {@link NodeServices} whose peers are always "alive" but whose {@code send} drops frames. */
+    private static final class FakeNodeServices implements NodeServices {
+        private final String selfId;
+        private final Set<String> peers;
+        private final ScheduledExecutorService scheduler =
+                Executors.newSingleThreadScheduledExecutor(r -> {
+                    Thread thread = new Thread(r, "fake-store-timer");
+                    thread.setDaemon(true);
+                    return thread;
+                });
+
+        FakeNodeServices(String selfId, Set<String> peers) {
+            this.selfId = selfId;
+            this.peers = peers;
+        }
+
+        @Override
+        public String selfId() {
+            return selfId;
+        }
+
+        @Override
+        public Set<String> configuredPeers() {
+            return peers;
+        }
+
+        @Override
+        public Set<String> alivePeers() {
+            return peers;
+        }
+
+        @Override
+        public Set<String> deadPeers() {
+            return Set.of();
+        }
+
+        @Override
+        public boolean send(String peer, WireMessage message) {
+            return false; // unreachable: every forwarded write fails
+        }
+
+        @Override
+        public ScheduledExecutorService maintenanceScheduler() {
+            return scheduler;
         }
     }
 }

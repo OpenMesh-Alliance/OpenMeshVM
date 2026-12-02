@@ -33,6 +33,11 @@ import org.openmesh.vm.transport.WireMessage;
  * cluster {@code Store} calls {@link #apply(byte[], WireMessage.StoreOpId, int, byte[])} with the
  * accepting node's origin and sequence, deduplicating through the version vector and a bounded
  * {@link DeltaLog}.</p>
+ *
+ * <p>The key-level tombstone flag and the deadline are last-writer-wins registers: the tombstone
+ * is stamped by the entry's liveness HLC (advanced on create, delete, and recreate), and the
+ * deadline by the {@code deadlineHlc}. {@link #merge} and {@link #mergeEntry} resolve both by HLC,
+ * so a concurrent delete/recreate or expire/persist converges commutatively.</p>
  */
 final class KeyspaceBackend implements StoreBackend {
 
@@ -300,7 +305,8 @@ final class KeyspaceBackend implements StoreBackend {
                     next = LwwRegister.merge(current, next);
                 }
                 writeState(entry, LwwRegister.encode(next));
-                entry.deadline(StoreEntry.NO_DEADLINE, null); // put clears the deadline
+                entry.markLive(next.hlc()); // the value's HLC is the live stamp
+                entry.deadline(StoreEntry.NO_DEADLINE, tick()); // put clears the deadline
                 return entry;
             }
             case StoreOpcode.DELETE -> {
@@ -319,6 +325,7 @@ final class KeyspaceBackend implements StoreBackend {
                         ? PnCounter.empty()
                         : PnCounter.decode(entry.state().toByteArray());
                 writeState(entry, counter.add(origin, deltaValue).encode());
+                entry.markLive(tick());
                 return entry;
             }
             case StoreOpcode.SET_ADD -> {
@@ -327,6 +334,7 @@ final class KeyspaceBackend implements StoreBackend {
                         ? OrSet.empty()
                         : OrSet.decode(entry.state().toByteArray());
                 writeState(entry, set.add(delta, origin, seq).encode());
+                entry.markLive(tick());
                 return entry;
             }
             case StoreOpcode.SET_REMOVE -> {
@@ -359,7 +367,7 @@ final class KeyspaceBackend implements StoreBackend {
                 if (entry == null) {
                     return null;
                 }
-                entry.deadline(StoreEntry.NO_DEADLINE, null);
+                entry.deadline(StoreEntry.NO_DEADLINE, tick()); // persist clears with a stamp
                 return entry;
             }
             default -> throw new IllegalArgumentException("unknown store opcode: " + opcode);
@@ -382,79 +390,61 @@ final class KeyspaceBackend implements StoreBackend {
         }
     }
 
-    /**
-     * A full entry snapshot for replication, including the key-level tombstone that the wire
-     * {@code StoreState} cannot carry.
-     */
-    record EntrySnapshot(byte[] key, int type, byte[] typeHlc, byte[] state, byte[] versions,
-            long deadline, boolean deleted, byte[] tombstoneHlc) {
-    }
-
-    /** Returns the full snapshot of {@code key}, or {@code null} when the key is absent. */
-    EntrySnapshot snapshotFull(byte[] key) {
+    /** Returns the full state snapshot of {@code key}, or {@code null} when the key is absent. */
+    EntryState snapshotFull(byte[] key) {
         Objects.requireNonNull(key, "key");
         ReentrantLock lock = lockFor(key);
         lock.lock();
         try {
             StoreEntry entry = keyspace.get(key);
-            if (entry == null) {
-                return null;
-            }
-            return new EntrySnapshot(
-                    key,
-                    entry.type().id(),
-                    entry.typeHlc().encode(),
-                    entry.state() == null ? EMPTY : entry.state().toByteArray(),
-                    entry.versions().encode(),
-                    entry.deadlineMillis(),
-                    entry.deleted(),
-                    entry.tombstoneHlc() == null ? EMPTY : entry.tombstoneHlc().encode());
+            return entry == null ? null : EntryState.snapshot(entry);
         } finally {
             lock.unlock();
         }
     }
 
     /**
-     * Returns the CRDT state snapshot of {@code key} as a {@code StoreState}. An absent key
-     * snapshots to an empty {@code BYTES} state, which merges as a no-op.
+     * Returns the CRDT state snapshot of {@code key} as a {@code StoreState}, whose state bytes are
+     * the private {@link EntryState} envelope. An absent key snapshots to an empty {@code BYTES}
+     * state, which merges as a no-op.
      */
     WireMessage.StoreState snapshot(byte[] key) {
-        EntrySnapshot snap = snapshotFull(key);
+        EntryState snap = snapshotFull(key);
         if (snap == null) {
             return new WireMessage.StoreState(0L, key, CrdtType.BYTES.id(),
                     new Hlc(0, 0, nodeId).encode(), EMPTY, VersionVector.empty().encode(),
                     StoreEntry.NO_DEADLINE);
         }
-        return new WireMessage.StoreState(0L, key, snap.type(), snap.typeHlc(), snap.state(),
-                snap.versions(), snap.deadline());
+        return snap.toStoreState(0L, key);
     }
 
     /**
      * Merges a {@code StoreState} into {@code key}: the type envelope resolves by the higher
-     * {@code typeHlc}, the CRDT state merges per type, the version vectors merge, and the
-     * deadline merges (later deadline wins, {@code NO_DEADLINE} treated as infinite). Idempotent.
+     * {@code typeHlc}, the CRDT state merges per type, the version vectors merge, the tombstone
+     * resolves by the liveness HLC, and the deadline resolves by the deadline HLC. Idempotent and
+     * commutative. A legacy state without the envelope is merged conservatively (it never clears a
+     * local tombstone or deadline).
      */
     void merge(WireMessage.StoreState state) {
         Objects.requireNonNull(state, "state");
-        mergeFull(state.key(), state.type(), state.typeHlc(), state.state(), state.versions(),
-                state.deadline(), false, EMPTY);
+        mergeEntry(state.key(), EntryState.fromStoreState(state));
     }
 
     /**
-     * Merges a full entry snapshot (state plus the key-level tombstone) into {@code key}.
-     * The tombstone follows the incoming snapshot ("remote wins"); this is correct for the
-     * single-writer in-order replication path of Task 12, and is replaced by an LWW tombstone
-     * stamp under fencing in Task 16.
+     * Merges a full {@link EntryState} into {@code key}, resolving the type envelope, CRDT state,
+     * version vector, tombstone, and deadline by their HLC stamps.
      */
-    void mergeFull(byte[] key, int typeId, byte[] typeHlcBytes, byte[] stateBytes,
-            byte[] versionsBytes, long deadline, boolean deleted, byte[] tombstoneHlcBytes) {
+    void mergeEntry(byte[] key, EntryState remote) {
         Objects.requireNonNull(key, "key");
-        CrdtType remoteType = CrdtType.of(typeId);
-        Hlc remoteTypeHlc = Hlc.decode(typeHlcBytes);
-        VersionVector remoteVersions = VersionVector.decode(versionsBytes);
-        Hlc remoteTombstoneHlc = deleted && tombstoneHlcBytes.length > 0
-                ? Hlc.decode(tombstoneHlcBytes)
-                : null;
+        Objects.requireNonNull(remote, "remote");
+        if (remote.type == 0) {
+            return; // absent/no-op state
+        }
+        CrdtType remoteType = CrdtType.of(remote.type);
+        Hlc remoteTypeHlc = Hlc.decode(remote.typeHlc);
+        VersionVector remoteVersions = VersionVector.decode(remote.versions);
+        Hlc remoteTombstone = remote.tombstoneHlc == null ? null : Hlc.decode(remote.tombstoneHlc);
+        Hlc remoteDeadlineHlc = remote.deadlineHlc == null ? null : Hlc.decode(remote.deadlineHlc);
 
         ReentrantLock lock = lockFor(key);
         lock.lock();
@@ -462,14 +452,12 @@ final class KeyspaceBackend implements StoreBackend {
             StoreEntry entry = keyspace.get(key);
             if (entry == null) {
                 entry = createEntry(key, remoteType, remoteTypeHlc);
-                if (stateBytes.length > 0) {
-                    writeState(entry, stateBytes);
+                if (remote.state.length > 0) {
+                    writeState(entry, remote.state);
                 }
                 entry.versions(remoteVersions);
-                entry.deadline(deadline, null);
-                if (deleted) {
-                    entry.markDeleted(remoteTombstoneHlc != null ? remoteTombstoneHlc : tick());
-                }
+                mergeLiveness(entry, remote.deleted, remoteTombstone);
+                mergeDeadline(entry, remote.deadlineMillis, remoteDeadlineHlc);
                 return;
             }
             if (remoteTypeHlc.compareTo(entry.typeHlc()) > 0 && remoteType != entry.type()) {
@@ -477,26 +465,20 @@ final class KeyspaceBackend implements StoreBackend {
                 VersionVector mergedVersions = entry.versions().merge(remoteVersions);
                 keyspace.remove(key);
                 entry = createEntry(key, remoteType, remoteTypeHlc);
-                if (stateBytes.length > 0) {
-                    writeState(entry, stateBytes);
+                if (remote.state.length > 0) {
+                    writeState(entry, remote.state);
                 }
                 entry.versions(mergedVersions);
-                entry.deadline(deadline, null);
-                if (deleted) {
-                    entry.markDeleted(remoteTombstoneHlc != null ? remoteTombstoneHlc : tick());
-                }
+                mergeLiveness(entry, remote.deleted, remoteTombstone);
+                mergeDeadline(entry, remote.deadlineMillis, remoteDeadlineHlc);
                 return;
             }
             if (remoteType == entry.type()) {
-                mergeState(entry, remoteType, stateBytes);
+                mergeState(entry, remoteType, remote.state);
             }
             entry.versions(entry.versions().merge(remoteVersions));
-            mergeDeadline(entry, deadline);
-            if (deleted) {
-                entry.markDeleted(remoteTombstoneHlc != null ? remoteTombstoneHlc : tick());
-            } else {
-                entry.markLive();
-            }
+            mergeLiveness(entry, remote.deleted, remoteTombstone);
+            mergeDeadline(entry, remote.deadlineMillis, remoteDeadlineHlc);
         } finally {
             lock.unlock();
         }
@@ -532,16 +514,51 @@ final class KeyspaceBackend implements StoreBackend {
         }
     }
 
-    private void mergeDeadline(StoreEntry entry, long remoteDeadline) {
-        long local = entry.deadlineMillis();
-        long merged;
-        if (local == StoreEntry.NO_DEADLINE || remoteDeadline == StoreEntry.NO_DEADLINE) {
-            merged = StoreEntry.NO_DEADLINE;
-        } else {
-            merged = Math.max(local, remoteDeadline);
+    /**
+     * Merges the tombstone flag by the liveness HLC. A {@code null} remote stamp means the metadata
+     * is unknown (legacy state) and the local tombstone is left untouched.
+     */
+    private void mergeLiveness(StoreEntry entry, boolean remoteDeleted, Hlc remoteTombstone) {
+        if (remoteTombstone == null) {
+            return;
         }
-        if (merged != local) {
-            entry.deadline(merged, merged == StoreEntry.NO_DEADLINE ? null : tick());
+        if (remoteTombstone.compareTo(entry.tombstoneHlc()) > 0) {
+            if (remoteDeleted) {
+                entry.markDeleted(remoteTombstone);
+            } else {
+                entry.markLive(remoteTombstone);
+            }
+        }
+    }
+
+    /**
+     * Merges the deadline register by the deadline HLC. A {@code null} remote stamp means the
+     * metadata is unknown (legacy state) and the local deadline is left untouched.
+     */
+    private void mergeDeadline(StoreEntry entry, long remoteDeadlineMillis, Hlc remoteDeadlineHlc) {
+        if (remoteDeadlineHlc == null) {
+            return;
+        }
+        Hlc local = entry.deadlineHlc();
+        if (local == null || remoteDeadlineHlc.compareTo(local) > 0) {
+            entry.deadline(remoteDeadlineMillis, remoteDeadlineHlc);
+        }
+    }
+
+    /** Returns the raw encoded counter state, or {@code null} when absent/expired/deleted. */
+    byte[] counterState(byte[] key) {
+        Objects.requireNonNull(key, "key");
+        ReentrantLock lock = lockFor(key);
+        lock.lock();
+        try {
+            StoreEntry entry = keyspace.get(key);
+            if (entry == null || entry.deleted() || isExpired(entry)) {
+                return null;
+            }
+            requireType(entry, CrdtType.COUNTER);
+            return entry.state() == null ? PnCounter.empty().encode() : entry.state().toByteArray();
+        } finally {
+            lock.unlock();
         }
     }
 
@@ -572,9 +589,9 @@ final class KeyspaceBackend implements StoreBackend {
 
     /**
      * Returns the entry to operate on for a create ({@code put}/{@code incr}/{@code add}),
-     * creating it when absent, clearing a tombstone of the same type, recreating it over a
-     * tombstone with a new type, or throwing a type conflict when the key is live with a
-     * different type.
+     * creating it when absent, recreating it over a tombstone with a new type, or throwing a type
+     * conflict when the key is live with a different type. A recreate over a tombstone of the same
+     * type returns the tombstoned entry; the caller marks it live with a fresh stamp.
      */
     private StoreEntry resolveCreate(byte[] key, CrdtType type) {
         StoreEntry entry = keyspace.get(key);
@@ -583,7 +600,6 @@ final class KeyspaceBackend implements StoreBackend {
         }
         if (entry.deleted()) {
             if (entry.type() == type) {
-                entry.markLive();
                 return entry;
             }
             // A later create with a newer HLC replaces the tombstone with a new type.
