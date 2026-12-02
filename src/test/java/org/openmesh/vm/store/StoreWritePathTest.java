@@ -119,13 +119,15 @@ class StoreWritePathTest {
             // A write on the non-replica forwards to the first replica and is acknowledged.
             a.store().put(key, value);
 
-            // The shard's replica set (b and c) converges on the value; a, the non-replica, holds
-            // nothing.
+            // The shard's replica set (b and c) converges on the value. Reads route (Task 13),
+            // so the non-replica a answers the read by forwarding to a replica rather than
+            // returning null.
             TestSupport.await(TestSupport.WAIT,
                     () -> Arrays.equals(value, b.store().get(key))
                             && Arrays.equals(value, c.store().get(key)),
                     "replicas b and c to converge on the value");
-            assertNull(a.store().get(key), "the non-replica must not hold the key");
+            assertArrayEquals(value, a.store().get(key),
+                    "a non-replica routes the read to a replica");
         }
     }
 

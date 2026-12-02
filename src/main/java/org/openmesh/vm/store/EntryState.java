@@ -1,6 +1,7 @@
 package org.openmesh.vm.store;
 
 import java.nio.ByteBuffer;
+import java.util.Arrays;
 import java.util.Objects;
 import org.openmesh.vm.transport.WireMessage;
 
@@ -136,6 +137,133 @@ final class EntryState {
         StateMeta meta = decodeEnvelope(s.state());
         return new EntryState(s.type(), s.typeHlc(), meta.state(), s.versions(), s.deadline(),
                 meta.deadlineHlc(), meta.deleted(), meta.tombstoneHlc());
+    }
+
+    /**
+     * Pure, commutative, idempotent merge of two entry states, either of which may be {@code null}
+     * for an absent key. The type envelope resolves by the higher {@code typeHlc}, the CRDT state
+     * merges per type, the version vectors merge per-origin, and the tombstone and deadline
+     * resolve by their HLC stamps — the same rules {@link KeyspaceBackend#mergeEntry} applies to
+     * the keyspace, without touching any entry.
+     */
+    static EntryState merge(EntryState a, EntryState b) {
+        if (a == null) {
+            return b;
+        }
+        if (b == null) {
+            return a;
+        }
+        CrdtType aType = CrdtType.of(a.type);
+        CrdtType bType = CrdtType.of(b.type);
+        Hlc aTypeHlc = Hlc.decode(a.typeHlc);
+        Hlc bTypeHlc = Hlc.decode(b.typeHlc);
+
+        int type;
+        byte[] typeHlc;
+        byte[] state;
+        if (aType == bType) {
+            type = a.type;
+            typeHlc = aTypeHlc.compareTo(bTypeHlc) >= 0 ? a.typeHlc : b.typeHlc;
+            state = mergeState(aType, a.state, b.state);
+        } else if (aTypeHlc.compareTo(bTypeHlc) >= 0) {
+            type = a.type;
+            typeHlc = a.typeHlc;
+            state = a.state;
+        } else {
+            type = b.type;
+            typeHlc = b.typeHlc;
+            state = b.state;
+        }
+
+        byte[] versions = VersionVector.decode(a.versions)
+                .merge(VersionVector.decode(b.versions)).encode();
+
+        boolean deleted;
+        byte[] tombstoneHlc;
+        Hlc aTomb = a.tombstoneHlc == null ? null : Hlc.decode(a.tombstoneHlc);
+        Hlc bTomb = b.tombstoneHlc == null ? null : Hlc.decode(b.tombstoneHlc);
+        if (aTomb == null) {
+            deleted = b.deleted;
+            tombstoneHlc = b.tombstoneHlc;
+        } else if (bTomb == null) {
+            deleted = a.deleted;
+            tombstoneHlc = a.tombstoneHlc;
+        } else if (bTomb.compareTo(aTomb) > 0) {
+            deleted = b.deleted;
+            tombstoneHlc = b.tombstoneHlc;
+        } else {
+            deleted = a.deleted;
+            tombstoneHlc = a.tombstoneHlc;
+        }
+
+        long deadline;
+        byte[] deadlineHlc;
+        Hlc aDead = a.deadlineHlc == null ? null : Hlc.decode(a.deadlineHlc);
+        Hlc bDead = b.deadlineHlc == null ? null : Hlc.decode(b.deadlineHlc);
+        if (aDead == null) {
+            deadline = b.deadlineMillis;
+            deadlineHlc = b.deadlineHlc;
+        } else if (bDead == null) {
+            deadline = a.deadlineMillis;
+            deadlineHlc = a.deadlineHlc;
+        } else if (bDead.compareTo(aDead) > 0) {
+            deadline = b.deadlineMillis;
+            deadlineHlc = b.deadlineHlc;
+        } else {
+            deadline = a.deadlineMillis;
+            deadlineHlc = a.deadlineHlc;
+        }
+
+        return new EntryState(type, typeHlc, state, versions, deadline, deadlineHlc, deleted,
+                tombstoneHlc);
+    }
+
+    /**
+     * Returns whether {@code a} and {@code b} carry identical content (used to decide whether a
+     * read-merger must repair a replica). Two {@code null} (absent) states are equal; a null and
+     * a non-null state are not.
+     */
+    static boolean sameContent(EntryState a, EntryState b) {
+        if (a == null || b == null) {
+            return a == b;
+        }
+        return a.type == b.type
+                && Arrays.equals(a.typeHlc, b.typeHlc)
+                && Arrays.equals(a.state, b.state)
+                && Arrays.equals(a.versions, b.versions)
+                && a.deadlineMillis == b.deadlineMillis
+                && sameBytes(a.deadlineHlc, b.deadlineHlc)
+                && a.deleted == b.deleted
+                && sameBytes(a.tombstoneHlc, b.tombstoneHlc);
+    }
+
+    /** Merges raw CRDT state bytes for one type, treating an empty side as absent. */
+    private static byte[] mergeState(CrdtType type, byte[] aState, byte[] bState) {
+        if (aState.length == 0) {
+            return bState;
+        }
+        if (bState.length == 0) {
+            return aState;
+        }
+        switch (type) {
+            case BYTES -> {
+                LwwRegister.Value merged = LwwRegister.merge(LwwRegister.decode(aState),
+                        LwwRegister.decode(bState));
+                return LwwRegister.encode(merged);
+            }
+            case COUNTER -> {
+                return PnCounter.decode(aState).merge(PnCounter.decode(bState)).encode();
+            }
+            case SET -> {
+                return OrSet.decode(aState).merge(OrSet.decode(bState)).encode();
+            }
+            default -> throw new UnsupportedOperationException(
+                    "collection entry merge is not supported at key level: " + type);
+        }
+    }
+
+    private static boolean sameBytes(byte[] a, byte[] b) {
+        return a == null ? b == null : Arrays.equals(a, b);
     }
 
     private static StateMeta decodeEnvelope(byte[] envelope) {

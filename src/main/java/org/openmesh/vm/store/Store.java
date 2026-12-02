@@ -2,8 +2,11 @@ package org.openmesh.vm.store;
 
 import java.nio.ByteBuffer;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
@@ -15,6 +18,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicLong;
 import org.openmesh.vm.transport.WireMessage;
+import org.openmesh.vm.transport.WireSize;
 
 /**
  * The store collaborator: the cluster-wide CRDT store as a component of {@code OpenMeshNode}.
@@ -92,8 +96,11 @@ public final class Store implements StoreBackend, AutoCloseable {
     /** Futures awaited by a forwarded write, keyed by op id. */
     private final java.util.Map<WireMessage.StoreOpId, CompletableFuture<Void>> pendingAcks =
             new ConcurrentHashMap<>();
-    /** Futures awaited by a counter read-back, keyed by request id. */
-    private final java.util.Map<Long, CompletableFuture<Long>> pendingReads =
+    /** Futures awaited by a routed read, keyed by request id. */
+    private final java.util.Map<Long, CompletableFuture<WireMessage.StoreReadReply>> pendingReads =
+            new ConcurrentHashMap<>();
+    /** Futures awaited by a batch read, keyed by request id. */
+    private final java.util.Map<Long, CompletableFuture<WireMessage.StoreReadBatchReply>> pendingBatches =
             new ConcurrentHashMap<>();
 
     /** Peers we have replied to with our own hello this session; cleared on reconnect. */
@@ -194,21 +201,55 @@ public final class Store implements StoreBackend, AutoCloseable {
             handleReadReply(from, reply);
             return;
         }
+        if (message instanceof WireMessage.StoreReadBatch batch) {
+            handleReadBatch(from, batch);
+            return;
+        }
+        if (message instanceof WireMessage.StoreReadBatchReply reply) {
+            handleReadBatchReply(from, reply);
+            return;
+        }
+        if (message instanceof WireMessage.StoreState state) {
+            handleState(from, state);
+            return;
+        }
         LOG.log(System.Logger.Level.DEBUG,
                 "[" + selfId + "] store frame " + message.getClass().getSimpleName()
-                        + " from " + from + " ignored until Tasks 13-15");
+                        + " from " + from + " ignored until Tasks 14-15");
     }
 
-    // ---- StoreBackend: reads stay local (routing arrives in Task 13); writes route ----
+    // ---- StoreBackend: reads route (LOCAL defaults to ONE); writes route ----
 
     @Override
     public byte[] get(byte[] key) {
-        return backend.get(key);
+        return get(key, ReadMode.LOCAL);
+    }
+
+    @Override
+    public byte[] get(byte[] key, ReadMode mode) {
+        Objects.requireNonNull(key, "key");
+        Objects.requireNonNull(mode, "mode");
+        return valueOf(key, readState(key, mode));
     }
 
     @Override
     public List<byte[]> getAll(List<byte[]> keys) {
-        return backend.getAll(keys);
+        return getAll(keys, ReadMode.LOCAL);
+    }
+
+    @Override
+    public List<byte[]> getAll(List<byte[]> keys, ReadMode mode) {
+        Objects.requireNonNull(keys, "keys");
+        Objects.requireNonNull(mode, "mode");
+        if (mode == ReadMode.MERGED) {
+            // A merged batch merges per key; it cannot fan out through one per-shard batch.
+            List<byte[]> results = new ArrayList<>(keys.size());
+            for (byte[] key : keys) {
+                results.add(valueOf(key, readState(key, mode)));
+            }
+            return java.util.Collections.unmodifiableList(results);
+        }
+        return batchRead(keys, mode);
     }
 
     @Override
@@ -230,12 +271,19 @@ public final class Store implements StoreBackend, AutoCloseable {
     public long incr(byte[] key, long delta) {
         Objects.requireNonNull(key, "key");
         write(key, StoreOpcode.INCR, encodeLong(delta));
-        return readCounter(key);
+        return getCounter(key, ReadMode.ONE);
     }
 
     @Override
     public long getCounter(byte[] key) {
-        return backend.getCounter(key);
+        return getCounter(key, ReadMode.ONE);
+    }
+
+    @Override
+    public long getCounter(byte[] key, ReadMode mode) {
+        Objects.requireNonNull(key, "key");
+        Objects.requireNonNull(mode, "mode");
+        return counterOf(key, readState(key, mode));
     }
 
     @Override
@@ -260,7 +308,14 @@ public final class Store implements StoreBackend, AutoCloseable {
 
     @Override
     public List<byte[]> members(byte[] key) {
-        return backend.members(key);
+        return members(key, ReadMode.ONE);
+    }
+
+    @Override
+    public List<byte[]> members(byte[] key, ReadMode mode) {
+        Objects.requireNonNull(key, "key");
+        Objects.requireNonNull(mode, "mode");
+        return membersOf(key, readState(key, mode));
     }
 
     @Override
@@ -367,10 +422,14 @@ public final class Store implements StoreBackend, AutoCloseable {
             pending.completeExceptionally(new StoreException("store closed"));
         }
         pendingAcks.clear();
-        for (CompletableFuture<Long> pending : pendingReads.values()) {
+        for (CompletableFuture<WireMessage.StoreReadReply> pending : pendingReads.values()) {
             pending.completeExceptionally(new StoreException("store closed"));
         }
         pendingReads.clear();
+        for (CompletableFuture<WireMessage.StoreReadBatchReply> pending : pendingBatches.values()) {
+            pending.completeExceptionally(new StoreException("store closed"));
+        }
+        pendingBatches.clear();
         tickets.clear();
         lastWrite.clear();
         backend.close();
@@ -496,64 +555,322 @@ public final class Store implements StoreBackend, AutoCloseable {
         }
     }
 
-    // ---- Counter read-back (minimal StoreRead round trip) ----
+    // ---- Read path (Task 13): LOCAL / ONE / MERGED reads, batch reads, read repair ----
 
-    private long readCounter(byte[] key) {
+    /**
+     * Reads the entry state of {@code key} under {@code mode}. {@code LOCAL} and {@code ONE}
+     * serve locally when this node is in the shard's live replica set and otherwise forward to
+     * the first replica; {@code MERGED} queries every reachable replica and merges. Returns
+     * {@code null} for an absent key.
+     */
+    private EntryState readState(byte[] key, ReadMode mode) {
         int shard = ring.shard(key);
         List<String> replicas = ring.replicas(shard, membership.liveStoreNodes());
-        if (replicas.isEmpty() || replicas.contains(selfId)) {
-            return backend.getCounter(key);
+        if (replicas.isEmpty()) {
+            throw new StoreUnavailableException("no live replica for key " + describe(key));
         }
-        String target = replicas.get(0);
+        if (mode == ReadMode.MERGED) {
+            return mergedRead(key, replicas);
+        }
+        if (replicas.contains(selfId)) {
+            return backend.snapshotFull(key);
+        }
+        return readFromReplica(key, replicas.get(0), mode);
+    }
+
+    /** Queries one replica for the full entry state, awaiting its {@code StoreReadReply}. */
+    private EntryState readFromReplica(byte[] key, String target, ReadMode mode) {
         long requestId = readSeq.incrementAndGet();
-        CompletableFuture<Long> future = new CompletableFuture<>();
+        CompletableFuture<WireMessage.StoreReadReply> future = new CompletableFuture<>();
         pendingReads.put(requestId, future);
-        if (!services.send(target, new WireMessage.StoreRead(key, requestId, ReadMode.ONE.ordinal()))) {
+        if (!services.send(target, new WireMessage.StoreRead(key, requestId, mode.id()))) {
             pendingReads.remove(requestId);
             throw new StoreUnavailableException(
-                    "cannot reach replica " + target + " for counter read-back of " + describe(key));
+                    "cannot reach replica " + target + " for read of " + describe(key));
+        }
+        try {
+            return toEntryState(future.get(READ_TIMEOUT_MILLIS, TimeUnit.MILLISECONDS), key);
+        } catch (TimeoutException e) {
+            throw new StoreUnavailableException(
+                    "read of " + describe(key) + " timed out awaiting replica " + target, e);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new StoreUnavailableException(
+                    "read of " + describe(key) + " interrupted", e);
+        } catch (ExecutionException e) {
+            throw new StoreUnavailableException(
+                    "read of " + describe(key) + " failed", e.getCause());
+        } finally {
+            pendingReads.remove(requestId);
+        }
+    }
+
+    /**
+     * Queries every reachable replica (the local replica included) and merges their full entry
+     * states. A replica that is unreachable is skipped and left for anti-entropy; if none is
+     * reachable the read throws {@link StoreUnavailableException}. Any replica whose returned
+     * state is behind the merge is repaired with the merged {@code StoreState}, without blocking
+     * the caller on the repair.
+     */
+    private EntryState mergedRead(byte[] key, List<String> replicas) {
+        EntryState merged = null;
+        int reached = 0;
+        List<ReplicaState> states = new ArrayList<>(replicas.size());
+        for (String replica : replicas) {
+            EntryState state;
+            if (replica.equals(selfId)) {
+                state = backend.snapshotFull(key);
+                reached++;
+            } else {
+                try {
+                    state = readFromReplica(key, replica, ReadMode.MERGED);
+                    reached++;
+                } catch (StoreUnavailableException e) {
+                    continue; // unreachable: merge what is reachable; anti-entropy repairs later
+                }
+            }
+            states.add(new ReplicaState(replica, state));
+            merged = EntryState.merge(merged, state);
+        }
+        if (reached == 0) {
+            throw new StoreUnavailableException("no reachable replica for key " + describe(key));
+        }
+        for (ReplicaState replica : states) {
+            if (replica.replica.equals(selfId) || merged == null
+                    || EntryState.sameContent(merged, replica.state)) {
+                continue;
+            }
+            // Read repair: the merged state dominates this replica's state; push it and return.
+            services.send(replica.replica, merged.toStoreState(0L, key));
+        }
+        return merged;
+    }
+
+    /** Routes a batch of {@code LOCAL}/{@code ONE} reads by shard, split at the batch caps. */
+    private List<byte[]> batchRead(List<byte[]> keys, ReadMode mode) {
+        Map<String, List<byte[]>> byReplica = new LinkedHashMap<>();
+        for (byte[] key : keys) {
+            int shard = ring.shard(key);
+            List<String> replicas = ring.replicas(shard, membership.liveStoreNodes());
+            if (replicas.isEmpty()) {
+                throw new StoreUnavailableException("no live replica for key " + describe(key));
+            }
+            String target = replicas.contains(selfId) ? selfId : replicas.get(0);
+            byReplica.computeIfAbsent(target, ignored -> new ArrayList<>()).add(key);
+        }
+        Map<ByteKey, byte[]> values = new java.util.HashMap<>();
+        for (Map.Entry<String, List<byte[]>> group : byReplica.entrySet()) {
+            if (group.getKey().equals(selfId)) {
+                for (byte[] key : group.getValue()) {
+                    values.put(new ByteKey(key), backend.get(key));
+                }
+            } else {
+                fetchBatch(group.getKey(), group.getValue(), mode, values);
+            }
+        }
+        List<byte[]> results = new ArrayList<>(keys.size());
+        for (byte[] key : keys) {
+            results.add(values.get(new ByteKey(key)));
+        }
+        return java.util.Collections.unmodifiableList(results);
+    }
+
+    /** Fetches one replica's keys in capped batches, re-requesting the remainder on truncation. */
+    private void fetchBatch(String target, List<byte[]> keys, ReadMode mode,
+            Map<ByteKey, byte[]> values) {
+        int maxKeys = options.maxBatchKeys();
+        long maxBytes = options.maxBatchBytes();
+        int cursor = 0;
+        while (cursor < keys.size()) {
+            List<byte[]> batch = new ArrayList<>();
+            long requestBytes = 0;
+            while (cursor < keys.size() && batch.size() < maxKeys) {
+                byte[] key = keys.get(cursor);
+                long size = 4L + key.length;
+                if (!batch.isEmpty() && requestBytes + size > maxBytes) {
+                    break;
+                }
+                batch.add(key);
+                requestBytes += size;
+                cursor++;
+            }
+            if (batch.isEmpty()) {
+                // A single key whose own bytes exceed the cap is still sent on its own.
+                batch.add(keys.get(cursor));
+                cursor++;
+            }
+            WireMessage.StoreReadBatchReply reply = requestBatch(target, batch, mode);
+            int mapped = Math.min(batch.size(), reply.entries().size());
+            for (int i = 0; i < mapped; i++) {
+                byte[] key = batch.get(i);
+                values.put(new ByteKey(key),
+                        valueOf(key, toEntryState(reply.entries().get(i), key)));
+            }
+            if (reply.truncated()) {
+                // The replica answered fewer keys than requested; re-request the remainder.
+                cursor -= batch.size() - mapped;
+            }
+        }
+    }
+
+    /** Sends one {@code StoreReadBatch} and awaits its reply. */
+    private WireMessage.StoreReadBatchReply requestBatch(String target, List<byte[]> batch,
+            ReadMode mode) {
+        long requestId = readSeq.incrementAndGet();
+        CompletableFuture<WireMessage.StoreReadBatchReply> future = new CompletableFuture<>();
+        pendingBatches.put(requestId, future);
+        int maxBytes = (int) Math.min(options.maxBatchBytes(), Integer.MAX_VALUE);
+        if (!services.send(target, new WireMessage.StoreReadBatch(requestId, mode.id(),
+                List.copyOf(batch), maxBytes))) {
+            pendingBatches.remove(requestId);
+            throw new StoreUnavailableException(
+                    "cannot reach replica " + target + " for batch read");
         }
         try {
             return future.get(READ_TIMEOUT_MILLIS, TimeUnit.MILLISECONDS);
         } catch (TimeoutException e) {
-            pendingReads.remove(requestId);
             throw new StoreUnavailableException(
-                    "counter read-back timed out for " + describe(key), e);
+                    "batch read timed out awaiting replica " + target, e);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
-            pendingReads.remove(requestId);
-            throw new StoreUnavailableException(
-                    "counter read-back interrupted for " + describe(key), e);
+            throw new StoreUnavailableException("batch read interrupted", e);
         } catch (ExecutionException e) {
-            pendingReads.remove(requestId);
-            throw new StoreUnavailableException(
-                    "counter read-back failed for " + describe(key), e.getCause());
+            throw new StoreUnavailableException("batch read failed", e.getCause());
+        } finally {
+            pendingBatches.remove(requestId);
         }
     }
 
-    /** Serves a {@code StoreRead} from the local backend (counter read-back; Task 13 generalizes). */
+    /** Serves a {@code StoreRead} from the local entry, carrying the full state envelope. */
     private void handleRead(String from, WireMessage.StoreRead read) {
         try {
-            byte[] state = backend.counterState(read.key());
-            boolean found = state != null;
-            services.send(from, new WireMessage.StoreReadReply(read.requestId(), found,
-                    CrdtType.COUNTER.id(), EMPTY, found ? state : EMPTY, EMPTY,
-                    StoreEntry.NO_DEADLINE));
+            services.send(from, readReply(read.requestId(), read.key()));
         } catch (RuntimeException e) {
             services.send(from, new WireMessage.StoreReadReply(read.requestId(), false,
-                    CrdtType.COUNTER.id(), EMPTY, EMPTY, EMPTY, StoreEntry.NO_DEADLINE));
+                    CrdtType.BYTES.id(), EMPTY, EMPTY, EMPTY, StoreEntry.NO_DEADLINE));
         }
+    }
+
+    /** Serves a {@code StoreReadBatch} from the local keyspace, truncating at the byte cap. */
+    private void handleReadBatch(String from, WireMessage.StoreReadBatch batch) {
+        try {
+            List<WireMessage.StoreReadReply> entries = new ArrayList<>();
+            long bytes = 0;
+            boolean truncated = false;
+            for (byte[] key : batch.keys()) {
+                WireMessage.StoreReadReply reply = readReply(batch.requestId(), key);
+                long size = WireSize.estimate(reply);
+                if (!entries.isEmpty() && bytes + size > batch.maxBytes()) {
+                    truncated = true;
+                    break;
+                }
+                entries.add(reply);
+                bytes += size;
+            }
+            services.send(from, new WireMessage.StoreReadBatchReply(batch.requestId(), entries,
+                    truncated));
+        } catch (RuntimeException e) {
+            LOG.log(System.Logger.Level.WARNING,
+                    "[" + selfId + "] failed to serve store batch read from " + from + ": " + e);
+            services.send(from, new WireMessage.StoreReadBatchReply(batch.requestId(), List.of(),
+                    false));
+        }
+    }
+
+    /** Reads the local entry as a {@code StoreReadReply}, absent keys reporting {@code found=false}. */
+    private WireMessage.StoreReadReply readReply(long requestId, byte[] key) {
+        EntryState snap = backend.snapshotFull(key);
+        if (snap == null) {
+            return new WireMessage.StoreReadReply(requestId, false, CrdtType.BYTES.id(), EMPTY,
+                    EMPTY, EMPTY, StoreEntry.NO_DEADLINE);
+        }
+        return new WireMessage.StoreReadReply(requestId, true, snap.type, snap.typeHlc,
+                snap.encodeEnvelope(), snap.versions, snap.deadlineMillis);
     }
 
     private void handleReadReply(String from, WireMessage.StoreReadReply reply) {
-        CompletableFuture<Long> future = pendingReads.remove(reply.requestId());
-        if (future == null) {
-            return;
+        CompletableFuture<WireMessage.StoreReadReply> future = pendingReads.remove(reply.requestId());
+        if (future != null) {
+            future.complete(reply);
         }
-        long value = reply.found() && reply.state().length > 0
-                ? PnCounter.decode(reply.state()).value()
-                : 0L;
-        future.complete(value);
+    }
+
+    private void handleReadBatchReply(String from, WireMessage.StoreReadBatchReply reply) {
+        CompletableFuture<WireMessage.StoreReadBatchReply> future =
+                pendingBatches.remove(reply.requestId());
+        if (future != null) {
+            future.complete(reply);
+        }
+    }
+
+    /** Merges a read-repair {@code StoreState} into the local entry. */
+    private void handleState(String from, WireMessage.StoreState state) {
+        try {
+            backend.merge(state);
+        } catch (RuntimeException e) {
+            LOG.log(System.Logger.Level.WARNING,
+                    "[" + selfId + "] failed to merge store state from " + from + ": " + e);
+        }
+    }
+
+    /** Converts a {@code StoreReadReply} into the entry state it carries (null when absent). */
+    private static EntryState toEntryState(WireMessage.StoreReadReply reply, byte[] key) {
+        if (!reply.found()) {
+            return null;
+        }
+        return EntryState.fromStoreState(new WireMessage.StoreState(0L, key, reply.type(),
+                reply.typeHlc(), reply.state(), reply.versions(), reply.deadline()));
+    }
+
+    /** Extracts the {@code BYTES} value from an entry state, or {@code null} when absent. */
+    private byte[] valueOf(byte[] key, EntryState state) {
+        if (state == null || state.deleted || isExpired(state)) {
+            return null;
+        }
+        if (state.type != CrdtType.BYTES.id()) {
+            throw typeMismatch(key, state.type, CrdtType.BYTES);
+        }
+        if (state.state.length == 0) {
+            return null;
+        }
+        return LwwRegister.decode(state.state).bytes();
+    }
+
+    /** Extracts the {@code COUNTER} value from an entry state, or {@code 0} when absent. */
+    private long counterOf(byte[] key, EntryState state) {
+        if (state == null || state.deleted || isExpired(state)) {
+            return 0L;
+        }
+        if (state.type != CrdtType.COUNTER.id()) {
+            throw typeMismatch(key, state.type, CrdtType.COUNTER);
+        }
+        return state.state.length == 0 ? 0L : PnCounter.decode(state.state).value();
+    }
+
+    /** Extracts the {@code SET} members from an entry state, or an empty list when absent. */
+    private List<byte[]> membersOf(byte[] key, EntryState state) {
+        if (state == null || state.deleted || isExpired(state)) {
+            return List.of();
+        }
+        if (state.type != CrdtType.SET.id()) {
+            throw typeMismatch(key, state.type, CrdtType.SET);
+        }
+        return state.state.length == 0 ? List.of() : OrSet.decode(state.state).members();
+    }
+
+    /** Returns whether an entry state's deadline has passed. */
+    private boolean isExpired(EntryState state) {
+        long deadline = state.deadlineMillis;
+        return deadline != StoreEntry.NO_DEADLINE && System.currentTimeMillis() >= deadline;
+    }
+
+    private static TypeMismatchException typeMismatch(byte[] key, int actual, CrdtType expected) {
+        return new TypeMismatchException("key " + describe(key) + " has type " + actual
+                + ", not " + expected);
+    }
+
+    /** A replica and the state it returned for a merged read. */
+    private record ReplicaState(String replica, EntryState state) {
     }
 
     // ---- Handshake internals ----

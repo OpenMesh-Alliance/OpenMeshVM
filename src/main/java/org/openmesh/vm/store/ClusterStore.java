@@ -75,6 +75,20 @@ public final class ClusterStore {
     }
 
     /**
+     * Returns the current {@code BYTES} register value at {@code key} under {@code mode}. A
+     * {@code LOCAL} read serves from a local ready replica and otherwise falls back to
+     * {@code ONE}; {@code MERGED} merges every reachable replica.
+     *
+     * @param key the key, 1 to 256 UTF-8 bytes
+     * @param mode how the read is satisfied
+     * @return the value, or {@code null} when absent
+     * @throws TypeMismatchException if {@code key} holds a {@code COUNTER} or {@code SET}
+     */
+    public byte[] get(String key, ReadMode mode) {
+        return backend.get(encodeKey(key), Objects.requireNonNull(mode, "mode"));
+    }
+
+    /**
      * Applies {@code delta} to the {@code COUNTER} at {@code key}, creating it when absent, and
      * returns the new sum.
      *
@@ -97,6 +111,19 @@ public final class ClusterStore {
      */
     public long getCounter(String key) {
         return backend.getCounter(encodeKey(key));
+    }
+
+    /**
+     * Returns the current {@code COUNTER} value at {@code key} under {@code mode}. The default
+     * {@link #getCounter(String)} routes like {@code ONE} on a cluster.
+     *
+     * @param key the key, 1 to 256 UTF-8 bytes
+     * @param mode how the read is satisfied
+     * @return the counter value, or {@code 0} when absent
+     * @throws TypeMismatchException if {@code key} holds a {@code BYTES} or {@code SET}
+     */
+    public long getCounter(String key, ReadMode mode) {
+        return backend.getCounter(encodeKey(key), Objects.requireNonNull(mode, "mode"));
     }
 
     /**
@@ -131,6 +158,19 @@ public final class ClusterStore {
      */
     public List<byte[]> members(String key) {
         return backend.members(encodeKey(key));
+    }
+
+    /**
+     * Returns the members of the {@code SET} at {@code key} under {@code mode}. The default
+     * {@link #members(String)} routes like {@code ONE} on a cluster.
+     *
+     * @param key the key, 1 to 256 UTF-8 bytes
+     * @param mode how the read is satisfied
+     * @return the members, or an empty list when the key is absent or expired
+     * @throws TypeMismatchException if {@code key} holds a {@code BYTES} or {@code COUNTER}
+     */
+    public List<byte[]> members(String key, ReadMode mode) {
+        return backend.members(encodeKey(key), Objects.requireNonNull(mode, "mode"));
     }
 
     /**
