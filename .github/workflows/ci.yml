@@ -86,6 +86,15 @@ jobs:
           path: target/surefire-reports/
           retention-days: 7
 
+      - name: Upload coverage report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: coverage-jdk${{ matrix.java }}
+          path: target/site/jacoco/
+          if-no-files-found: ignore
+          retention-days: 7
+
   test-windows:
     runs-on: windows-latest
     timeout-minutes: 30

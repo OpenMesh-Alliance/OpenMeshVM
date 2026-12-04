@@ -34,7 +34,8 @@ cd OpenMeshVM
 The suite covers the allocator, wire codec, TCP transport, local actors, cluster routing, replication, migration, failover, and a process-level kill test (`ProcessFailoverIT`).
 
 On macOS and Linux use `./mvnw test` and `./mvnw -DskipTests package`; CI runs both JDKs on Ubuntu
-and the documented `.\mvnw.cmd` command on Windows (JDK 21).
+and the documented `.\mvnw.cmd` command on Windows (JDK 21). Every test run writes a JaCoCo report to
+`target/site/jacoco/`, published as a CI artifact; coverage is measured but not gated by a threshold.
 
 ## Two-node demo
 
