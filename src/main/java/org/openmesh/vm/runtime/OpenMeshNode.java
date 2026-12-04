@@ -927,7 +927,7 @@ public final class OpenMeshNode implements AutoCloseable {
                 + 4 + Utf8.encodedLength(owner)
                 + 8 + 1
                 + 4 + Utf8.encodedLength(type)
-                + 8 + 1 + 8
+                + 4 + 8 + 1 + 8
                 + 4 + state.length
                 + 4
                 + 8;
@@ -1249,6 +1249,15 @@ public final class OpenMeshNode implements AutoCloseable {
                 case WireMessage.Placement ignored -> {
                 }
                 case WireMessage.Hello ignored -> {
+                }
+                // Routing for the session-host frames is wired in Tasks 6 and 11.
+                case WireMessage.Ask ignored -> {
+                }
+                case WireMessage.AskReply ignored -> {
+                }
+                case WireMessage.Delete ignored -> {
+                }
+                case WireMessage.DeleteReply ignored -> {
                 }
                 case WireMessage.Unknown unknown -> LOG.log(System.Logger.Level.DEBUG,
                         "[" + selfId + "] ignoring unknown wire type " + unknown.type());

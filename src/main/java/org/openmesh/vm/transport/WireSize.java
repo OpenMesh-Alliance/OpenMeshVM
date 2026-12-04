@@ -47,6 +47,11 @@ public final class WireSize {
             case WireMessage.Hello hello -> 32 + utf8(hello.nodeId());
             case WireMessage.Heartbeat heartbeat -> 32 + utf8(heartbeat.nodeId());
             case WireMessage.Leave leave -> 32 + utf8(leave.nodeId());
+            case WireMessage.Ask ask -> 48 + utf8(ask.actor().value()) + ask.payload().length;
+            case WireMessage.AskReply reply -> 32 + utf8(reply.ownerNode())
+                    + reply.payload().length + utf8(reply.error());
+            case WireMessage.Delete delete -> 48 + utf8(delete.actor().value());
+            case WireMessage.DeleteReply reply -> 24 + utf8(reply.error());
             case WireMessage.Unknown ignored -> 16;
         };
     }

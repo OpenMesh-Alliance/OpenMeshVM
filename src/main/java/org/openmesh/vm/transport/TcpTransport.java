@@ -497,6 +497,11 @@ public final class TcpTransport implements Transport {
             closeQuietly(socket);
             throw new ProtocolException("invalid peer identity in handshake");
         }
+        if (hello.protocolVersion() != Codec.PROTOCOL_VERSION) {
+            closeQuietly(socket);
+            throw new ProtocolException("protocol version " + hello.protocolVersion()
+                    + " is not supported (expected " + Codec.PROTOCOL_VERSION + ")");
+        }
         if (!allowedIds.contains(hello.nodeId()) || hello.nodeId().equals(selfId)) {
             closeQuietly(socket);
             throw new ProtocolException(
