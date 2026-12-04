@@ -620,8 +620,96 @@ final class KeyspaceBackend implements StoreBackend {
         return snap == null ? null : snap.toStoreState(syncId, key);
     }
 
+    /** Returns whether the keyspace still holds an entry for {@code key} (live or tombstoned). */
+    boolean hasEntry(byte[] key) {
+        Objects.requireNonNull(key, "key");
+        ReentrantLock lock = lockFor(key);
+        lock.lock();
+        try {
+            return keyspace.get(key) != null;
+        } finally {
+            lock.unlock();
+        }
+    }
+
     /**
-     * Closes the backing {@link Keyspace}, freeing every entry's off-heap state and the allocator.
+     * Clears shard {@code shard}: removes every entry under its per-key lock and frees the
+     * off-heap state. Used when a fenced node discards the shards it owns before resyncing.
+     */
+    void clearShard(int shard) {
+        List<byte[]> keys = shardKeys(shard);
+        for (byte[] key : keys) {
+            ReentrantLock lock = lockFor(key);
+            lock.lock();
+            try {
+                keyspace.remove(key);
+            } finally {
+                lock.unlock();
+            }
+        }
+    }
+
+    /**
+     * Returns this backend's knowledge frontier for shard {@code shard}: the per-origin maximum
+     * sequence across every entry (live or tombstoned) in the shard. This is the vector a peer
+     * would have to dominate before this node may collect a tombstone in the shard.
+     */
+    VersionVector shardFrontier(int shard) {
+        VersionVector frontier = VersionVector.empty();
+        for (StoreEntry entry : keyspace.entries(shard, 0, Integer.MAX_VALUE)) {
+            frontier = frontier.merge(entry.versions());
+        }
+        return frontier;
+    }
+
+    /**
+     * Collects tombstones (and expired entries) in shard {@code shard} that every current replica
+     * has converged on and that are older than {@code graceMillis}. {@code minFrontier} is the
+     * per-origin minimum frontier across every current replica (this node included); a tombstone
+     * is collectible only when {@code minFrontier} dominates its version vector. Returns the
+     * number of entries physically removed. Live entries and not-yet-converged or too-young
+     * tombstones are left untouched.
+     */
+    int collectTombstones(int shard, VersionVector minFrontier, long graceMillis, long nowMillis) {
+        int collected = 0;
+        List<byte[]> keys = shardKeys(shard);
+        for (byte[] key : keys) {
+            ReentrantLock lock = lockFor(key);
+            lock.lock();
+            try {
+                StoreEntry entry = keyspace.get(key);
+                if (entry == null || !isCollectible(entry, minFrontier, graceMillis, nowMillis)) {
+                    continue;
+                }
+                keyspace.remove(key);
+                collected++;
+            } finally {
+                lock.unlock();
+            }
+        }
+        return collected;
+    }
+
+    /** Whether an entry is a tombstone (or expired) old enough and converged enough to collect. */
+    private boolean isCollectible(StoreEntry entry, VersionVector minFrontier, long graceMillis,
+            long nowMillis) {
+        if (!entry.deleted() && !(entry.deadlineMillis() != StoreEntry.NO_DEADLINE
+                && nowMillis >= entry.deadlineMillis())) {
+            return false; // live entry: never collect
+        }
+        long age;
+        if (entry.deleted()) {
+            age = nowMillis - entry.tombstoneHlc().physicalMillis();
+        } else {
+            age = nowMillis - entry.deadlineMillis();
+        }
+        if (age < graceMillis) {
+            return false; // younger than the grace: may still be resurrected
+        }
+        return minFrontier.dominates(entry.versions());
+    }
+
+    /** Closes the backing {@link Keyspace}, freeing every entry's off-heap state and the allocator.
      * Idempotent. Package-private: only the owning {@link Store} (which owns this backend) closes
      * it, as part of the node lifecycle.
      */

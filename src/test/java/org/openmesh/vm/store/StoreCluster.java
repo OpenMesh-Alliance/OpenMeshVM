@@ -63,8 +63,10 @@ final class StoreCluster implements AutoCloseable {
                 if (from.equals(to)) {
                     continue;
                 }
-                store.onMessage(to, new WireMessage.StoreHello(to, 1L, replicaFactor, shardCount,
-                        List.of()));
+                // Deliver each node's actual store epoch, so a later re-hello with the same epoch
+                // classifies as a fence and a new epoch as a restart.
+                store.onMessage(to, new WireMessage.StoreHello(to, stores.get(to).storeEpoch(),
+                        replicaFactor, shardCount, List.of()));
             }
         }
         for (String from : stores.keySet()) {
@@ -133,6 +135,33 @@ final class StoreCluster implements AutoCloseable {
     void hello(String from, String to, long epoch) {
         stores.get(from).onMessage(to, new WireMessage.StoreHello(to, epoch, options.replicaFactor(),
                 options.shardCount(), List.of()));
+    }
+
+    /** Delivers {@code to}'s actual current epoch into {@code from}, for a restart that changes epochs. */
+    void helloActual(String from, String to) {
+        stores.get(from).onMessage(to, new WireMessage.StoreHello(to, epochOf(to),
+                options.replicaFactor(), options.shardCount(), List.of()));
+    }
+
+    /** Returns {@code id}'s current store epoch (random per process life). */
+    long epochOf(String id) {
+        return stores.get(id).storeEpoch();
+    }
+
+    /**
+     * Replaces {@code id}'s store with a fresh instance (a new random store epoch), simulating a
+     * process restart: the new store starts empty and must resync its shards. Returns the fresh
+     * store; the previous one is closed to free its off-heap state.
+     */
+    Store restart(String id) {
+        Store previous = stores.get(id);
+        if (previous != null) {
+            previous.close();
+        }
+        Store fresh = new Store(options, routers.get(id));
+        fresh.start();
+        stores.put(id, fresh);
+        return fresh;
     }
 
     /** Delivers one heartbeat from {@code to} into {@code from}'s store. */

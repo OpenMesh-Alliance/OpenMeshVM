@@ -162,6 +162,14 @@ public final class Store implements StoreBackend, AutoCloseable {
     /** Bounded hint buffer, replayed to a returning replica or discarded when it is fenced. */
     private final HintStore hints;
 
+    /** Per-shard, per-peer acknowledged frontier: what each peer has converged on for a shard,
+     * fed by anti-entropy digest matches and repair acks. Gates tombstone GC. Reset on fence/restart. */
+    private final java.util.Map<Integer, java.util.Map<String, VersionVector>> peerFrontiers =
+            new ConcurrentHashMap<>();
+
+    /** Cursor for the paced, bounded background GC sweep, advanced one shard per tick. */
+    private final AtomicLong gcCursor = new AtomicLong();
+
     /** In-flight replication tickets, keyed by op id for ack correlation. */
     private final java.util.Map<WireMessage.StoreOpId, ReplicationTicket> tickets =
             new ConcurrentHashMap<>();
@@ -177,8 +185,6 @@ public final class Store implements StoreBackend, AutoCloseable {
     private final java.util.Map<Long, PendingSync> pendingSyncs = new ConcurrentHashMap<>();
     /** Which shards this node was a replica of after the previous reconcile, to detect entering. */
     private boolean[] wasReplica;
-    /** Whether this node has ever seen a multi-node live set; gates bootstrap vs. cold seed. */
-    private boolean everMultiNode;
     /** Serializes readiness/entering reconciliation across the hello (control) and heartbeat (data) queues. */
     private final Object reconcileLock = new Object();
 
@@ -210,7 +216,7 @@ public final class Store implements StoreBackend, AutoCloseable {
         this.clusterStore = new ClusterStore(this, options);
         this.scanExecutor = Executors.newVirtualThreadPerTaskExecutor();
         this.antiEntropy = new AntiEntropy(options, selfId, ring, membership, readiness, backend,
-                services, this::markReadyOnData, syncSeq, scanExecutor);
+                services, this::markReadyOnData, this::recordShardAck, syncSeq, scanExecutor);
     }
 
     /** Marks the store started. Nothing else to start; timers and anti-entropy arrive later. */
@@ -298,6 +304,70 @@ public final class Store implements StoreBackend, AutoCloseable {
         return antiEntropy.pendingCount();
     }
 
+    /** The process-scoped store epoch, advertised in {@code STORE_HELLO} (test accessor). */
+    long storeEpoch() {
+        return storeEpoch;
+    }
+
+    /** Test/observability hook: whether the keyspace still holds an entry for {@code key}. */
+    boolean hasEntry(byte[] key) {
+        return backend.hasEntry(key);
+    }
+
+    /**
+     * Runs one deterministic GC sweep for {@code shard}: collects tombstones and expired entries
+     * that are older than {@link StoreOptions#tombstoneGrace()} and that every current replica has
+     * acknowledged (see {@link #recordShardAck}).
+     */
+    void gcOnce(int shard) {
+        if (closed || !readiness.isReady(shard)) {
+            return;
+        }
+        Set<String> live = membership.liveStoreNodes();
+        List<String> replicas = ring.replicas(shard, live);
+        VersionVector minFrontier = backend.shardFrontier(shard);
+        java.util.Map<String, VersionVector> peers = peerFrontiers.get(shard);
+        for (String replica : replicas) {
+            if (replica.equals(selfId)) {
+                continue;
+            }
+            VersionVector acked = peers == null ? null : peers.get(replica);
+            if (acked == null) {
+                return; // a current replica has not yet acknowledged: not safe to collect
+            }
+            minFrontier = minFrontier.min(acked);
+        }
+        backend.collectTombstones(shard, minFrontier, options.tombstoneGrace().toMillis(),
+                System.currentTimeMillis());
+    }
+
+    /**
+     * Records {@code peer}'s acknowledged frontier for {@code shard}, folded into any prior ack.
+     * Fed by anti-entropy digest matches and repair acks; also the package-private hook a test uses
+     * to force the convergence condition deterministically.
+     */
+    void recordShardAck(int shard, String peer, VersionVector frontier) {
+        if (frontier == null || frontier.entries().isEmpty()) {
+            frontier = VersionVector.empty();
+        }
+        peerFrontiers.computeIfAbsent(shard, s -> new ConcurrentHashMap<>())
+                .merge(peer, frontier, VersionVector::merge);
+    }
+
+    /**
+     * Forces the convergence condition for {@code shard}: records this node's current frontier as
+     * acknowledged by every other current replica, so a {@link #gcOnce} sweep may collect the
+     * shard's tombstones. Test-only helper for deterministic GC control.
+     */
+    void forceConverged(int shard) {
+        VersionVector frontier = backend.shardFrontier(shard);
+        for (String replica : ring.replicas(shard, membership.liveStoreNodes())) {
+            if (!replica.equals(selfId)) {
+                recordShardAck(shard, replica, frontier);
+            }
+        }
+    }
+
     // ---- Membership and session events, fed by the owning node ----
 
     /**
@@ -313,12 +383,9 @@ public final class Store implements StoreBackend, AutoCloseable {
         armHelloDeadline(peer);
         // A peer that was declared dead reconnects as fenced (same epoch) or restarted (new
         // epoch); its queued hints are stale and must not be replayed. A short disconnect that
-        // was never marked dead replays its hints in order.
-        //
-        // TODO(Task 16): a peer that restarted with a new epoch without ever being declared dead
-        // is only classified at STORE_HELLO (after this connect event), so its stale hints are
-        // currently replayed here. The restart/fence flow should defer hint replay until the
-        // hello classifies the peer, discarding hints for restarted peers.
+        // was never marked dead replays its hints in order. A peer declared dead and restarted is
+        // covered here (isDead), and its remaining stale hints are dropped again at STORE_HELLO
+        // when the new epoch is classified (restartPeer).
         if (membership.isDead(peer)) {
             hints.discard(peer);
         } else {
@@ -1299,6 +1366,14 @@ public final class Store implements StoreBackend, AutoCloseable {
             return;
         }
         membership.onHello(from, hello.storeEpoch(), hello.replicaFactor(), hello.shardCount());
+        // Classify and act on lifecycle transitions the hello revealed: a peer we declared dead
+        // and that returned with the same epoch is fenced; a peer with a new epoch restarted.
+        for (String fenced : membership.takeFenced()) {
+            fencePeer(fenced);
+        }
+        for (String restarted : membership.takeRestarted()) {
+            restartPeer(restarted);
+        }
         // Reply with our own hello once per session; the per-peer flag prevents an echo loop.
         if (repliedTo.add(from)) {
             sendHello(from);
@@ -1350,6 +1425,41 @@ public final class Store implements StoreBackend, AutoCloseable {
                         + HELLO_TIMEOUT_MILLIS + " ms; excluding it from the store");
     }
 
+    /**
+     * Handles a peer we declared dead returning with the <em>same</em> epoch. Its buffered hints
+     * carry deltas it may have missed, but it must not push stale data back, so they are discarded
+     * and the peer is told (with a {@code STORE_RANGE_SYNC} carrying {@code reason=FENCE}) to
+     * discard the shards it owns and resync from a live replica before serving.
+     */
+    private void fencePeer(String peer) {
+        hints.discard(peer);
+        clearPeerAcks(peer);
+        long syncId = syncSeq.incrementAndGet();
+        services.send(peer, new WireMessage.StoreRangeSync(syncId, REASON_FENCE, 0,
+                options.shardCount(), PHASE_BEGIN, List.of()));
+        LOG.log(System.Logger.Level.DEBUG,
+                "[" + selfId + "] fenced returning peer " + peer + "; requested resync");
+    }
+
+    /**
+     * Handles a peer that restarted with a new epoch. Its previous life's data is gone and its
+     * queued hints are stale old-epoch deltas, so both are dropped. The restarted peer resyncs its
+     * own shards (it starts empty and bootstraps), so no further action is needed here.
+     */
+    private void restartPeer(String peer) {
+        hints.discard(peer);
+        clearPeerAcks(peer);
+        LOG.log(System.Logger.Level.DEBUG,
+                "[" + selfId + "] peer " + peer + " restarted (new epoch); discarded stale hints");
+    }
+
+    /** Drops every acknowledged frontier recorded for {@code peer} across all shards. */
+    private void clearPeerAcks(String peer) {
+        for (java.util.Map<String, VersionVector> byPeer : peerFrontiers.values()) {
+            byPeer.remove(peer);
+        }
+    }
+
     private void refreshMembership() {
         if (closed) {
             return;
@@ -1392,7 +1502,6 @@ public final class Store implements StoreBackend, AutoCloseable {
         Set<String> live = membership.liveStoreNodes();
         boolean alone = live.size() == 1;
         boolean singleNodeStore = services.configuredPeers().isEmpty();
-        boolean wasMultiNode = everMultiNode;
 
         boolean[] nowReplica = new boolean[options.shardCount()];
         if (!alone || singleNodeStore) {
@@ -1409,12 +1518,13 @@ public final class Store implements StoreBackend, AutoCloseable {
             if (replica && !was) {
                 if (singleNodeStore) {
                     readiness.markReady(shard);
-                } else if (wasMultiNode && readiness.state(shard) == ShardReadiness.State.UNBOOTSTRAPPED) {
-                    // Entered the set via a live-set change in a running cluster and genuinely
-                    // needs data: fetch from a ready donor. A READY shard that re-enters (the node
-                    // kept it as a donor while it was alone) stays READY — it must not be dropped
-                    // to SYNCING/UNBOOTSTRAPPED by a re-bootstrap. A cold first-connect does not
-                    // bootstrap either — the first write seeds.
+                } else if (readiness.state(shard) == ShardReadiness.State.UNBOOTSTRAPPED) {
+                    // Entered the set: fetch from a ready donor. A READY shard that re-enters (the
+                    // node kept it as a donor while it was alone) stays READY — it must not be
+                    // dropped to SYNCING/UNBOOTSTRAPPED by a re-bootstrap. A cold cluster has no
+                    // ready donor, so the donor NAKs and the shard returns to UNBOOTSTRAPPED, where
+                    // the first write seeds it; a restarted or late-joining node finds a ready donor
+                    // and bootstraps before serving.
                     bootstrapShard(shard);
                 }
             } else if (!replica && was) {
@@ -1425,9 +1535,6 @@ public final class Store implements StoreBackend, AutoCloseable {
                 }
             }
             wasReplica[shard] = replica;
-        }
-        if (!alone) {
-            everMultiNode = true;
         }
     }
 
@@ -1499,6 +1606,24 @@ public final class Store implements StoreBackend, AutoCloseable {
         hints.expire();
         expirePendingSyncs();
         antiEntropy.expire();
+        gcSweep();
+    }
+
+    /**
+     * Paced, bounded tombstone-GC sweep: collects a small number of ready shards per maintenance
+     * tick, advancing a cursor so the scan is spread over every shard and never blocks on one. The
+     * heavy per-key work is bounded by the shard's own size and the tombstone-grace gate, so it
+     * cannot starve live traffic.
+     */
+    private void gcSweep() {
+        if (closed) {
+            return;
+        }
+        int perTick = Math.max(1, options.shardCount() / 256);
+        for (int i = 0; i < perTick; i++) {
+            int shard = Math.floorMod(gcCursor.getAndIncrement(), options.shardCount());
+            gcOnce(shard);
+        }
     }
 
     /** Marks {@code key}'s shard {@code READY} if this node is a replica and it was not bootstrapped. */
@@ -1512,6 +1637,10 @@ public final class Store implements StoreBackend, AutoCloseable {
 
     /** Handles a {@code StoreRangeSync}: a bootstrap request (donor side) or a stream (requester side). */
     private void handleRangeSync(String from, WireMessage.StoreRangeSync sync) {
+        if (sync.reason() == REASON_FENCE) {
+            handleFence(from, sync);
+            return;
+        }
         if (sync.reason() == REASON_REQUEST && sync.phase() == PHASE_BEGIN) {
             serveBootstrap(from, sync);
             return;
@@ -1538,6 +1667,36 @@ public final class Store implements StoreBackend, AutoCloseable {
             services.send(from, new WireMessage.StoreRangeSyncAck(sync.syncId(), sync.shardFrom(),
                     sync.shardCount(), PHASE_END));
         }
+    }
+
+    /**
+     * Handles a {@code reason=FENCE} range sync: a peer that declared us dead is telling us we are
+     * fenced. Discard the shards we own (freeing their state and dropping readiness), then resync
+     * each from a live ready donor before serving again. This is the anti-resurrection guarantee.
+     */
+    private void handleFence(String from, WireMessage.StoreRangeSync sync) {
+        int first = Math.max(0, sync.shardFrom());
+        int last = Math.min(options.shardCount(), sync.shardFrom() + sync.shardCount());
+        Set<String> live = membership.liveStoreNodes();
+        for (int shard = first; shard < last; shard++) {
+            if (ring.isReplica(shard, selfId, live)) {
+                discardShard(shard);
+            }
+        }
+        for (int shard = first; shard < last; shard++) {
+            if (ring.isReplica(shard, selfId, live)) {
+                bootstrapShard(shard);
+            }
+        }
+        LOG.log(System.Logger.Level.DEBUG,
+                "[" + selfId + "] fenced by " + from + "; discarding owned shards and resyncing");
+    }
+
+    /** Discards {@code shard}: frees its off-heap state, drops readiness, and aborts any in-flight sync. */
+    private void discardShard(int shard) {
+        backend.clearShard(shard);
+        readiness.reset(shard);
+        abandonSync(shard);
     }
 
     /** Serves a bootstrap request: streams the requested shards in bounded, key-ordered pages. */

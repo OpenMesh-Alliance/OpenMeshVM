@@ -68,6 +68,7 @@ final class AntiEntropy {
     private final KeyspaceBackend backend;
     private final NodeServices services;
     private final Consumer<byte[]> onData; // markReadyOnData semantics
+    private final AckSink ackSink;         // records a peer's acknowledged shard frontier
     private final AtomicLong syncSeq;
     private final ExecutorService scanExecutor;
 
@@ -90,7 +91,7 @@ final class AntiEntropy {
 
     AntiEntropy(StoreOptions options, String selfId, Ring ring, StoreMembership membership,
             ShardReadiness readiness, KeyspaceBackend backend, NodeServices services,
-            Consumer<byte[]> onData, AtomicLong syncSeq, ExecutorService scanExecutor) {
+            Consumer<byte[]> onData, AckSink ackSink, AtomicLong syncSeq, ExecutorService scanExecutor) {
         this.options = Objects.requireNonNull(options, "options");
         this.selfId = Objects.requireNonNull(selfId, "selfId");
         this.ring = Objects.requireNonNull(ring, "ring");
@@ -99,8 +100,18 @@ final class AntiEntropy {
         this.backend = Objects.requireNonNull(backend, "backend");
         this.services = Objects.requireNonNull(services, "services");
         this.onData = Objects.requireNonNull(onData, "onData");
+        this.ackSink = Objects.requireNonNull(ackSink, "ackSink");
         this.syncSeq = Objects.requireNonNull(syncSeq, "syncSeq");
         this.scanExecutor = Objects.requireNonNull(scanExecutor, "scanExecutor");
+    }
+
+    /**
+     * Receives a peer's acknowledged version vector for a shard, so the owning store can gate
+     * tombstone GC on every current replica having converged on the shard.
+     */
+    @FunctionalInterface
+    interface AckSink {
+        void ack(int shard, String peer, VersionVector frontier);
     }
 
     /** Initiates one exchange with every live peer. Called on the node's maintenance scheduler. */
@@ -130,6 +141,8 @@ final class AntiEntropy {
 
     /** Handles a {@code StoreShardDigest}: correlate the reply inline, then offload the digest scan. */
     void onShardDigest(String from, WireMessage.StoreShardDigest digest) {
+        System.err.println("[DEBUG] onShardDigest from " + from + " closed=" + closed
+                + " syncId=" + digest.syncId());
         if (closed) {
             return;
         }
@@ -148,7 +161,19 @@ final class AntiEntropy {
                 sendPaced(from, new WireMessage.StoreShardDigest(syncId, mine.root(), mine.shardHashes()));
             }
             if (mine.root() == digest.rootHash()) {
-                return; // equal roots: idle silence
+                // Equal roots: both sides hold identical state, so the peer has converged on every
+                // shared shard. Record its acknowledged frontier for tombstone GC.
+                Set<String> live = membership.liveStoreNodes();
+                for (int shard = 0; shard < options.shardCount(); shard++) {
+                    if (closed) {
+                        return;
+                    }
+                    if (isShared(shard, from, live)) {
+                        ackSink.ack(shard, from, mine.frontiers().getOrDefault(shard,
+                                VersionVector.empty()));
+                    }
+                }
+                return; // idle silence
             }
             long[] theirs = digest.shardHashes();
             Set<String> live = membership.liveStoreNodes();
@@ -206,10 +231,19 @@ final class AntiEntropy {
         }
     }
 
-    /** Handles a {@code StoreStateAck}: informational; nothing to correlate for correctness. */
+    /** Handles a {@code StoreStateAck}: fold the peer's merged vector into its shard frontier. */
     void onStateAck(String from, WireMessage.StoreStateAck ack) {
         LOG.log(System.Logger.Level.DEBUG, "[" + selfId + "] anti-entropy repair of "
                 + describe(ack.key()) + " acked by " + from + " (sync " + ack.syncId() + ")");
+        // The peer merged a pushed state and acked with its merged version vector for that key.
+        // Fold it into the peer's acknowledged shard frontier so tombstone GC can observe that the
+        // peer has converged on the repaired key.
+        try {
+            ackSink.ack(ring.shard(ack.key()), from, VersionVector.decode(ack.versions()));
+        } catch (RuntimeException e) {
+            LOG.log(System.Logger.Level.DEBUG, "[" + selfId + "] dropped store state ack from "
+                    + from + ": " + e);
+        }
     }
 
     /** Abandons exchanges and key-digest accumulators that have outlived the exchange timeout. */
@@ -276,15 +310,19 @@ final class AntiEntropy {
     private ShardDigest computeDigest(String peer) {
         Set<String> live = membership.liveStoreNodes();
         long[] shardHashes = new long[options.shardCount()];
+        Map<Integer, VersionVector> frontiers = new HashMap<>();
         for (int shard = 0; shard < options.shardCount(); shard++) {
             if (closed) {
-                return new ShardDigest(0L, shardHashes); // interrupted; caller re-checks closed
+                // interrupted; caller re-checks closed
+                return new ShardDigest(0L, shardHashes, Map.copyOf(frontiers));
             }
             if (isShared(shard, peer, live)) {
                 shardHashes[shard] = shardHash(shard);
+                frontiers.put(shard, backend.shardFrontier(shard));
             }
         }
-        return new ShardDigest(StoreDigest.rootHash(shardHashes), shardHashes);
+        return new ShardDigest(StoreDigest.rootHash(shardHashes), shardHashes,
+                Map.copyOf(frontiers));
     }
 
     /** Whether both this node and {@code peer} are replicas of {@code shard} over {@code live}. */
@@ -419,7 +457,10 @@ final class AntiEntropy {
         return "\"" + new String(key, skip, shown, java.nio.charset.StandardCharsets.UTF_8) + "\"";
     }
 
-    private record ShardDigest(long root, long[] shardHashes) {
+    private record ShardDigest(long root, long[] shardHashes, Map<Integer, VersionVector> frontiers) {
+    }
+
+    private record ShardState(long hash, VersionVector frontier) {
     }
 
     private record Exchange(String peer, long startedAtMillis) {

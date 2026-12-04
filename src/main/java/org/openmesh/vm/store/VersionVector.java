@@ -90,6 +90,25 @@ final class VersionVector {
         return changed ? new VersionVector(next) : this;
     }
 
+    /**
+     * Returns the per-origin <em>minimum</em> of this vector and {@code other}. An origin absent
+     * from either side is treated as sequence 0, so it is dropped from the result (a minimum of 0
+     * means "no replica has advanced"). Used by tombstone GC to compute the frontier that every
+     * current replica has in common: a tombstone is collectible only when this common frontier
+     * {@link #dominates(VersionVector) dominates} the tombstone's version vector.
+     */
+    VersionVector min(VersionVector other) {
+        Objects.requireNonNull(other, "other");
+        TreeMap<String, Long> next = new TreeMap<>();
+        for (Map.Entry<String, Long> entry : sequences.entrySet()) {
+            long otherSeq = other.seq(entry.getKey());
+            if (otherSeq > 0) {
+                next.put(entry.getKey(), Math.min(entry.getValue(), otherSeq));
+            }
+        }
+        return next.isEmpty() ? empty() : new VersionVector(next);
+    }
+
     /** Returns whether this vector has observed every sequence in {@code other}. */
     boolean dominates(VersionVector other) {
         Objects.requireNonNull(other, "other");
