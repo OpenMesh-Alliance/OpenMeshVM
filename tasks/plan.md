@@ -82,6 +82,17 @@ Build the v0 runtime described by `docs/specs/SPEC-openmesh-vm.md`: off-heap act
   - Verify: full test run output.
   - Files: `README.md`, `docs/specs/SPEC-openmesh-vm.md` if needed.
 
+## Session-host track (v0.1, proposed — not started)
+
+The session-host API (ask/reply, push endpoints, per-actor capacity, deletion, ownership
+events) is specified in `docs/specs/SPEC-openmesh-vm.md` §12 and planned in
+`docs/superpowers/plans/2026-12-04-session-host-api.md`. No code has been written.
+
+- [ ] Task 13: Session-host API end to end
+  - Acceptance: SPEC §10 v0.1 criteria; `SessionFailoverIT` proves ask + flush + kill + ask.
+  - Verify: the plan's per-task tests, then `.\mvnw.cmd test`.
+  - Files: `api/`, `memory/SizeClasses.java`, `runtime/`, `transport/`, `cli/NodeMain.java`, tests.
+
 ## Checkpoints
 
 - After Task 5: codec + transport green.

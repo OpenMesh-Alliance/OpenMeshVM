@@ -1,6 +1,6 @@
 # Intent: OpenMeshVM
 
-Status: confirmed (2026-11-30)
+Status: confirmed (2026-11-30); session-host addendum proposed 2026-12-04.
 
 ## Statement of Intent
 
@@ -18,3 +18,23 @@ Status: confirmed (2026-11-30)
 3. No `java.lang.foreign.Arena`; memory management is implemented in the project for maximum control.
 4. Durable actors are replicated asynchronously, opt-in. A crash can lose state written after the last acknowledged snapshot.
 5. The Alliance is an umbrella over independent projects, not a monorepo in the Apache sense. The code of the first project lives in a subdirectory for now.
+
+## Addendum 2026-12-04: Session-host capabilities
+
+Status: proposed, awaiting review. No code exists yet.
+
+- **Trigger:** The first external consumer is a stateful, server-rendered web application (a
+  Phoenix-LiveView-style server) built as its own artifact on top of OpenMeshVM.
+- **Outcome:** The runtime can host per-client sessions. A caller can `ask` an actor and wait
+  for one reply; an actor can push bytes to a local connection endpoint; a session can be
+  created with a per-actor state size and deleted when its connection closes; the host can
+  observe promotion and placement changes to reconnect clients after failover.
+- **Constraint:** No new runtime dependency and no change to the actor contract (single
+  message at a time, off-heap state, stateless behavior). The wire format changes; protocol
+  version 2 is mandatory and mixed-version clusters are rejected.
+- **Non-goals for this addendum:** cluster-wide create-if-absent (still needs quorum), a
+  clustered or watchable CRDT store, durable timers, TLS/authentication, and incremental
+  replication.
+- **Success:** A durable session actor on node A answers an `ask`, is flushed, A is killed
+  with `destroyForcibly()`, the replica promotes, and the same `ask` succeeds from node B with
+  the state intact.

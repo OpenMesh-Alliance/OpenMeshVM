@@ -1,6 +1,6 @@
 # Spec: OpenMeshVM v0
 
-Status: approved by the active session objective (2026-11-30). Any change to this spec must be made here first.
+Status: v0 approved by the active session objective (2026-11-30); §12 and the wire changes are proposed 2026-12-04. Any change to this spec must be made here first.
 
 Related intent: [`docs/intent/openmesh-vm.md`](../intent/openmesh-vm.md)
 
@@ -11,6 +11,10 @@ OpenMeshVM is a Java runtime for distributed actors. It must make three things t
 1. An actor's mutable state lives in **off-heap memory** owned by the runtime, never in a Java object graph. State is a contiguous byte region with an explicit layout; it can be exported as `byte[]` and imported losslessly.
 2. Actors are **location transparent**. A caller addresses an actor by id; the runtime routes the message to whichever node currently owns it.
 3. An actor can be **moved** to another node, and a **durable** actor survives the abrupt death of its owner node by being promoted on a replica node, with the last acknowledged replicated state.
+
+v0.1 (proposed 2026-12-04) adds the session-host surface in §12: request/reply, local push
+endpoints, per-actor state capacity, deletion, and ownership notifications. It does not change
+the three guarantees above.
 
 The first user is the author. The product target is a platform third parties build on, so the public API and wire format must be documented, versioned, and free of accidental heap-state leaks.
 
@@ -24,6 +28,9 @@ The first user is the author. The product target is a platform third parties bui
 - Cross-language actors.
 - Rebalancing beyond an explicit `move` command.
 - Automatic replica re-placement when nodes join.
+- Cluster-wide create-if-absent: a partitioned owner can still create a second cell.
+- A clustered or watchable CRDT store; the store module stays single-node and unwired in v0.1.
+- Durable timers; the host application schedules and re-arms them.
 
 ## 2. Semantics
 
@@ -31,9 +38,9 @@ The first user is the author. The product target is a platform third parties bui
 
 - An actor is identified by a cluster-unique `ActorId` (string, e.g. `counter-1`).
 - An actor has **behavior** (stateless Java object implementing `Actor`) and **state** (off-heap bytes).
-- Behaviors MUST NOT keep mutable state in Java fields. All mutable state is read and written through `ActorState` inside `onMessage`.
+- Behaviors MUST NOT keep mutable state in Java fields. All mutable state is read and written through `ActorState` inside `onMessage` (or `onRequest`, §12.1).
 - Each actor processes one message at a time. Messages for the same actor are processed in enqueue order.
-- An uncaught exception from `onMessage` is logged and the message is dropped; the actor stays alive. (Supervision trees are a later project.)
+- An uncaught exception from `onMessage` or `onRequest` is logged and the message is dropped; the actor stays alive. (Supervision trees are a later project.)
 
 ### 2.2 State
 
@@ -113,36 +120,44 @@ The boxes are responsibilities, not classes. For v0 they all live in `OpenMeshNo
 
 ### 3.1 Wire protocol
 
-One frame = `int length` + payload. The first frame on every connection is `HELLO(nodeId)`. Payload starts with a message type byte. All strings are `int length + UTF-8`; byte arrays are `int length + bytes`.
+One frame = `int length` + payload. The first frame on every connection is `HELLO(nodeId, protocolVersion)`. Payload starts with a message type byte. All strings are `int length + UTF-8`; byte arrays are `int length + bytes`.
 
 Message types:
 
 | Byte | Type | Fields | Direction |
 |---|---|---|---|
-| 1 | `HELLO` | nodeId | connect |
+| 1 | `HELLO` | nodeId, protocolVersion | connect |
 | 2 | `HEARTBEAT` | nodeId, incarnation | broadcast |
 | 3 | `LEAVE` | nodeId, incarnation | broadcast |
-| 4 | `PLACEMENT` | actorId, nodeId, epoch, durable, type | broadcast |
+| 4 | `PLACEMENT` | actorId, nodeId, epoch, durable, type, stateCapacity, deleted | broadcast |
 | 5 | `TELL` | actorId, messageId, payload | sender → owner |
 | 6 | `TELL_ACK` | actorId, messageId | owner → sender |
-| 7 | `STATE_SYNC` | actorId, ownerNode, epoch, durable, type, version, mailboxIncluded, mailboxVersion, stateBytes, mailbox, snapshotId | owner → replica |
+| 7 | `STATE_SYNC` | actorId, ownerNode, epoch, durable, type, stateCapacity, version, mailboxIncluded, mailboxVersion, stateBytes, mailbox, snapshotId | owner → replica |
 | 8 | `STATE_ACK` | actorId, version, snapshotId | replica → owner |
-| 9 | `TRANSFER` | actorId, epoch, durable, type, version, stateBytes, mailbox | owner → target |
+| 9 | `TRANSFER` | actorId, epoch, durable, type, stateCapacity, version, stateBytes, mailbox | owner → target |
 | 10 | `TRANSFER_ACK` | actorId, epoch | target → owner |
 | 11 | `MAILBOX_PUSH` | actorId, epoch, pushId, mailbox | owner → target |
 | 12 | `MOVE` | actorId, targetNode, requestId | any → owner |
 | 13 | `MOVE_REPLY` | requestId, ok, error | owner → requester |
 | 14 | `QUERY` | actorId, requestId | any → owner |
-| 15 | `QUERY_REPLY` | requestId, found, actorId, ownerNode, version, stateBytes, mailboxSize | owner → requester |
+| 15 | `QUERY_REPLY` | requestId, found, actorId, ownerNode, epoch, version, stateBytes, mailboxSize | owner → requester |
 | 16 | `FLUSH` | actorId, requestId | any → owner |
 | 17 | `FLUSH_REPLY` | requestId, ok, version, error | owner → requester |
 | 18 | `MAILBOX_PUSH_ACK` | actorId, epoch, pushId | target → owner |
+| 19 | `ASK` | actorId, requestId, payload | any → owner |
+| 20 | `ASK_REPLY` | requestId, ok, ownerNode, epoch, payload, error | owner → requester |
+| 21 | `DELETE` | actorId, requestId | any → owner |
+| 22 | `DELETE_REPLY` | requestId, ok, error | owner → requester |
 
-A mailbox is encoded as `int count`, then per message: `long messageId`, `string sender`, `bytes payload`. Sender ids are limited to 128 characters and their UTF-8 bytes count toward the mailbox byte budget alongside the payload, both for a live mailbox and for a stored replica. Continuous replication is skipped while the mailbox is non-empty, so it cannot erase a flushed mailbox; once the mailbox drains, the owner sends the new state with an empty mailbox. A `STATE_SYNC` with `mailboxIncluded = false` keeps the replica's existing mailbox, and the replica ignores it when the mailbox version does not match. Every state sync carries a unique `snapshotId`, echoed by `STATE_ACK`; a flush completes only when the ack names the snapshot that included its mailbox.
+A mailbox is encoded as `int count`, then per message: `long messageId`, `string sender`, `bytes payload`. Ask messages are owner-local and are never encoded into a mailbox snapshot (§12.1). Sender ids are limited to 128 characters and their UTF-8 bytes count toward the mailbox byte budget alongside the payload, both for a live mailbox and for a stored replica. Continuous replication is skipped while the mailbox is non-empty, so it cannot erase a flushed mailbox; once the mailbox drains, the owner sends the new state with an empty mailbox. A `STATE_SYNC` with `mailboxIncluded = false` keeps the replica's existing mailbox, and the replica ignores it when the mailbox version does not match. Every state sync carries a unique `snapshotId`, echoed by `STATE_ACK`; a flush completes only when the ack names the snapshot that included its mailbox.
 
 Unknown message types decode to an internal `Unknown` marker, are logged at `DEBUG`, and the frame is skipped; the connection stays open (forward compatibility). Encoding an unknown type is rejected.
 
-There are 18 message types in v0, as listed above.
+There are 22 message types in v0.1, as listed above.
+
+`HELLO` carries protocol version 2. The handshake fails and the session is closed when the
+versions differ; v0.1 has no rolling upgrade. Unknown message types are still skipped for
+forward compatibility, but a version mismatch is rejected before any other frame.
 
 `PLACEMENT` is accepted from any configured member, because a move's source announces the new owner (which may be another node). Members are trusted in v0: there is no authentication, so a member can forge any control frame; the static-membership allowlist only keeps non-members out.
 
@@ -157,6 +172,9 @@ There are 18 message types in v0, as listed above.
 - Actors: a shared `ExecutorService` of virtual threads; per-actor `scheduled` flag guarantees serial execution and ordering.
 - Snapshots pair state (under `stateLock`) and mailbox (under `mailboxLock`); `snapshotLock` serializes snapshot copies and is taken before either of those locks, so a slow actor cannot interleave two copies. Queries use a state-only view plus the volatile mailbox depth. `HEARTBEAT`, `LEAVE`, `PLACEMENT`, and `HELLO` bypass the per-peer inbound queue.
 - Timers: heartbeat/tell-retry and replication each have their own single-thread scheduled executor. The split is deliberate: a replication snapshot waiting on a slow actor must not starve heartbeats. Neither timer mutates actor state without the actor lock.
+- Ask waiters: a local `ask` registers a waiter keyed by its request id. The reply completes it; a timeout removes the waiter but does not cancel the message. `ASK_REPLY` travels on the control queue.
+- Endpoints: `openEndpoint` registers a node-local sink in a concurrent map. `ActorContext.sendEndpoint` calls the sink on the actor thread; the sink must not block. Endpoints are not replicated and are addressed by a node-local `long` that is never reused.
+- Listeners: one dispatcher thread per node with a bounded queue. Callbacks never run while a runtime lock is held; exceptions are caught and logged; a slow listener cannot block heartbeat, replication, or actor processing.
 
 ### 3.3 Socket layer
 
@@ -211,8 +229,10 @@ The process serves until `STOP`/`QUIT` or SIGTERM/SIGINT, whichever comes first.
 Node CLI (stdin, one command per line; stdout, ASCII lines):
 
 ```
-CREATE <actorId> durable|volatile
+CREATE <actorId> durable|volatile [capacity]
 TELL <actorId> <long>
+ASK <actorId>
+DELETE <actorId>
 STATE <actorId>
 MOVE <actorId> <nodeId>
 FLUSH <actorId>
@@ -222,7 +242,7 @@ SLEEP <millis>
 STOP | QUIT
 ```
 
-Responses: `OK ...`, `STATE <actorId> <value> <owner> <version>`, `WHERE <actorId> <node> <epoch>`, `FLUSH <version>`, `STATUS node=... actors=... replicas=... dead=... lag=... outbound=... outboundBytes=... dropped=<outbound frames> inboundDropped=<frames not admitted> repairs=<queued> repairAgeMs=...`, `ERR <message>`, and `READY <nodeId> <port> build=<version>` once started (the build suffix is independent of the log level and includes the CI commit stamp). Startup also logs `OpenMeshVM <version> starting as node <id> on port <port>`; the jar manifest carries `Implementation-Version` and `Implementation-Build`.
+Responses: `OK ...`, `ASK <value>`, `DELETE <ok|absent>`, `STATE <actorId> <value> <owner> <version>`, `WHERE <actorId> <node> <epoch>`, `FLUSH <version>`, `STATUS node=... actors=... replicas=... dead=... lag=... outbound=... outboundBytes=... dropped=<outbound frames> inboundDropped=<frames not admitted> repairs=<queued> repairAgeMs=...`, `ERR <message>`, and `READY <nodeId> <port> build=<version>` once started (the build suffix is independent of the log level and includes the CI commit stamp). Startup also logs `OpenMeshVM <version> starting as node <id> on port <port>`; the jar manifest carries `Implementation-Version` and `Implementation-Build`.
 
 ## 6. Project Structure
 
@@ -238,9 +258,12 @@ OpenMeshVM/                 (repository root)
 ├── .github/workflows/ci.yml
 └── src/
     ├── main/java/org/openmesh/vm/
-    │   ├── api/        Actor, ActorContext, ActorState, ActorId, Message
-    │   ├── memory/     OffHeapAllocator, OffHeapBlock
-    │   ├── runtime/    OpenMeshNode (routing, replication, failure detection), ActorCell, Directory, Placement
+    │   ├── api/        Actor, ActorContext, ActorState, ActorId, Message, RequestActor,
+    │   │                Reply, AskResult, Endpoint, TellOutcome, Durability, ask exceptions
+    │   ├── memory/     OffHeapAllocator, OffHeapBlock, SizeClasses
+    │   ├── runtime/    OpenMeshNode (routing, replication, failure detection), ActorCell,
+    │   │                Directory, Placement, NodeListener, ActorInfo, LocalEndpoint,
+    │   │                PendingReply, StateSnapshot
     │   ├── transport/  Transport, TcpTransport, WireMessage, Codec
     │   ├── socket/     SocketServer, Connection, ConnectionHandler, ServerEvents, Transport seam
     │   ├── demo/       CounterActor
@@ -301,6 +324,14 @@ Conventions:
 | A6 | No replica means state is lost | `FailoverTest.actorWithoutReplicaIsGoneAfterNodeDeath` |
 | A7 | Real `kill -9` of a JVM triggers promotion | `ProcessFailoverIT` |
 | A8 | Node CLI drives all of the above | `ProcessFailoverIT` |
+| A9 | `ask` returns exactly one reply; timeout and actor failure are distinct | `AskTest` |
+| A10 | `ask` routes to a remote owner and survives a retry | `AskRemoteTest` |
+| A11 | A deleted actor frees its block and can be re-created with a higher epoch | `DeleteTest` |
+| A12 | Per-actor capacity is carried to the replica and the migration target | `StateCapacityTest` |
+| A13 | `sendEndpoint` delivers to a local sink and drops after close | `EndpointTest` |
+| A14 | Promotion, placement, and removal notifications reach a listener | `NodeListenerTest` |
+| A15 | A killed owner's durable actor answers `ask` from the peer | `SessionFailoverIT` |
+| A16 | Deletion tombstones expire after the configured TTL | `TombstoneGcTest` |
 
 ## 9. Boundaries
 
@@ -317,6 +348,17 @@ v0 is done when `.\mvnw.cmd test` is green and the following are demonstrated wi
 3. A durable actor on A is flushed, A is killed with `destroyForcibly()`, and B serves the actor with the flushed value, then accepts new messages.
 4. A durable actor with no peer is gone after its node is killed.
 
+### v0.1 session-host acceptance
+
+v0.1 is done when the full suite is green and:
+
+1. A local and a remote `ask` each return exactly one reply and fail distinctly on timeout.
+2. A deleted actor's block is free and the id can be re-created; the tombstone wins over an
+   older placement.
+3. A replica and a migration target allocate the same capacity class as the owner.
+4. A process-level test kills the owner of a durable actor after `ask` + `flush`; the peer
+   promotes it and answers the next `ask` with the flushed state.
+
 ## 11. Known v0 Limitations
 
 - No quorum: partitions can produce two owners (split brain).
@@ -329,3 +371,144 @@ v0 is done when `.\mvnw.cmd test` is green and the following are demonstrated wi
 - A move that times out after the target already installed the actor can leave two copies. There is no rollback protocol in v0.
 - Creating the same actor id concurrently on two nodes is not prevented; the directory converges on one owner but both cells exist.
 - The member set is trusted. Frame handlers bind each message to the session that sent it and to the expected owner/epoch for acks, transfers, and pushes, but without authentication a configured member can still forge a `PLACEMENT` or `STATE_SYNC` that names itself as owner, or reserve an uncreated actor id at the fresh-epoch bound. Authentication and authorization are explicit non-goals for v0.
+- `ask` timeout does not cancel: the message may still be processed, and a retry after failover can apply an event twice. Non-idempotent events must carry an application id and dedupe.
+- A behavior that throws has no rollback: writes made before the throw stay in state. The runtime replies with a generic failure and keeps the actor alive.
+- Create-if-absent is still not cluster-wide; two nodes can create the same id during a partition. Resume tokens and placement epochs fence the stale owner, but v0.1 cannot stop it.
+- Actor capacity is fixed and rounded up to a size class; there is no growth, compaction, or state-layout migration.
+- Deletion tombstones expire (default 10 minutes). A node partitioned longer can resurrect an old placement; session ids are random and never reused, so this is a leak, not a duplicate session.
+- Protocol version 2 rejects mixed-version clusters; there is no rolling upgrade.
+- The CRDT store is single-node and not wired into the node in v0.1.
+
+## 12. Session-host API (v0.1)
+
+Status: proposed 2026-12-04. This section is the contract the first web-host consumer builds
+on; it adds capability and does not relax §2.
+
+### 12.1 Request/reply and errors
+
+- `OpenMeshNode.ask(ActorId actor, byte[] payload, Duration timeout)` sends one message and
+  waits for exactly one reply. `askAsync` returns a `CompletableFuture<byte[]>`; `ask` blocks
+  on it with the caller's deadline. `askResult` returns
+  `AskResult(payload, ownerNode, epoch)` for callers that need the answering owner.
+- A behavior that accepts asks implements `RequestActor`: the runtime calls
+  `onRequest(ActorContext, Message, Reply)` instead of `onMessage`. It answers exactly once
+  with `Reply.send(byte[])` or `Reply.fail(code)`; a second answer throws
+  `IllegalStateException`. An actor that does not implement `RequestActor` answers `failed`.
+- A queued ask is not included in a mailbox snapshot. If the owner dies before it is
+  processed, the ask is lost and the caller times out; a retry uses the documented
+  at-least-once contract.
+- Exactly one `ASK_REPLY` is produced per `ASK`. If the behavior throws, the runtime logs the
+  failure and replies `ok=false` with the bounded code `failed`; stack traces and exception
+  messages never cross the wire. If the actor is gone, the reply is `gone`. The actor stays
+  alive (§2.1).
+- The owner caches the reply for a short window keyed by `(requester, requestId)`. A
+  retransmitted `ASK` returns the cached reply instead of applying the event twice. The cache
+  is bounded by entry count and retained bytes and lives on the owner only; a promotion loses
+  it.
+- A timeout means **the outcome is unknown**: the message may still be processed, and a retry
+  after failover may apply it twice. `ask` does not cancel. Events that are not idempotent
+  must carry an application-level id and dedupe in the actor.
+- `Durability.NONE` (default) returns as soon as the reply is produced.
+  `Durability.REPLICA_ACK` additionally requires the state version that produced the reply to
+  be acknowledged by the replica before the call returns. It is implemented as ask + flush
+  under one shared deadline, requires a durable actor, and fails with
+  `UnreplicatedException` when the actor is volatile or has no live replica.
+- Failures are typed: `ActorUnavailableException` (unknown or removed), `AskTimeoutException`,
+  `ActorFailedException`, and `UnreplicatedException`. Argument errors stay
+  `IllegalArgumentException`; a node that is not running stays `IllegalStateException`.
+- A blocking `ask` from inside a handler can deadlock two actors that ask each other. Actor
+  code uses `send` and handles the answer as an ordinary message.
+
+### 12.2 Local push endpoints
+
+- `OpenMeshNode.openEndpoint(Endpoint sink)` registers a node-local sink.
+  `Endpoint.deliver(byte[])` returns false when the sink refuses (full or closed).
+- `LocalEndpoint` exposes `long id()` and `close()`. Ids are node-local, monotonically
+  allocated, and never reused, so a stale id cannot deliver to a later connection.
+- `ActorContext.sendEndpoint(long endpointId, byte[] payload)` returns false when the id is
+  unknown or the sink refuses. Delivery is best effort and never blocks the runtime; drops
+  increment `NodeHealth.endpointDropped`.
+- Endpoints are not replicated. An actor that migrates or is promoted keeps a stale id in its
+  state; the host closes the old socket, the client reconnects to the new owner, and the host
+  sends an `attach` message with the new endpoint id.
+- `sendEndpoint` calls the sink on the actor thread. The sink must hand off and return
+  quickly; a blocking sink stalls that actor, not the node.
+
+### 12.3 Per-actor state capacity
+
+- `createActor(id, type, durable, int stateCapacity)` requests a capacity for that actor.
+  `Builder.stateCapacity(int)` remains the default for the three-argument overloads.
+- Capacities are rounded up to one of 1 KiB, 4 KiB, 16 KiB, 64 KiB, 256 KiB, 1 MiB, or 4 MiB;
+  `ActorState.capacity()` reports the class size, which is at least the request. Requests
+  below 64 bytes are rejected; the upper bound leaves the wire overhead free.
+- The node keeps one allocator per class, allocated on first use; `NodeHealth.allocatedBlocks`
+  and `slabCount` sum across classes.
+- `PLACEMENT`, `STATE_SYNC`, and `TRANSFER` carry the class capacity, so a replica and a
+  migration target allocate the same class. A mismatch is rejected rather than truncated.
+- Capacity is fixed for the actor's lifetime. Growth, compaction, and state-layout migration
+  remain out of scope.
+
+### 12.4 Deletion
+
+- `deleteActor(id, timeout)` routes to the owner, removes the cell, frees its block, drops the
+  mailbox, and applies a **tombstone**: a `PLACEMENT` with `epoch + 1` and `deleted = true`.
+  It is idempotent: an unknown or already-deleted id returns `false` without error.
+- The tombstone is broadcast like any placement and wins by the normal rule. A node holding a
+  replica drops it when the tombstone wins, and a dropped replica is never promoted.
+  `createActor` treats a tombstone as absent and creates with `epoch + 1`; the new actor
+  starts from zeroed state and never inherits the old bytes.
+- An ask that arrives after deletion gets `gone`; asks already queued when the actor is
+  deleted are dropped with the mailbox and time out. The call returns after the owner removed
+  the cell and applied the tombstone; the replica drop is best effort.
+- Tombstones are kept for `Builder.directoryTombstoneTtl` (default 10 minutes) and then
+  garbage-collected; while live they count toward `maxDirectoryEntries`, and a full directory
+  rejects new placements by the existing rule. A node partitioned longer than the TTL can
+  resurrect an old placement; session ids are random and never reused, so that is a leak, not
+  a duplicate session.
+- A delete that cannot reach the owner throws `IllegalStateException` after the caller's
+  timeout; the delete may still have happened on the owner. A delete that races an in-flight
+  move or promotion may fail or time out; the host treats a failed delete as `gone` and closes
+  the socket. The actor keeps whichever owner won.
+- Deletion runs no behavior hook. A host that needs cleanup asks the session to handle a
+  `close` event before calling `deleteActor`.
+
+### 12.5 Ownership notifications and fencing
+
+- `addListener(NodeListener)` registers callbacks: `onPromotion(id, epoch)`,
+  `onPlacement(id, placement)`, `onActorRemoved(id)`, `onPeerUp(nodeId)`, and
+  `onPeerDown(nodeId)`. One dispatcher thread per node runs them in order; exceptions are
+  caught and logged; the queue is bounded and drops are counted. Notifications are hints, not
+  a source of truth: `placement(id)` remains authoritative.
+- `StateSnapshot` and `AskResult` carry the owner node and epoch. A resume token
+  `{sessionId, epoch, secret}` lets a host reject an attach when the node's epoch is lower
+  than the token's, which fences a stale owner without consensus. It does not stop a
+  partitioned owner from serving its own socket until that socket dies.
+- Cluster-wide create-if-absent is **not** provided; `createActor` checks the local directory
+  and cells only. The host calls `placement(id)` first and creates only when absent. A
+  concurrent create on two nodes remains possible (§11).
+
+### 12.6 Backpressure and health
+
+- `tell` returns `TellOutcome`: `QUEUED`, `MAILBOX_FULL`, or `UNKNOWN_ACTOR`. A local tell
+  reports a full mailbox and an unknown id synchronously; a cross-node tell reports `QUEUED`
+  once it is queued for routing, because remote delivery is asynchronous. The return value is
+  a local backpressure signal, not a delivery guarantee. An oversized frame is still
+  `IllegalArgumentException`.
+- `sendEndpoint` returns boolean; an `ask` failure is the backpressure signal for events.
+- `NodeHealth` adds `mailboxRejected`, `endpointDropped`, `askTimeouts`, and `tombstones`.
+
+### 12.7 Inventory and drain
+
+- `localActors()` returns `ActorInfo(actor, type, durable, version, mailboxDepth, replicaNode,
+  epoch, capacity)`; `localActor(id)` returns one. Both are point-in-time snapshots.
+- Drain has no new API. The host: (1) suspends its own listener, (2) closes client sockets
+  with a reconnect hint, (3) `flush`es every durable session found via `localActors()`, and
+  (4) calls `node.close()`. The node's `LEAVE` lets peers promote the flushed sessions; the
+  host must not call `close()` first, because the VM does not know about client sockets.
+
+### 12.8 Store (deferred)
+
+The node does not expose a store in v0.1. The CRDT store module is single-node today
+(`KeyspaceBackend`, empty version vector, no transport hook); wiring it into the node and
+adding watch/subscribe is a separate track. LiveView state lives in the session actor;
+shared state and presence are deferred until that track exists.
