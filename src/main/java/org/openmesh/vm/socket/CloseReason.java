@@ -22,6 +22,8 @@ public enum CloseReason {
     HANDLER_FAILED,
     /** The application closed the connection from outside the handler. */
     CLOSED_BY_APP,
+    /** The transport's optional negotiation did not finish inside the handshake timeout. */
+    HANDSHAKE_TIMEOUT,
     /** The connection was still open when the drain deadline expired. */
     DRAIN_TIMEOUT
 }

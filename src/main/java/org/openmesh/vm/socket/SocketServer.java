@@ -219,6 +219,16 @@ public final class SocketServer implements AutoCloseable {
     }
 
     private void serve(Socket socket) {
+        HandshakeResult handshake = runHandshake(socket);
+        if (handshake != null) {
+            InetSocketAddress remote = socket.getRemoteSocketAddress()
+                    instanceof InetSocketAddress address ? address : null;
+            closeQuietly(socket);
+            registry.release(socket.getInetAddress());
+            connectionThreads.remove(Thread.currentThread());
+            config.events().closed(remote, handshake.reason(), handshake.cause());
+            return;
+        }
         Connection connection;
         try {
             connection = new Connection(socket);
@@ -288,16 +298,38 @@ public final class SocketServer implements AutoCloseable {
 
     private IOException applyReadTimeout(Connection connection) {
         long millis = config.readTimeout().toMillis();
-        if (millis <= 0) {
-            return null;
-        }
         try {
-            connection.socket().setSoTimeout((int) Math.min(Integer.MAX_VALUE, millis));
+            connection.socket().setSoTimeout((int) Math.min(Integer.MAX_VALUE, Math.max(0, millis)));
             return null;
         } catch (IOException failure) {
             // A connection without the timeout would be unbounded and unobservable: refuse it.
-            return failure;
+            return millis <= 0 ? null : failure;
         }
+    }
+
+    /**
+     * Runs the transport's optional negotiation with the socket's timeout set from
+     * {@link SocketServerConfig#handshakeTimeout()}; returns the failure or {@code null}.
+     */
+    private HandshakeResult runHandshake(Socket socket) {
+        long millis = config.handshakeTimeout().toMillis();
+        try {
+            if (millis > 0) {
+                socket.setSoTimeout((int) Math.min(Integer.MAX_VALUE, millis));
+            }
+        } catch (IOException failure) {
+            // The socket cannot even be bounded; that is a connection I/O failure, not a timeout.
+            return new HandshakeResult(CloseReason.IO_ERROR, failure);
+        }
+        try {
+            transport.handshake(socket);
+            return null;
+        } catch (IOException failure) {
+            return new HandshakeResult(CloseReason.HANDSHAKE_TIMEOUT, failure);
+        }
+    }
+
+    private record HandshakeResult(CloseReason reason, Throwable cause) {
     }
 
     // --- lifecycle ---------------------------------------------------------
