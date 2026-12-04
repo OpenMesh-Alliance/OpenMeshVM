@@ -14,14 +14,29 @@ final class ConnectionRegistry {
     private final Object lock = new Object();
     private final Set<Connection> live = new LinkedHashSet<>();
     private int active;
+    private boolean accepting = true;
 
     boolean tryReserve(int max) {
         synchronized (lock) {
-            if (active >= max) {
+            if (!accepting || active >= max) {
                 return false;
             }
             active++;
             return true;
+        }
+    }
+
+    /** Stops admitting new connections; reservations still count until released. */
+    void stopAccepting() {
+        synchronized (lock) {
+            accepting = false;
+            lock.notifyAll();
+        }
+    }
+
+    boolean accepting() {
+        synchronized (lock) {
+            return accepting;
         }
     }
 

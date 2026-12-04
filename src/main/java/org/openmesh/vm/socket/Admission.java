@@ -24,25 +24,30 @@ final class Admission implements Runnable {
 
     @Override
     public void run() {
-        long waitedMillis = 0;
-        for (int attempt = 0; attempt <= retryCount; attempt++) {
-            if (server.tryReserve()) {
-                server.startConnection(socket);
-                return;
-            }
-            if (attempt == retryCount) {
-                break;
-            }
-            if (retryWaitMillis > 0) {
-                try {
-                    Thread.sleep(retryWaitMillis);
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
+        try {
+            long waitedMillis = 0;
+            for (int attempt = 0; attempt <= retryCount; attempt++) {
+                if (server.tryReserve()) {
+                    server.startConnection(socket);
+                    return;
+                }
+                if (attempt == retryCount) {
                     break;
                 }
-                waitedMillis += retryWaitMillis;
+                if (retryWaitMillis > 0) {
+                    try {
+                        Thread.sleep(retryWaitMillis);
+                    } catch (InterruptedException e) {
+                        // stop() interrupted the wait: abandon the socket without a rejection event
+                        server.abandonAdmission(socket);
+                        return;
+                    }
+                    waitedMillis += retryWaitMillis;
+                }
             }
+            server.rejectOverLimit(socket, waitedMillis);
+        } finally {
+            server.admissionFinished();
         }
-        server.rejectOverLimit(socket, waitedMillis);
     }
 }

@@ -9,6 +9,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
@@ -24,6 +25,8 @@ public final class SocketServer implements AutoCloseable {
     private final Transport transport;
     private final ConnectionRegistry registry = new ConnectionRegistry();
     private final Set<Thread> connectionThreads = ConcurrentHashMap.newKeySet();
+    private final Set<Thread> admissionThreads = ConcurrentHashMap.newKeySet();
+    private final Semaphore admissionSlots;
     private final AtomicReference<ServerStatus> status = new AtomicReference<>(ServerStatus.NEW);
 
     private volatile ServerSocket listener;
@@ -38,6 +41,7 @@ public final class SocketServer implements AutoCloseable {
         this.handler = handler;
         this.transport = transport;
         this.listener = listener;
+        this.admissionSlots = new Semaphore(Math.max(1, config.maxConnections()));
     }
 
     /** Binds the listener and starts accepting; throws when the port cannot be bound. */
@@ -105,12 +109,45 @@ public final class SocketServer implements AutoCloseable {
             startConnection(socket);
             return;
         }
-        Thread.ofPlatform()
+        if (!registry.accepting()) {
+            // stop() already refused admission; the socket never gets a thread or an event
+            closeQuietly(socket);
+            return;
+        }
+        if (!admissionSlots.tryAcquire()) {
+            // the admission queue is full: reject without parking another thread
+            InetSocketAddress remote = socket.getRemoteSocketAddress() instanceof InetSocketAddress a
+                    ? a : null;
+            closeQuietly(socket);
+            config.events().rejectedOverLimit(remote, 0);
+            return;
+        }
+        Thread thread = Thread.ofPlatform()
                 .daemon(true)
                 .name("openmesh-socket-admit-" + socket.getRemoteSocketAddress())
-                .start(new Admission(this, socket,
+                .unstarted(new Admission(this, socket,
                         config.maxConnectionsRetryWait().toMillis(),
                         config.maxConnectionsRetryCount()));
+        admissionThreads.add(thread);
+        try {
+            thread.start();
+        } catch (RuntimeException | Error failure) {
+            admissionThreads.remove(thread);
+            admissionSlots.release();
+            closeQuietly(socket);
+            throw failure;
+        }
+    }
+
+    /** The admission thread exits: Stop tracking it and free its queue slot. */
+    void admissionFinished() {
+        admissionThreads.remove(Thread.currentThread());
+        admissionSlots.release();
+    }
+
+    /** Closes a throttled socket whose wait was interrupted by {@link #stop}. */
+    void abandonAdmission(Socket socket) {
+        closeQuietly(socket);
     }
 
     boolean tryReserve() {
@@ -261,11 +298,18 @@ public final class SocketServer implements AutoCloseable {
                 return previous;
             }
             status.set(ServerStatus.STOPPING);
+            registry.stopAccepting();
             for (Acceptor acceptor : acceptors) {
                 acceptor.stop();
             }
             transport.close(listener);
             for (Thread thread : acceptorThreads) {
+                joinQuietly(thread, 200);
+            }
+            for (Thread thread : List.copyOf(admissionThreads)) {
+                thread.interrupt();
+            }
+            for (Thread thread : List.copyOf(admissionThreads)) {
                 joinQuietly(thread, 200);
             }
             config.events().draining(registry.activeCount());
