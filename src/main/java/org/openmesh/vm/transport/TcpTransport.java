@@ -373,6 +373,7 @@ public final class TcpTransport implements Transport {
             throws IOException {
         socket.setTcpNoDelay(true);
         socket.setSoTimeout(HANDSHAKE_TIMEOUT_MS);
+        long handshakeDeadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(HANDSHAKE_TIMEOUT_MS);
         DataInputStream in = new DataInputStream(new BufferedInputStream(socket.getInputStream()));
         DataOutputStream out = new DataOutputStream(new BufferedOutputStream(socket.getOutputStream()));
         Session session = new Session(socket, in, out);
@@ -381,7 +382,7 @@ public final class TcpTransport implements Transport {
         WireMessage first;
         try {
             first = readFrame(in, () -> {
-            }, HANDSHAKE_MAX_FRAME_BYTES);
+            }, HANDSHAKE_MAX_FRAME_BYTES, handshakeDeadline);
         } catch (SocketTimeoutException e) {
             closeQuietly(socket);
             throw new IOException("handshake timed out", e);
@@ -531,6 +532,17 @@ public final class TcpTransport implements Transport {
      */
     static WireMessage readFrame(DataInputStream in, Runnable onProgress, int maxLength)
             throws IOException {
+        return readFrame(in, onProgress, maxLength, Long.MAX_VALUE);
+    }
+
+    /**
+     * Same as {@link #readFrame(DataInputStream, Runnable, int)} with a wall-clock deadline. The
+     * per-read socket timeout alone lets a peer that sends one byte per timeout hold a handshake
+     * slot for hours; the deadline bounds the whole frame.
+     */
+    static WireMessage readFrame(DataInputStream in, Runnable onProgress, int maxLength,
+                                 long deadlineNanos) throws IOException {
+        checkDeadline(deadlineNanos);
         int length = in.readInt();
         if (length <= 0 || length > maxLength) {
             throw new ProtocolException("invalid frame length: " + length
@@ -541,6 +553,7 @@ public final class TcpTransport implements Transport {
         byte[] payload = new byte[Math.min(length, 4_096)];
         int offset = 0;
         while (offset < length) {
+            checkDeadline(deadlineNanos);
             if (offset == payload.length) {
                 payload = Arrays.copyOf(payload, Math.min(length, payload.length * 2));
             }
@@ -552,6 +565,12 @@ public final class TcpTransport implements Transport {
             onProgress.run();
         }
         return Codec.decode(payload);
+    }
+
+    private static void checkDeadline(long deadlineNanos) throws SocketTimeoutException {
+        if (System.nanoTime() > deadlineNanos) {
+            throw new SocketTimeoutException("frame deadline exceeded");
+        }
     }
 
     private static void closeQuietly(Socket socket) {
