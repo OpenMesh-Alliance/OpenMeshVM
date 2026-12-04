@@ -29,6 +29,7 @@ import org.openmesh.vm.api.Message;
 import org.openmesh.vm.api.Utf8;
 import org.openmesh.vm.memory.OffHeapAllocator;
 import org.openmesh.vm.memory.OffHeapBlock;
+import org.openmesh.vm.memory.SizeClasses;
 import org.openmesh.vm.transport.TcpTransport;
 import org.openmesh.vm.transport.Transport;
 import org.openmesh.vm.transport.WireMessage;
@@ -85,7 +86,7 @@ public final class OpenMeshNode implements AutoCloseable {
     private final java.util.concurrent.atomic.AtomicLong replicationDispatches =
             new java.util.concurrent.atomic.AtomicLong();
 
-    private final OffHeapAllocator allocator;
+    private final Map<Integer, OffHeapAllocator> allocators = new ConcurrentHashMap<>();
     private final TcpTransport transport;
     private final ExecutorService actorExecutor = Executors.newVirtualThreadPerTaskExecutor();
     private final ScheduledExecutorService timer;
@@ -159,14 +160,12 @@ public final class OpenMeshNode implements AutoCloseable {
         this.maxMoves = builder.maxMoves;
         this.maxReplicas = builder.maxReplicas;
         this.maxDirectoryEntries = builder.maxDirectoryEntries;
-        this.stateCapacity = Math.max(64, builder.stateCapacity);
+        this.stateCapacity = builder.stateCapacity;
         this.transport = new TcpTransport(selfId, requestedPort);
         builder.peers.forEach((id, address) -> {
             peerIds.add(id);
             transport.addPeer(id, address.host(), address.port());
         });
-        this.allocator = new OffHeapAllocator(stateCapacity,
-                Math.max(64 * 1024, stateCapacity * 4));
         this.actorTypes.putAll(builder.actorTypes);
         this.timer = Executors.newSingleThreadScheduledExecutor(runnable -> {
             Thread thread = new Thread(runnable, "openmesh-" + selfId + "-timer");
@@ -273,30 +272,41 @@ public final class OpenMeshNode implements AutoCloseable {
      * @throws IllegalStateException if the node is not running or the actor already exists
      */
     public ActorId createActor(String actorId, String type, boolean durable) {
-        return createActor(ActorId.of(actorId), type, durable);
+        return createActor(ActorId.of(actorId), type, durable, stateCapacity);
+    }
+
+    /** Creates an actor with a per-actor state capacity, rounded up to a size class. */
+    public ActorId createActor(String actorId, String type, boolean durable, int stateCapacity) {
+        return createActor(ActorId.of(actorId), type, durable, stateCapacity);
     }
 
     /** Creates an actor on this node using an already validated {@link ActorId}. */
     public ActorId createActor(ActorId id, String type, boolean durable) {
+        return createActor(id, type, durable, stateCapacity);
+    }
+
+    /** Creates an actor with a per-actor state capacity, rounded up to a size class. */
+    public ActorId createActor(ActorId id, String type, boolean durable, int requestedCapacity) {
         ensureStarted();
         Supplier<Actor> factory = actorTypes.get(type);
         if (factory == null) {
             throw new IllegalArgumentException("unknown actor type: " + type);
         }
+        int capacity = SizeClasses.capacityFor(requestedCapacity);
         Placement existing = directory.get(id).orElse(null);
         if ((existing != null && !existing.deleted()) || cells.containsKey(id)) {
             throw new IllegalStateException("actor already exists: " + id);
         }
         long epoch = existing == null ? 1 : existing.epoch() + 1;
-        OffHeapBlock block = allocator.allocate();
+        OffHeapBlock block = allocate(capacity);
         ActorCell cell = newCell(id, type, selfId, epoch, durable, factory, block);
         if (cells.putIfAbsent(id, cell) != null) {
-            allocator.free(block);
+            free(block);
             throw new IllegalStateException("actor already exists: " + id);
         }
         replicas.remove(id);
         pushSources.remove(id);
-        Placement placement = new Placement(id, selfId, epoch, durable, type, stateCapacity, false);
+        Placement placement = new Placement(id, selfId, epoch, durable, type, capacity, false);
         directory.apply(placement);
         broadcast(placementMessage(placement));
         if (durable) {
@@ -558,7 +568,7 @@ public final class OpenMeshNode implements AutoCloseable {
                 lagging, mailboxDepth, transport.outboundQueueDepth(), transport.droppedFrames(),
                 inboundDroppedFrames.get(), transport.inboundRejections(),
                 transport.acceptFailures(), transport.outboundQueuedBytes(), pendingRepairs,
-                oldestRepairMillis, allocator.allocatedBlocks(), allocator.slabCount());
+                oldestRepairMillis, allocatedBlocks(), slabCount());
     }
 
     /** Announces `LEAVE`, stops all tasks, closes the transport, and releases state. */
@@ -602,7 +612,7 @@ public final class OpenMeshNode implements AutoCloseable {
         for (ActorCell cell : cells.values()) {
             cell.dispose();
         }
-        allocator.close();
+        closeAllocators();
     }
 
     private CompletableFuture<Void> initiateMove(ActorId actor, String targetNode,
@@ -659,8 +669,8 @@ public final class OpenMeshNode implements AutoCloseable {
             context.timeout = timer.schedule(() -> failMove(context, "move timed out"),
                     timeout.toMillis(), TimeUnit.MILLISECONDS);
             boolean sent = send(targetNode, new WireMessage.Transfer(actor, newEpoch,
-                    cell.durable(), cell.type(), snapshot.version(), snapshot.state(),
-                    snapshot.mailbox()));
+                    cell.durable(), cell.type(), (int) cell.stateCapacity(), snapshot.version(),
+                    snapshot.state(), snapshot.mailbox()));
             if (!sent) {
                 if (moves.remove(actor, context)) {
                     cancel(context.timeout);
@@ -1022,7 +1032,7 @@ public final class OpenMeshNode implements AutoCloseable {
         }
         cell.markSyncSent(version, mailboxVersion, includeMailbox, snapshotId);
         send(replica, new WireMessage.StateSync(cell.id(), selfId, epoch,
-                cell.durable(), cell.type(), version, includeMailbox,
+                cell.durable(), cell.type(), (int) cell.stateCapacity(), version, includeMailbox,
                 mailboxVersion, state, mailbox, snapshotId));
     }
 
@@ -1572,11 +1582,11 @@ public final class OpenMeshNode implements AutoCloseable {
         if (sync.ownerNode().equals(selfId)) {
             return;
         }
-        if (sync.state().length > allocator.blockSize() || sync.version() < 0) {
+        if (sync.state().length > sync.stateCapacity() || sync.version() < 0) {
             LOG.log(System.Logger.Level.WARNING,
                     "[" + selfId + "] rejecting replica snapshot for " + sync.actor() + ": state "
                             + sync.state().length + " exceeds capacity "
-                            + allocator.blockSize() + " or invalid version "
+                            + sync.stateCapacity() + " or invalid version "
                             + sync.version());
             return;
         }
@@ -1648,8 +1658,8 @@ public final class OpenMeshNode implements AutoCloseable {
                     && sync.mailboxVersion() > current.mailboxVersion();
             if (ownerChanged || newerState || newerMailbox) {
                 replicas.put(sync.actor(), new ReplicaData(sync.actor(), sync.ownerNode(),
-                        sync.epoch(), sync.durable(), sync.type(), sync.version(), mailboxVersion,
-                        sync.state(), mailbox));
+                        sync.epoch(), sync.durable(), sync.type(), sync.stateCapacity(),
+                        sync.version(), mailboxVersion, sync.state(), mailbox));
                 acknowledge = true;
             } else if (current != null
                     && current.ownerNode().equals(sync.ownerNode())
@@ -1726,11 +1736,11 @@ public final class OpenMeshNode implements AutoCloseable {
                     "[" + selfId + "] cannot install " + transfer.actor() + ": unknown type");
             return;
         }
-        if (transfer.state().length > allocator.blockSize()) {
+        if (transfer.state().length > transfer.stateCapacity()) {
             LOG.log(System.Logger.Level.WARNING,
                     "[" + selfId + "] rejecting transfer of " + transfer.actor() + ": state "
                             + transfer.state().length + " exceeds capacity "
-                            + allocator.blockSize());
+                            + transfer.stateCapacity());
             return;
         }
         Placement knownOwner = directory.get(transfer.actor()).orElse(null);
@@ -1774,7 +1784,7 @@ public final class OpenMeshNode implements AutoCloseable {
         ActorCell cell = null;
         try {
             cell = newCell(transfer.actor(), transfer.type(), selfId, transfer.epoch(),
-                    transfer.durable(), factory);
+                    transfer.durable(), factory, transfer.stateCapacity());
             cell.restoreState(transfer.state());
             cell.restoreVersion(transfer.version());
         } catch (RuntimeException e) {
@@ -2308,11 +2318,11 @@ public final class OpenMeshNode implements AutoCloseable {
                                 + current.nodeId() + ")");
                 continue;
             }
-            if (data.state().length > allocator.blockSize()) {
+            if (data.state().length > data.stateCapacity()) {
                 LOG.log(System.Logger.Level.WARNING,
                         "[" + selfId + "] cannot promote " + data.actor() + ": replica state "
                                 + data.state().length + " exceeds capacity "
-                                + allocator.blockSize());
+                                + data.stateCapacity());
                 replicas.remove(data.actor());
                 continue;
             }
@@ -2352,7 +2362,7 @@ public final class OpenMeshNode implements AutoCloseable {
             return;
         }
         ActorCell cell = newCell(data.actor(), data.type(), selfId, data.epoch() + 1,
-                data.durable(), factory);
+                data.durable(), factory, data.stateCapacity());
         cell.restoreState(data.state());
         cell.restoreVersion(data.version());
         cell.freeze();
@@ -2371,7 +2381,7 @@ public final class OpenMeshNode implements AutoCloseable {
             return;
         }
         Placement placement = new Placement(data.actor(), selfId, data.epoch() + 1,
-                data.durable(), data.type(), stateCapacity, false);
+                data.durable(), data.type(), data.stateCapacity(), false);
         directory.apply(placement);
         broadcast(placementMessage(placement));
         String replica = data.durable() ? chooseReplica(data.actor()) : null;
@@ -2419,7 +2429,12 @@ public final class OpenMeshNode implements AutoCloseable {
 
     private ActorCell newCell(ActorId id, String type, String ownerNode, long epoch,
                               boolean durable, Supplier<Actor> factory) {
-        return newCell(id, type, ownerNode, epoch, durable, factory, allocator.allocate());
+        return newCell(id, type, ownerNode, epoch, durable, factory, allocate(stateCapacity));
+    }
+
+    private ActorCell newCell(ActorId id, String type, String ownerNode, long epoch,
+                              boolean durable, Supplier<Actor> factory, int capacity) {
+        return newCell(id, type, ownerNode, epoch, durable, factory, allocate(capacity));
     }
 
     private ActorCell newCell(ActorId id, String type, String ownerNode, long epoch,
@@ -2432,14 +2447,52 @@ public final class OpenMeshNode implements AutoCloseable {
             }
         } catch (RuntimeException e) {
             // The block was allocated before the factory ran; never leak it.
-            allocator.free(block);
+            free(block);
             throw e;
         }
         // The allocator zeroes every block on allocation/reuse; do not zero it a second time.
         ActorState state = new ActorState(block);
         ActorContext context = new ActorContext(id, ownerNode, state, this::tell);
         return new ActorCell(id, type, ownerNode, epoch, durable, behavior, state, context,
-                maxMailboxSize, maxMailboxBytes, this::schedule, () -> allocator.free(block));
+                maxMailboxSize, maxMailboxBytes, this::schedule, () -> free(block));
+    }
+
+    private OffHeapBlock allocate(int requestedCapacity) {
+        int capacity = SizeClasses.capacityFor(requestedCapacity);
+        return allocators.computeIfAbsent(capacity,
+                size -> new OffHeapAllocator(size, Math.max(size, 64 * 1024))).allocate();
+    }
+
+    private void free(OffHeapBlock block) {
+        OffHeapAllocator allocator = allocators.get(block.capacity());
+        if (allocator == null) {
+            throw new IllegalStateException(
+                    "no allocator for block capacity " + block.capacity());
+        }
+        allocator.free(block);
+    }
+
+    private int allocatedBlocks() {
+        int total = 0;
+        for (OffHeapAllocator allocator : allocators.values()) {
+            total += allocator.allocatedBlocks();
+        }
+        return total;
+    }
+
+    private int slabCount() {
+        int total = 0;
+        for (OffHeapAllocator allocator : allocators.values()) {
+            total += allocator.slabCount();
+        }
+        return total;
+    }
+
+    private void closeAllocators() {
+        for (OffHeapAllocator allocator : allocators.values()) {
+            allocator.close();
+        }
+        allocators.clear();
     }
 
     private void schedule(ActorCell cell) {
@@ -2776,16 +2829,9 @@ public final class OpenMeshNode implements AutoCloseable {
             return this;
         }
 
-        /** Fixed off-heap state capacity per actor, in bytes (minimum 64). */
+        /** Default off-heap state class per actor; requests are rounded up to a class. */
         public Builder stateCapacity(int bytes) {
-            if (bytes < 64) {
-                throw new IllegalArgumentException("stateCapacity must be at least 64");
-            }
-            if (bytes >= org.openmesh.vm.transport.Codec.MAX_BYTES - 8_192) {
-                throw new IllegalArgumentException(
-                        "stateCapacity must leave room for the wire frame overhead");
-            }
-            this.stateCapacity = bytes;
+            this.stateCapacity = SizeClasses.capacityFor(bytes);
             return this;
         }
 

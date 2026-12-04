@@ -82,6 +82,15 @@ public final class TestActors {
         }
     }
 
+    /** Records the actor's off-heap capacity in the first {@code int}. */
+    public static final class Capacity implements Actor {
+
+        @Override
+        public void onMessage(ActorContext context, Message message) {
+            context.state().writeInt(0, context.state().capacity());
+        }
+    }
+
     /** Sleeps a fixed time per message, then counts messages in the first {@code long}. */
     public static final class Slow implements Actor {
 

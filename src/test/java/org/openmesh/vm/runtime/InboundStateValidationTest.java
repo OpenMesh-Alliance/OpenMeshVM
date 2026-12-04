@@ -21,8 +21,8 @@ class InboundStateValidationTest {
             ActorId actor = node.createActor("victim", CounterActor.TYPE, false);
 
             try (TestPeer peer = TestPeer.connect("evil", node.port())) {
-                peer.send(new WireMessage.Transfer(actor, 2, false, CounterActor.TYPE, 1,
-                        new byte[512], List.of()));
+                peer.send(new WireMessage.Transfer(actor, 2, false, CounterActor.TYPE, 1024, 1,
+                        new byte[2048], List.of()));
                 Thread.sleep(300);
             }
 
@@ -41,7 +41,7 @@ class InboundStateValidationTest {
 
             try (TestPeer peer = TestPeer.connect("evil", node.port())) {
                 peer.send(new WireMessage.StateSync(ghost, "evil", 1, true, CounterActor.TYPE,
-                        1, true, 1, new byte[512], List.of()));
+                        1024, 1, true, 1, new byte[2048], List.of(), 0L));
                 Thread.sleep(300);
             }
 
