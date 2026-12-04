@@ -775,6 +775,8 @@ public final class TcpTransport implements Transport {
         if (message instanceof WireMessage.Query || message instanceof WireMessage.QueryReply
                 || message instanceof WireMessage.Move || message instanceof WireMessage.MoveReply
                 || message instanceof WireMessage.FlushReply
+                || message instanceof WireMessage.AskReply
+                || message instanceof WireMessage.DeleteReply
                 || message instanceof WireMessage.TellAck || message instanceof WireMessage.StateAck
                 || message instanceof WireMessage.TransferAck
                 || message instanceof WireMessage.MailboxPushAck) {

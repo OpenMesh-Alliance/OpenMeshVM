@@ -2,6 +2,7 @@ package org.openmesh.vm.runtime;
 
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -31,6 +32,7 @@ import org.openmesh.vm.api.AskResult;
 import org.openmesh.vm.api.AskTimeoutException;
 import org.openmesh.vm.api.Durability;
 import org.openmesh.vm.api.Message;
+import org.openmesh.vm.api.UnreplicatedException;
 import org.openmesh.vm.api.Utf8;
 import org.openmesh.vm.memory.OffHeapAllocator;
 import org.openmesh.vm.memory.OffHeapBlock;
@@ -101,6 +103,9 @@ public final class OpenMeshNode implements AutoCloseable {
     private final Map<ActorId, ReplicaData> replicas = new ConcurrentHashMap<>();
     private final Map<Long, PendingReply> pendingReplies = new ConcurrentHashMap<>();
     private final Map<Long, PendingAsk> pendingAsks = new ConcurrentHashMap<>();
+    private final Map<AskKey, PendingRemoteAsk> remoteAsks = new ConcurrentHashMap<>();
+    private final Map<AskKey, CachedAskReply> askReplies = new LinkedHashMap<>();
+    private long askReplyBytes;
     private final Map<TellKey, PendingTell> pendingTells = new ConcurrentHashMap<>();
     private final Map<ActorId, MoveContext> moves = new ConcurrentHashMap<>();
     private final Map<ActorId, PendingPush> pendingPushes = new ConcurrentHashMap<>();
@@ -237,6 +242,8 @@ public final class OpenMeshNode implements AutoCloseable {
                     replicationInterval.toMillis(), replicationInterval.toMillis(),
                     TimeUnit.MILLISECONDS);
             timer.scheduleAtFixedRate(() -> safeTick("tell-retry", this::retryTells),
+                    retryInterval.toMillis(), retryInterval.toMillis(), TimeUnit.MILLISECONDS);
+            timer.scheduleAtFixedRate(() -> safeTick("ask-retry", this::retryAsks),
                     retryInterval.toMillis(), retryInterval.toMillis(), TimeUnit.MILLISECONDS);
             started = true;
         } catch (RuntimeException failure) {
@@ -381,9 +388,26 @@ public final class OpenMeshNode implements AutoCloseable {
 
     /** Sends one ask and waits for exactly one reply. */
     public byte[] ask(ActorId actor, byte[] payload, Duration timeout, Durability durability) {
+        Objects.requireNonNull(durability, "durability");
+        long deadline = System.nanoTime() + timeout.toNanos();
         AskResult result = askResult(actor, payload, timeout);
-        if (durability == Durability.REPLICA_ACK) {
-            throw new UnsupportedOperationException("REPLICA_ACK is wired in Task 7");
+        if (durability == Durability.NONE) {
+            return result.payload();
+        }
+        Placement placement = directory.get(actor).orElse(null);
+        if (placement == null || !placement.durable()) {
+            throw new UnreplicatedException("actor " + actor + " is volatile");
+        }
+        long remaining = deadline - System.nanoTime();
+        if (remaining <= 0) {
+            throw new AskTimeoutException(
+                    "ask " + actor + " timed out before the replica acknowledgement");
+        }
+        try {
+            flush(actor, Duration.ofNanos(remaining));
+        } catch (IllegalStateException e) {
+            throw new UnreplicatedException(
+                    "durable ask for " + actor + " is not replicated: " + e.getMessage());
         }
         return result.payload();
     }
@@ -427,23 +451,37 @@ public final class OpenMeshNode implements AutoCloseable {
             return CompletableFuture.failedFuture(
                     new ActorUnavailableException("unknown actor: " + actor));
         }
-        if (!placement.nodeId().equals(selfId)) {
-            return CompletableFuture.failedFuture(new UnsupportedOperationException(
-                    "remote ask is wired in Task 6"));
-        }
-        ActorCell cell = cells.get(actor);
-        if (cell == null) {
-            return CompletableFuture.failedFuture(
-                    new ActorUnavailableException("actor is not local: " + actor));
-        }
+        byte[] request = payload.clone();
         long requestId = requestIds.getAndIncrement();
+        long deadline = System.nanoTime() + timeout.toNanos();
         CompletableFuture<AskResult> future = new CompletableFuture<>();
-        pendingAsks.put(requestId, new PendingAsk(future, selfId, placement.epoch()));
-        if (!cell.offer(Message.ask(requestId, selfId, payload))) {
-            pendingAsks.remove(requestId);
-            return CompletableFuture.failedFuture(
-                    new ActorUnavailableException("mailbox is full for " + actor));
+        if (placement.nodeId().equals(selfId)) {
+            ActorCell cell = cells.get(actor);
+            if (cell == null) {
+                return CompletableFuture.failedFuture(
+                        new ActorUnavailableException("actor is not local: " + actor));
+            }
+            PendingAsk pending = new PendingAsk(actor, request, future, deadline, 0L,
+                    selfId, placement.epoch());
+            pendingAsks.put(requestId, pending);
+            if (!cell.offer(Message.ask(requestId, selfId, request))) {
+                pendingAsks.remove(requestId);
+                return CompletableFuture.failedFuture(
+                        new ActorUnavailableException("mailbox is full for " + actor));
+            }
+        } else {
+            PendingAsk pending = new PendingAsk(actor, request, future, deadline,
+                    System.nanoTime() + retryInterval.toNanos(), placement.nodeId(),
+                    placement.epoch());
+            pendingAsks.put(requestId, pending);
+            sendAsk(requestId, pending);
         }
+        return withAskTimeout(actor, timeout, requestId, future);
+    }
+
+    private CompletableFuture<AskResult> withAskTimeout(ActorId actor, Duration timeout,
+                                                        long requestId,
+                                                        CompletableFuture<AskResult> future) {
         CompletableFuture<AskResult> result = new CompletableFuture<>();
         future.orTimeout(timeout.toMillis(), TimeUnit.MILLISECONDS)
                 .whenComplete((value, failure) -> {
@@ -464,21 +502,169 @@ public final class OpenMeshNode implements AutoCloseable {
         return result;
     }
 
-    private void deliverReply(long messageId, String sender, byte[] payload, String error) {
-        if (!sender.equals(selfId)) {
-            // Remote ASK_REPLY routing is wired in Task 6.
+    private void sendAsk(long requestId, PendingAsk pending) {
+        send(pending.ownerNode, new WireMessage.Ask(pending.actor, requestId, pending.payload));
+    }
+
+    private void retryAsks() {
+        long now = System.nanoTime();
+        for (Map.Entry<Long, PendingAsk> entry : pendingAsks.entrySet()) {
+            PendingAsk pending = entry.getValue();
+            if (pending.future.isDone() || pending.ownerNode.equals(selfId)) {
+                continue;
+            }
+            if (now >= pending.deadlineNanos) {
+                if (pendingAsks.remove(entry.getKey(), pending)) {
+                    pending.future.completeExceptionally(new AskTimeoutException(
+                            "ask " + pending.actor + " timed out"));
+                }
+                continue;
+            }
+            if (now < pending.nextAttemptNanos) {
+                continue;
+            }
+            Placement placement = directory.get(pending.actor).orElse(null);
+            if (placement == null || placement.deleted()) {
+                if (pendingAsks.remove(entry.getKey(), pending)) {
+                    pending.future.completeExceptionally(new ActorUnavailableException(
+                            "unknown actor: " + pending.actor));
+                }
+                continue;
+            }
+            pending.ownerNode = placement.nodeId();
+            pending.epoch = placement.epoch();
+            pending.attempts++;
+            long backoff = Math.min(1_000_000_000L,
+                    retryInterval.toNanos() << Math.min(pending.attempts, 4));
+            pending.nextAttemptNanos = now + backoff;
+            sendAsk(entry.getKey(), pending);
+        }
+    }
+
+    private void onAskRequest(String from, WireMessage.Ask ask) {
+        AskKey key = new AskKey(from, ask.requestId());
+        CachedAskReply cached = lookupAskReply(key);
+        if (cached != null) {
+            sendAskReply(from, ask.requestId(), cached);
             return;
         }
-        PendingAsk waiter = pendingAsks.remove(messageId);
+        Placement placement = directory.get(ask.actor()).orElse(null);
+        ActorCell cell = cells.get(ask.actor());
+        if (placement == null || placement.deleted() || cell == null) {
+            CachedAskReply gone = new CachedAskReply(false, "", 0L, new byte[0], "gone",
+                    System.nanoTime() + callTimeout.toNanos());
+            cacheAskReply(key, gone);
+            sendAskReply(from, ask.requestId(), gone);
+            return;
+        }
+        PendingRemoteAsk pending = new PendingRemoteAsk(ask.actor(), placement.nodeId(),
+                placement.epoch());
+        remoteAsks.put(key, pending);
+        if (!cell.offer(Message.ask(ask.requestId(), from, ask.payload()))) {
+            remoteAsks.remove(key, pending);
+            CachedAskReply failed = new CachedAskReply(false, "", 0L, new byte[0], "failed",
+                    System.nanoTime() + callTimeout.toNanos());
+            cacheAskReply(key, failed);
+            sendAskReply(from, ask.requestId(), failed);
+        }
+    }
+
+    private void onAskReply(String from, WireMessage.AskReply reply) {
+        PendingAsk waiter = pendingAsks.remove(reply.requestId());
         if (waiter == null) {
             return;
         }
-        if (error != null) {
-            waiter.future.completeExceptionally(
-                    new ActorFailedException(error, "actor failed ask " + messageId));
-        } else {
-            waiter.future.complete(new AskResult(payload, waiter.ownerNode, waiter.epoch));
+        if (!reply.ok()) {
+            if ("gone".equals(reply.error())) {
+                waiter.future.completeExceptionally(
+                        new ActorUnavailableException("actor is gone: " + waiter.actor));
+            } else {
+                String code = reply.error() == null || reply.error().isBlank()
+                        ? "failed" : reply.error();
+                waiter.future.completeExceptionally(
+                        new ActorFailedException(code, "actor failed ask " + waiter.actor));
+            }
+            return;
         }
+        waiter.future.complete(new AskResult(reply.payload(), reply.ownerNode(), reply.epoch()));
+    }
+
+    private void sendAskReply(String to, long requestId, CachedAskReply reply) {
+        send(to, new WireMessage.AskReply(requestId, reply.ok(), reply.ownerNode(), reply.epoch(),
+                reply.payload(), reply.error()));
+    }
+
+    private CachedAskReply lookupAskReply(AskKey key) {
+        synchronized (askReplies) {
+            CachedAskReply reply = askReplies.get(key);
+            if (reply == null) {
+                return null;
+            }
+            if (reply.expiresAtNanos() <= System.nanoTime()) {
+                askReplies.remove(key);
+                askReplyBytes -= reply.retainedBytes();
+                return null;
+            }
+            return reply;
+        }
+    }
+
+    private void cacheAskReply(AskKey key, CachedAskReply reply) {
+        synchronized (askReplies) {
+            long now = System.nanoTime();
+            var iterator = askReplies.entrySet().iterator();
+            while (iterator.hasNext()) {
+                var entry = iterator.next();
+                if (entry.getValue().expiresAtNanos() <= now) {
+                    askReplyBytes -= entry.getValue().retainedBytes();
+                    iterator.remove();
+                }
+            }
+            int bytes = reply.retainedBytes();
+            while (!askReplies.isEmpty()
+                    && (askReplies.size() >= maxPendingTells
+                        || askReplyBytes + bytes > maxPendingTellBytes)) {
+                var eldest = askReplies.entrySet().iterator().next();
+                askReplyBytes -= eldest.getValue().retainedBytes();
+                askReplies.remove(eldest.getKey());
+            }
+            if (askReplies.size() >= maxPendingTells
+                    || askReplyBytes + bytes > maxPendingTellBytes) {
+                return;
+            }
+            CachedAskReply previous = askReplies.put(key, reply);
+            if (previous != null) {
+                askReplyBytes -= previous.retainedBytes();
+            }
+            askReplyBytes += bytes;
+        }
+    }
+
+    private void deliverReply(long messageId, String sender, byte[] payload, String error) {
+        if (sender.equals(selfId)) {
+            PendingAsk waiter = pendingAsks.remove(messageId);
+            if (waiter == null) {
+                return;
+            }
+            if (error != null) {
+                waiter.future.completeExceptionally(
+                        new ActorFailedException(error, "actor failed ask " + messageId));
+            } else {
+                waiter.future.complete(new AskResult(payload, waiter.ownerNode, waiter.epoch));
+            }
+            return;
+        }
+        AskKey key = new AskKey(sender, messageId);
+        PendingRemoteAsk pending = remoteAsks.remove(key);
+        if (pending == null) {
+            return;
+        }
+        boolean ok = error == null;
+        CachedAskReply reply = new CachedAskReply(ok, pending.ownerNode(), pending.epoch(),
+                payload, ok ? "" : error,
+                System.nanoTime() + callTimeout.toNanos());
+        cacheAskReply(key, reply);
+        sendAskReply(sender, messageId, reply);
     }
 
     /**
@@ -1376,11 +1562,9 @@ public final class OpenMeshNode implements AutoCloseable {
                 }
                 case WireMessage.Hello ignored -> {
                 }
-                // Routing for the session-host frames is wired in Tasks 6 and 11.
-                case WireMessage.Ask ignored -> {
-                }
-                case WireMessage.AskReply ignored -> {
-                }
+                case WireMessage.Ask ask -> onAskRequest(from, ask);
+                case WireMessage.AskReply reply -> onAskReply(from, reply);
+                // Routing for the delete frames is wired in Task 11.
                 case WireMessage.Delete ignored -> {
                 }
                 case WireMessage.DeleteReply ignored -> {
@@ -2821,7 +3005,41 @@ public final class OpenMeshNode implements AutoCloseable {
     private record PendingReply(CompletableFuture<WireMessage> future, String expectedNode) {
     }
 
-    private record PendingAsk(CompletableFuture<AskResult> future, String ownerNode, long epoch) {
+    private static final class PendingAsk {
+        private final ActorId actor;
+        private final byte[] payload;
+        private final CompletableFuture<AskResult> future;
+        private final long deadlineNanos;
+        private volatile long nextAttemptNanos;
+        private volatile int attempts;
+        private volatile String ownerNode;
+        private volatile long epoch;
+
+        private PendingAsk(ActorId actor, byte[] payload, CompletableFuture<AskResult> future,
+                           long deadlineNanos, long nextAttemptNanos, String ownerNode,
+                           long epoch) {
+            this.actor = actor;
+            this.payload = payload;
+            this.future = future;
+            this.deadlineNanos = deadlineNanos;
+            this.nextAttemptNanos = nextAttemptNanos;
+            this.ownerNode = ownerNode;
+            this.epoch = epoch;
+        }
+    }
+
+    private record AskKey(String requester, long requestId) {
+    }
+
+    private record PendingRemoteAsk(ActorId actor, String ownerNode, long epoch) {
+    }
+
+    private record CachedAskReply(boolean ok, String ownerNode, long epoch, byte[] payload,
+                                  String error, long expiresAtNanos) {
+
+        private int retainedBytes() {
+            return payload.length + error.length() + ownerNode.length();
+        }
     }
 
     private record PushSource(String nodeId, long epoch) {
