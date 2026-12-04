@@ -164,11 +164,24 @@ public final class SocketServer implements AutoCloseable {
         Runnable body = () -> serve(socket);
         Thread thread = config.connectionThreads() == ThreadMode.VIRTUAL
                 ? Thread.ofVirtual().name("openmesh-socket-conn-" + socket.getRemoteSocketAddress())
-                        .start(body)
+                        .unstarted(body)
                 : Thread.ofPlatform().daemon(true)
                         .name("openmesh-socket-conn-" + socket.getRemoteSocketAddress())
-                        .start(body);
+                        .unstarted(body);
+        // Register before the body can run: a fast handler would otherwise remove itself first and
+        // the add below would leave a finished thread in the set forever.
         connectionThreads.add(thread);
+        try {
+            thread.start();
+        } catch (RuntimeException | Error failure) {
+            connectionThreads.remove(thread);
+            throw failure;
+        }
+    }
+
+    /** Visible for the leak regression test: threads currently registered as connection threads. */
+    int connectionThreadCount() {
+        return connectionThreads.size();
     }
 
     /** Closes an over-limit socket and reports it; the admission thread called this. */
