@@ -20,3 +20,17 @@ Thumbs.db
 
 # Local tooling
 .tools/
+
+# Secrets and local credentials
+.env*
+*.pem
+*.key
+*.p12
+*.jks
+id_rsa*
+*credentials*
+*.hprof
+
+# Agent ledger / local state (see AGENTS.md)
+.superpowers/
+*.env
