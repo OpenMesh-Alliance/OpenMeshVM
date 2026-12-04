@@ -59,12 +59,13 @@ final class Acceptor implements Runnable {
         }
     }
 
+    private static final long MIN_ACCEPT_PAUSE_MS = 10;
+
     private static void pause(long millis) {
-        if (millis <= 0) {
-            return;
-        }
         try {
-            Thread.sleep(millis);
+            // A persistent accept failure (EMFILE/ENFILE) must never become a hot loop, even when
+            // the caller configures a zero backoff.
+            Thread.sleep(Math.max(MIN_ACCEPT_PAUSE_MS, millis));
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         }
