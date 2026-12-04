@@ -106,7 +106,12 @@ public final class SocketServer implements AutoCloseable {
 
     void handleAccepted(Socket socket) {
         if (tryReserve()) {
-            startConnection(socket);
+            try {
+                startConnection(socket);
+            } catch (RuntimeException | Error failure) {
+                registry.release();
+                throw failure;
+            }
             return;
         }
         if (!registry.accepting()) {

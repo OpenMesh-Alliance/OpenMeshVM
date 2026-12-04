@@ -41,7 +41,21 @@ final class Acceptor implements Runnable {
                 pause(backoffMillis);
                 continue;
             }
-            server.handleAccepted(accepted);
+            try {
+                server.handleAccepted(accepted);
+            } catch (RuntimeException | Error failure) {
+                // A refused handoff must cost one socket, not the whole accept loop.
+                closeQuietly(accepted);
+                server.acceptFailed(new IOException("connection handoff failed", failure));
+            }
+        }
+    }
+
+    private static void closeQuietly(Socket socket) {
+        try {
+            socket.close();
+        } catch (IOException ignored) {
+            // closing anyway
         }
     }
 
