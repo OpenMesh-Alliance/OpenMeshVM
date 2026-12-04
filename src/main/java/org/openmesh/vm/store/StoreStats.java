@@ -23,6 +23,7 @@ package org.openmesh.vm.store;
  * @param collections live collection metadata entries
  * @param indexBytes bytes retained by collection index buckets
  * @param sweeps background sweeps performed
+ * @param liveNodes number of store-enabled live nodes in the current view, including this node
  */
 public record StoreStats(
         long keys,
@@ -40,5 +41,6 @@ public record StoreStats(
         long digestBytes,
         long collections,
         long indexBytes,
-        long sweeps) {
+        long sweeps,
+        int liveNodes) {
 }

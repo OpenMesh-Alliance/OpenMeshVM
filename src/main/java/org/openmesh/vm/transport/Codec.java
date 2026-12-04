@@ -49,6 +49,22 @@ public final class Codec {
     private static final int DELETE = 21;
     private static final int DELETE_REPLY = 22;
 
+    // Store frames (CRDT store plane), numbered after the actor-plane types above. The numeric
+    // values are the stable wire type bytes and must not change once assigned.
+    private static final int STORE_HELLO = 23;
+    private static final int STORE_OP = 24;
+    private static final int STORE_OP_ACK = 25;
+    private static final int STORE_READ = 26;
+    private static final int STORE_READ_REPLY = 27;
+    private static final int STORE_READ_BATCH = 28;
+    private static final int STORE_READ_BATCH_REPLY = 29;
+    private static final int STORE_SHARD_DIGEST = 30;
+    private static final int STORE_KEY_DIGEST = 31;
+    private static final int STORE_STATE = 32;
+    private static final int STORE_STATE_ACK = 33;
+    private static final int STORE_RANGE_SYNC = 34;
+    private static final int STORE_RANGE_SYNC_ACK = 35;
+
     private static final ThreadLocal<Encoder> ENCODERS = ThreadLocal.withInitial(Encoder::new);
     private static final ThreadLocal<Decoder> DECODERS = ThreadLocal.withInitial(Decoder::new);
 
@@ -282,6 +298,94 @@ public final class Codec {
                         out.writeBoolean(reply.ok());
                         writeString(out, reply.error());
                     }
+                    case WireMessage.StoreHello hello -> {
+                        out.writeByte(STORE_HELLO);
+                        writeString(out, hello.nodeId());
+                        out.writeLong(hello.storeEpoch());
+                        out.writeInt(hello.replicaFactor());
+                        out.writeInt(hello.shardCount());
+                        writeIntList(out, hello.codecIds());
+                    }
+                    case WireMessage.StoreOp op -> {
+                        out.writeByte(STORE_OP);
+                        writeStoreOpId(out, op.opId());
+                        writeBytes(out, op.key());
+                        out.writeInt(op.opcode());
+                        writeBytes(out, op.delta());
+                    }
+                    case WireMessage.StoreOpAck ack -> {
+                        out.writeByte(STORE_OP_ACK);
+                        writeBytes(out, ack.key());
+                        writeStoreOpId(out, ack.opId());
+                        out.writeBoolean(ack.ok());
+                        writeString(out, ack.error());
+                    }
+                    case WireMessage.StoreRead read -> {
+                        out.writeByte(STORE_READ);
+                        writeBytes(out, read.key());
+                        out.writeLong(read.requestId());
+                        out.writeInt(read.mode());
+                    }
+                    case WireMessage.StoreReadReply reply -> {
+                        out.writeByte(STORE_READ_REPLY);
+                        writeStoreReadReply(out, reply);
+                    }
+                    case WireMessage.StoreReadBatch batch -> {
+                        out.writeByte(STORE_READ_BATCH);
+                        out.writeLong(batch.requestId());
+                        out.writeInt(batch.mode());
+                        writeBytesList(out, batch.keys());
+                        out.writeInt(batch.maxBytes());
+                    }
+                    case WireMessage.StoreReadBatchReply reply -> {
+                        out.writeByte(STORE_READ_BATCH_REPLY);
+                        out.writeLong(reply.requestId());
+                        writeStoreReadReplyList(out, reply.entries());
+                        out.writeBoolean(reply.truncated());
+                    }
+                    case WireMessage.StoreShardDigest digest -> {
+                        out.writeByte(STORE_SHARD_DIGEST);
+                        out.writeLong(digest.syncId());
+                        out.writeLong(digest.rootHash());
+                        writeLongArray(out, digest.shardHashes());
+                    }
+                    case WireMessage.StoreKeyDigest digest -> {
+                        out.writeByte(STORE_KEY_DIGEST);
+                        out.writeLong(digest.syncId());
+                        out.writeInt(digest.shard());
+                        out.writeInt(digest.cursor());
+                        writeStoreKeyDigestEntryList(out, digest.entries());
+                    }
+                    case WireMessage.StoreState state -> {
+                        out.writeByte(STORE_STATE);
+                        writeStoreState(out, state);
+                    }
+                    case WireMessage.StoreStateAck ack -> {
+                        out.writeByte(STORE_STATE_ACK);
+                        out.writeLong(ack.syncId());
+                        writeBytes(out, ack.key());
+                        writeBytes(out, ack.versions());
+                    }
+                    case WireMessage.StoreRangeSync sync -> {
+                        out.writeByte(STORE_RANGE_SYNC);
+                        out.writeLong(sync.syncId());
+                        out.writeInt(sync.reason());
+                        out.writeInt(sync.shardFrom());
+                        out.writeInt(sync.shardCount());
+                        out.writeInt(sync.phase());
+                        writeStoreStateList(out, sync.entries());
+                    }
+                    case WireMessage.StoreRangeSyncAck ack -> {
+                        out.writeByte(STORE_RANGE_SYNC_ACK);
+                        out.writeLong(ack.syncId());
+                        out.writeInt(ack.shardFrom());
+                        out.writeInt(ack.shardCount());
+                        out.writeInt(ack.phase());
+                    }
+                    case WireMessage.StoreOpId opId -> throw new ProtocolException(
+                            "StoreOpId is not a standalone frame");
+                    case WireMessage.StoreKeyDigestEntry entry -> throw new ProtocolException(
+                            "StoreKeyDigestEntry is not a standalone frame");
                     case WireMessage.Unknown unknown -> throw new ProtocolException(
                             "cannot encode unknown message type " + unknown.type());
                 }
@@ -406,6 +510,62 @@ public final class Codec {
                         in.readLong(),
                         in.readBoolean(),
                         readString(in));
+                case STORE_HELLO -> new WireMessage.StoreHello(
+                        readString(in),
+                        in.readLong(),
+                        in.readInt(),
+                        in.readInt(),
+                        readIntList(in));
+                case STORE_OP -> new WireMessage.StoreOp(
+                        readStoreOpId(in),
+                        readBytes(in),
+                        in.readInt(),
+                        readBytes(in));
+                case STORE_OP_ACK -> new WireMessage.StoreOpAck(
+                        readBytes(in),
+                        readStoreOpId(in),
+                        in.readBoolean(),
+                        readString(in));
+                case STORE_READ -> new WireMessage.StoreRead(
+                        readBytes(in),
+                        in.readLong(),
+                        in.readInt());
+                case STORE_READ_REPLY -> readStoreReadReply(in);
+                case STORE_READ_BATCH -> new WireMessage.StoreReadBatch(
+                        in.readLong(),
+                        in.readInt(),
+                        readBytesList(in),
+                        in.readInt());
+                case STORE_READ_BATCH_REPLY -> new WireMessage.StoreReadBatchReply(
+                        in.readLong(),
+                        readStoreReadReplyList(in),
+                        in.readBoolean());
+                case STORE_SHARD_DIGEST -> new WireMessage.StoreShardDigest(
+                        in.readLong(),
+                        in.readLong(),
+                        readLongArray(in));
+                case STORE_KEY_DIGEST -> new WireMessage.StoreKeyDigest(
+                        in.readLong(),
+                        in.readInt(),
+                        in.readInt(),
+                        readStoreKeyDigestEntryList(in));
+                case STORE_STATE -> readStoreState(in);
+                case STORE_STATE_ACK -> new WireMessage.StoreStateAck(
+                        in.readLong(),
+                        readBytes(in),
+                        readBytes(in));
+                case STORE_RANGE_SYNC -> new WireMessage.StoreRangeSync(
+                        in.readLong(),
+                        in.readInt(),
+                        in.readInt(),
+                        in.readInt(),
+                        in.readInt(),
+                        readStoreStateList(in));
+                case STORE_RANGE_SYNC_ACK -> new WireMessage.StoreRangeSyncAck(
+                        in.readLong(),
+                        in.readInt(),
+                        in.readInt(),
+                        in.readInt());
                 default -> new WireMessage.Unknown(type);
             };
             if (!(message instanceof WireMessage.Unknown) && in.available() > 0) {
@@ -488,6 +648,179 @@ public final class Codec {
     private static void checkLength(int length, int available) {
         if (length < 0 || length > MAX_BYTES || length > available) {
             throw new ProtocolException("invalid length: " + length + " (available " + available + ")");
+        }
+    }
+
+    // ---- Store frame helpers ----
+
+    private static void writeIntList(DataOutputStream out, List<Integer> values) throws IOException {
+        out.writeInt(values.size());
+        for (int value : values) {
+            out.writeInt(value);
+        }
+    }
+
+    private static List<Integer> readIntList(DataInputStream in) throws IOException {
+        int count = in.readInt();
+        checkCount(count, in.available(), Integer.BYTES);
+        List<Integer> values = new ArrayList<>(count);
+        for (int i = 0; i < count; i++) {
+            values.add(in.readInt());
+        }
+        return values;
+    }
+
+    private static void writeBytesList(DataOutputStream out, List<byte[]> values)
+            throws IOException {
+        out.writeInt(values.size());
+        for (byte[] value : values) {
+            writeBytes(out, value);
+        }
+    }
+
+    private static List<byte[]> readBytesList(DataInputStream in) throws IOException {
+        int count = in.readInt();
+        checkCount(count, in.available(), Integer.BYTES);
+        List<byte[]> values = new ArrayList<>(count);
+        for (int i = 0; i < count; i++) {
+            values.add(readBytes(in));
+        }
+        return values;
+    }
+
+    private static void writeLongArray(DataOutputStream out, long[] values) throws IOException {
+        out.writeInt(values.length);
+        for (long value : values) {
+            out.writeLong(value);
+        }
+    }
+
+    private static long[] readLongArray(DataInputStream in) throws IOException {
+        int count = in.readInt();
+        checkCount(count, in.available(), Long.BYTES);
+        long[] values = new long[count];
+        for (int i = 0; i < count; i++) {
+            values[i] = in.readLong();
+        }
+        return values;
+    }
+
+    private static void writeStoreOpId(DataOutputStream out, WireMessage.StoreOpId opId)
+            throws IOException {
+        writeString(out, opId.nodeId());
+        out.writeLong(opId.storeEpoch());
+        out.writeLong(opId.seq());
+    }
+
+    private static WireMessage.StoreOpId readStoreOpId(DataInputStream in) throws IOException {
+        return new WireMessage.StoreOpId(readString(in), in.readLong(), in.readLong());
+    }
+
+    private static void writeStoreKeyDigestEntry(DataOutputStream out,
+            WireMessage.StoreKeyDigestEntry entry) throws IOException {
+        writeBytes(out, entry.key());
+        out.writeLong(entry.stateHash());
+    }
+
+    private static WireMessage.StoreKeyDigestEntry readStoreKeyDigestEntry(DataInputStream in)
+            throws IOException {
+        return new WireMessage.StoreKeyDigestEntry(readBytes(in), in.readLong());
+    }
+
+    private static void writeStoreKeyDigestEntryList(DataOutputStream out,
+            List<WireMessage.StoreKeyDigestEntry> entries) throws IOException {
+        out.writeInt(entries.size());
+        for (WireMessage.StoreKeyDigestEntry entry : entries) {
+            writeStoreKeyDigestEntry(out, entry);
+        }
+    }
+
+    private static List<WireMessage.StoreKeyDigestEntry> readStoreKeyDigestEntryList(
+            DataInputStream in) throws IOException {
+        int count = in.readInt();
+        checkCount(count, in.available(), 12);
+        List<WireMessage.StoreKeyDigestEntry> entries = new ArrayList<>(count);
+        for (int i = 0; i < count; i++) {
+            entries.add(readStoreKeyDigestEntry(in));
+        }
+        return entries;
+    }
+
+    private static void writeStoreReadReply(DataOutputStream out, WireMessage.StoreReadReply reply)
+            throws IOException {
+        out.writeLong(reply.requestId());
+        out.writeBoolean(reply.found());
+        out.writeInt(reply.type());
+        writeBytes(out, reply.typeHlc());
+        writeBytes(out, reply.state());
+        writeBytes(out, reply.versions());
+        out.writeLong(reply.deadline());
+    }
+
+    private static WireMessage.StoreReadReply readStoreReadReply(DataInputStream in)
+            throws IOException {
+        return new WireMessage.StoreReadReply(in.readLong(), in.readBoolean(), in.readInt(),
+                readBytes(in), readBytes(in), readBytes(in), in.readLong());
+    }
+
+    private static void writeStoreReadReplyList(DataOutputStream out,
+            List<WireMessage.StoreReadReply> entries) throws IOException {
+        out.writeInt(entries.size());
+        for (WireMessage.StoreReadReply entry : entries) {
+            writeStoreReadReply(out, entry);
+        }
+    }
+
+    private static List<WireMessage.StoreReadReply> readStoreReadReplyList(DataInputStream in)
+            throws IOException {
+        int count = in.readInt();
+        checkCount(count, in.available(), 33);
+        List<WireMessage.StoreReadReply> entries = new ArrayList<>(count);
+        for (int i = 0; i < count; i++) {
+            entries.add(readStoreReadReply(in));
+        }
+        return entries;
+    }
+
+    private static void writeStoreState(DataOutputStream out, WireMessage.StoreState state)
+            throws IOException {
+        out.writeLong(state.syncId());
+        writeBytes(out, state.key());
+        out.writeInt(state.type());
+        writeBytes(out, state.typeHlc());
+        writeBytes(out, state.state());
+        writeBytes(out, state.versions());
+        out.writeLong(state.deadline());
+    }
+
+    private static WireMessage.StoreState readStoreState(DataInputStream in) throws IOException {
+        return new WireMessage.StoreState(in.readLong(), readBytes(in), in.readInt(),
+                readBytes(in), readBytes(in), readBytes(in), in.readLong());
+    }
+
+    private static void writeStoreStateList(DataOutputStream out, List<WireMessage.StoreState> entries)
+            throws IOException {
+        out.writeInt(entries.size());
+        for (WireMessage.StoreState entry : entries) {
+            writeStoreState(out, entry);
+        }
+    }
+
+    private static List<WireMessage.StoreState> readStoreStateList(DataInputStream in)
+            throws IOException {
+        int count = in.readInt();
+        checkCount(count, in.available(), 36);
+        List<WireMessage.StoreState> entries = new ArrayList<>(count);
+        for (int i = 0; i < count; i++) {
+            entries.add(readStoreState(in));
+        }
+        return entries;
+    }
+
+    private static void checkCount(int count, int available, int minEntryBytes) {
+        if (count < 0 || count > 1_000_000 || count > available / minEntryBytes) {
+            throw new ProtocolException("invalid entry count: " + count
+                    + " (available " + available + ")");
         }
     }
 }

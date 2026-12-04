@@ -29,6 +29,20 @@ interface StoreBackend {
     byte[] get(byte[] key);
 
     /**
+     * Reads the {@code BYTES} register value for {@code key} under {@code mode}. The default
+     * ignores the mode and behaves like {@link #get(byte[])}; the cluster backend overrides it
+     * with routing.
+     *
+     * @param key the internal key
+     * @param mode how the read is satisfied
+     * @return the value, or {@code null} when absent
+     * @throws TypeMismatchException if the key holds a non-{@code BYTES} type
+     */
+    default byte[] get(byte[] key, ReadMode mode) {
+        return get(key);
+    }
+
+    /**
      * Reads the {@code BYTES} register value for each key, in order. Each element is the value
      * for the corresponding key, or {@code null} when that key is absent, expired, or tombstoned.
      *
@@ -37,6 +51,20 @@ interface StoreBackend {
      * @throws TypeMismatchException if any key holds a non-{@code BYTES} type
      */
     List<byte[]> getAll(List<byte[]> keys);
+
+    /**
+     * Reads the {@code BYTES} register value for each key under {@code mode}, in order. The
+     * default ignores the mode and behaves like {@link #getAll(List)}; the cluster backend
+     * overrides it with routing and batch reads.
+     *
+     * @param keys the internal keys to read
+     * @param mode how each read is satisfied
+     * @return one result per key, in the same order
+     * @throws TypeMismatchException if any key holds a non-{@code BYTES} type
+     */
+    default List<byte[]> getAll(List<byte[]> keys, ReadMode mode) {
+        return getAll(keys);
+    }
 
     /**
      * Returns the current {@code COUNTER} value for {@code key}, or {@code 0} when the key is
@@ -48,6 +76,20 @@ interface StoreBackend {
      * @throws TypeMismatchException if the key holds a non-{@code COUNTER} type
      */
     long getCounter(byte[] key);
+
+    /**
+     * Returns the {@code COUNTER} value for {@code key} under {@code mode}. The default ignores
+     * the mode and behaves like {@link #getCounter(byte[])}; the cluster backend overrides it
+     * with routing.
+     *
+     * @param key the internal key
+     * @param mode how the read is satisfied
+     * @return the counter value, or {@code 0} when absent
+     * @throws TypeMismatchException if the key holds a non-{@code COUNTER} type
+     */
+    default long getCounter(byte[] key, ReadMode mode) {
+        return getCounter(key);
+    }
 
     /**
      * Writes {@code value} to the {@code BYTES} register, clearing any existing deadline.
@@ -111,6 +153,20 @@ interface StoreBackend {
      * @return the members, or an empty list when the key is absent or expired
      */
     List<byte[]> members(byte[] key);
+
+    /**
+     * Returns the members of the {@code SET} key under {@code mode}. The default ignores the
+     * mode and behaves like {@link #members(byte[])}; the cluster backend overrides it with
+     * routing.
+     *
+     * @param key the internal key
+     * @param mode how the read is satisfied
+     * @return the members, or an empty list when the key is absent or expired
+     * @throws TypeMismatchException if the key holds a non-{@code SET} type
+     */
+    default List<byte[]> members(byte[] key, ReadMode mode) {
+        return members(key);
+    }
 
     /**
      * Sets the deadline for {@code key} to now plus {@code ttl}.

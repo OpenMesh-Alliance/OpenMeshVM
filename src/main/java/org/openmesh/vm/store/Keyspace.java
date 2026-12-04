@@ -120,6 +120,28 @@ final class Keyspace {
         return List.copyOf(result);
     }
 
+    /**
+     * Removes every entry of shard {@code shard} and frees its off-heap state, returning the
+     * number of entries removed. Used when a fenced node discards the shards it owns before
+     * resyncing. Callers are responsible for holding each entry's key lock; this method performs
+     * the raw removal and free.
+     */
+    int clearShard(int shard) {
+        requireOpen();
+        ConcurrentHashMap<ByteKey, StoreEntry> shardMap = shards.remove(shard);
+        if (shardMap == null) {
+            return 0;
+        }
+        int removed = shardMap.size();
+        for (StoreEntry entry : shardMap.values()) {
+            if (entry.state() != null) {
+                allocator.free(entry.state());
+            }
+        }
+        size.addAndGet(-removed);
+        return removed;
+    }
+
     /** Returns the number of live entries. */
     int size() {
         return size.get();

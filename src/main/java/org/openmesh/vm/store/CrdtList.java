@@ -7,6 +7,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.ConcurrentModificationException;
 import java.util.Iterator;
 import java.util.List;
 import java.util.ListIterator;
@@ -111,12 +112,12 @@ public class CrdtList<E> extends AbstractList<E> implements List<E> {
     public void add(int index, E element) {
         Objects.requireNonNull(element, "element");
         byte[] encoded = encodeValue(element);
-        CollectionMeta meta = ensureMeta();
-        long generation = meta.generation();
-        List<Identity> identities = sortedIdentities(generation);
+        long generation = currentGeneration();
+        List<Identity> identities = liveIdentities(generation);
         if (index < 0 || index > identities.size()) {
             throw new IndexOutOfBoundsException("index: " + index + ", size: " + identities.size());
         }
+        CollectionMeta meta = ensureMeta();
         byte[] left = index == 0 ? null : identities.get(index - 1).position();
         byte[] right = index == identities.size() ? null : identities.get(index).position();
         byte[] position = LseqPosition.between(left, right);
@@ -134,7 +135,7 @@ public class CrdtList<E> extends AbstractList<E> implements List<E> {
     @Override
     public E get(int index) {
         long generation = currentGeneration();
-        List<Identity> identities = sortedIdentities(generation);
+        List<Identity> identities = liveIdentities(generation);
         Objects.checkIndex(index, identities.size());
         Identity identity = identities.get(index);
         byte[] value = backend.get(elementKey(generation, identity));
@@ -154,7 +155,7 @@ public class CrdtList<E> extends AbstractList<E> implements List<E> {
         Objects.requireNonNull(element, "element");
         byte[] encoded = encodeValue(element);
         long generation = currentGeneration();
-        List<Identity> identities = sortedIdentities(generation);
+        List<Identity> identities = liveIdentities(generation);
         Objects.checkIndex(index, identities.size());
         Identity identity = identities.get(index);
         byte[] key = elementKey(generation, identity);
@@ -173,7 +174,7 @@ public class CrdtList<E> extends AbstractList<E> implements List<E> {
     @Override
     public E remove(int index) {
         long generation = currentGeneration();
-        List<Identity> identities = sortedIdentities(generation);
+        List<Identity> identities = liveIdentities(generation);
         Objects.checkIndex(index, identities.size());
         Identity identity = identities.get(index);
         byte[] previous = backend.get(elementKey(generation, identity));
@@ -184,7 +185,7 @@ public class CrdtList<E> extends AbstractList<E> implements List<E> {
     /** Returns the number of live elements, read from the index. */
     @Override
     public int size() {
-        return index(currentGeneration()).size();
+        return liveIdentities(currentGeneration()).size();
     }
 
     /** Returns whether the collection has no live elements. */
@@ -255,7 +256,7 @@ public class CrdtList<E> extends AbstractList<E> implements List<E> {
     @Override
     public ListIterator<E> listIterator(int index) {
         long generation = currentGeneration();
-        List<Identity> identities = sortedIdentities(generation);
+        List<Identity> identities = liveIdentities(generation);
         if (index < 0 || index > identities.size()) {
             throw new IndexOutOfBoundsException("index: " + index + ", size: " + identities.size());
         }
@@ -325,15 +326,15 @@ public class CrdtList<E> extends AbstractList<E> implements List<E> {
         refreshHeadTail(generation);
     }
 
-    /** Recomputes head/tail from the remaining sorted members, so the next add finds the edge. */
+    /** Recomputes head/tail from the remaining sorted live members, so the next add finds the edge. */
     private void refreshHeadTail(long generation) {
-        List<Identity> remaining = sortedIdentities(generation);
+        List<Identity> remaining = liveIdentities(generation);
         byte[] head = remaining.isEmpty() ? null : remaining.get(0).position();
         byte[] tail = remaining.isEmpty() ? null : remaining.get(remaining.size() - 1).position();
         backend.put(metaKey, new CollectionMeta(CrdtType.LIST, generation, head, tail).encode());
     }
 
-    /** Returns the sorted live member identities of the current generation. */
+    /** Returns the sorted member identities of the current generation, including stale members. */
     private List<Identity> sortedIdentities(long generation) {
         List<byte[]> members = index(generation).members();
         List<Identity> identities = new ArrayList<>(members.size());
@@ -345,15 +346,30 @@ public class CrdtList<E> extends AbstractList<E> implements List<E> {
         return identities;
     }
 
+    /**
+     * Returns the sorted identities whose element entry is currently present, filtering out stale
+     * index members whose element has been tombstoned or never written. This is the single "live
+     * member" definition shared by {@link #get}, {@link #size}, {@link #toArray}, iteration, and
+     * the other snapshot operations, so {@code size()} always equals {@code toArray().length} and
+     * {@code get(i)} never yields {@code null} at a valid index.
+     */
+    private List<Identity> liveIdentities(long generation) {
+        List<Identity> identities = sortedIdentities(generation);
+        List<Identity> live = new ArrayList<>(identities.size());
+        for (Identity identity : identities) {
+            if (backend.get(elementKey(generation, identity)) != null) {
+                live.add(identity);
+            }
+        }
+        return live;
+    }
+
     /** Materializes a fresh list of live values in sorted order. */
     private List<E> valuesSnapshot() {
         long generation = currentGeneration();
         List<E> values = new ArrayList<>();
-        for (Identity identity : sortedIdentities(generation)) {
-            byte[] value = backend.get(elementKey(generation, identity));
-            if (value != null) {
-                values.add(codec.decode(value));
-            }
+        for (Identity identity : liveIdentities(generation)) {
+            values.add(decode(backend.get(elementKey(generation, identity))));
         }
         return values;
     }
@@ -493,6 +509,7 @@ public class CrdtList<E> extends AbstractList<E> implements List<E> {
             if (lastRet < 0) {
                 throw new IllegalStateException();
             }
+            checkGeneration();
             CrdtList.this.removeIdentity(generation, identities.get(lastRet));
             identities.remove(lastRet);
             values.remove(lastRet);
@@ -505,6 +522,7 @@ public class CrdtList<E> extends AbstractList<E> implements List<E> {
             if (lastRet < 0) {
                 throw new IllegalStateException();
             }
+            checkGeneration();
             Identity identity = identities.get(lastRet);
             backend.put(elementKey(generation, identity), encodeValue(element));
             values.set(lastRet, element);
@@ -512,6 +530,8 @@ public class CrdtList<E> extends AbstractList<E> implements List<E> {
 
         @Override
         public void add(E element) {
+            Objects.requireNonNull(element, "element");
+            checkGeneration();
             List<Identity> remaining = identities;
             byte[] left = cursor == 0 ? null : remaining.get(cursor - 1).position();
             byte[] right = cursor == remaining.size() ? null : remaining.get(cursor).position();
@@ -524,6 +544,18 @@ public class CrdtList<E> extends AbstractList<E> implements List<E> {
             values.add(cursor, element);
             cursor++;
             lastRet = -1;
+        }
+
+        /**
+         * Guards mutations against a generation bump since the iterator snapshot was taken. A
+         * {@code clear()} after construction would otherwise let a stale mutation rewrite the
+         * metadata generation back, resurrecting every cleared element.
+         */
+        private void checkGeneration() {
+            if (generation != CrdtList.this.currentGeneration()) {
+                throw new ConcurrentModificationException(
+                        "collection generation changed since the iterator snapshot");
+            }
         }
 
         private byte[] readHead() {

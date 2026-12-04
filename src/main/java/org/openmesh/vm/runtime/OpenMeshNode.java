@@ -43,6 +43,10 @@ import org.openmesh.vm.api.Utf8;
 import org.openmesh.vm.memory.OffHeapAllocator;
 import org.openmesh.vm.memory.OffHeapBlock;
 import org.openmesh.vm.memory.SizeClasses;
+import org.openmesh.vm.store.ClusterStore;
+import org.openmesh.vm.store.NodeServices;
+import org.openmesh.vm.store.Store;
+import org.openmesh.vm.store.StoreOptions;
 import org.openmesh.vm.transport.TcpTransport;
 import org.openmesh.vm.transport.Transport;
 import org.openmesh.vm.transport.WireMessage;
@@ -107,6 +111,8 @@ public final class OpenMeshNode implements AutoCloseable {
     private final ExecutorService actorExecutor = Executors.newVirtualThreadPerTaskExecutor();
     private final ScheduledExecutorService timer;
     private final ScheduledExecutorService replicationTimer;
+    private final ScheduledExecutorService storeTimer;
+    private final Store store;
     private final Directory directory = new Directory();
     private final Map<ActorId, ActorCell> cells = new ConcurrentHashMap<>();
     private final Map<ActorId, ReplicaData> replicas = new ConcurrentHashMap<>();
@@ -213,6 +219,47 @@ public final class OpenMeshNode implements AutoCloseable {
                     thread.setDaemon(true);
                     return thread;
                 }, (runnable, executor) -> listenerDropped.incrementAndGet());
+        if (builder.storeOptions != null) {
+            this.storeTimer = Executors.newSingleThreadScheduledExecutor(runnable -> {
+                Thread thread = new Thread(runnable, "openmesh-" + selfId + "-store");
+                thread.setDaemon(true);
+                return thread;
+            });
+            this.store = new Store(builder.storeOptions, new NodeServices() {
+                @Override
+                public String selfId() {
+                    return OpenMeshNode.this.selfId;
+                }
+
+                @Override
+                public Set<String> configuredPeers() {
+                    return Set.copyOf(peerIds);
+                }
+
+                @Override
+                public Set<String> alivePeers() {
+                    return Set.copyOf(alive);
+                }
+
+                @Override
+                public Set<String> deadPeers() {
+                    return Set.copyOf(dead);
+                }
+
+                @Override
+                public boolean send(String peer, WireMessage message) {
+                    return OpenMeshNode.this.send(peer, message);
+                }
+
+                @Override
+                public ScheduledExecutorService maintenanceScheduler() {
+                    return storeTimer;
+                }
+            });
+        } else {
+            this.storeTimer = null;
+            this.store = null;
+        }
     }
 
     /** Starts a fluent configuration for a node with a static peer list. */
@@ -273,14 +320,23 @@ public final class OpenMeshNode implements AutoCloseable {
             timer.scheduleAtFixedRate(() -> safeTick("directory-gc", this::gcTombstones),
                     directorySyncInterval.toMillis(), directorySyncInterval.toMillis(),
                     TimeUnit.MILLISECONDS);
+            if (store != null) {
+                store.start();
+            }
             started = true;
             LOG.log(System.Logger.Level.INFO, "[" + selfId + "] started on "
                     + transport.bindHost() + ":" + transport.port() + " peers=" + peerIds);
         } catch (RuntimeException failure) {
             // A partially started node must not keep the port bound or accept API calls.
+            if (store != null) {
+                store.close();
+            }
             transport.close();
             timer.shutdownNow();
             replicationTimer.shutdownNow();
+            if (storeTimer != null) {
+                storeTimer.shutdownNow();
+            }
             throw failure;
         }
     }
@@ -1047,6 +1103,19 @@ public final class OpenMeshNode implements AutoCloseable {
         return alive.contains(nodeId);
     }
 
+    /**
+     * The node's {@link ClusterStore}, available only when the store was enabled on the builder.
+     *
+     * @return the store facade
+     * @throws IllegalStateException when the store is not enabled
+     */
+    public ClusterStore store() {
+        if (store == null) {
+            throw new IllegalStateException("store is not enabled");
+        }
+        return store.store();
+    }
+
     /** Operational snapshot for health endpoints and the CLI. */
     public NodeHealth health() {
         int alivePeers = 0;
@@ -1111,7 +1180,8 @@ public final class OpenMeshNode implements AutoCloseable {
                 inboundDroppedFrames.get(), transport.inboundRejections(),
                 transport.acceptFailures(), transport.outboundQueuedBytes(), pendingRepairs,
                 oldestRepairMillis, allocatedBlocks(), slabCount(), mailboxRejected.get(),
-                endpointDropped.get(), askTimeouts.get(), directory.tombstoneCount());
+                endpointDropped.get(), askTimeouts.get(), directory.tombstoneCount(),
+                store == null ? null : store.stats());
     }
 
     /** Announces `LEAVE`, stops all tasks, closes the transport, and releases state. */
@@ -1149,10 +1219,16 @@ public final class OpenMeshNode implements AutoCloseable {
             sendBroadcast(new WireMessage.Leave(selfId, incarnation));
             transport.awaitOutbound(300);
         }
+        if (store != null) {
+            store.close();
+        }
         transport.close();
         timer.shutdownNow();
         replicationTimer.shutdownNow();
         listenerExecutor.shutdownNow();
+        if (storeTimer != null) {
+            storeTimer.shutdownNow();
+        }
         actorExecutor.shutdownNow();
         for (ActorCell cell : cells.values()) {
             cell.dispose();
@@ -1692,6 +1768,10 @@ public final class OpenMeshNode implements AutoCloseable {
                             + TcpTransport.displayId(hello.nodeId()));
             return;
         }
+        if (isStoreFrame(message)) {
+            routeStoreFrame(from, message);
+            return;
+        }
         if (message instanceof WireMessage.Query
                 || message instanceof WireMessage.Move
                 || message instanceof WireMessage.Flush) {
@@ -1735,6 +1815,69 @@ public final class OpenMeshNode implements AutoCloseable {
         if (!queue.submit(() -> {
             try {
                 handleMessage(from, message);
+            } finally {
+                order.completedData(sequence);
+            }
+        }, inboundRetainedBytes(message))) {
+            order.completedData(sequence);
+            recordInboundDrop(from, message);
+        }
+    }
+
+    /**
+     * True for the store plane's wire frames. Store frames are decoded and, when this node has a
+     * store, routed to it; a node without a store ignores them for forward compatibility.
+     */
+    private static boolean isStoreFrame(WireMessage message) {
+        return message instanceof WireMessage.StoreHello
+                || message instanceof WireMessage.StoreOp
+                || message instanceof WireMessage.StoreOpAck
+                || message instanceof WireMessage.StoreRead
+                || message instanceof WireMessage.StoreReadReply
+                || message instanceof WireMessage.StoreReadBatch
+                || message instanceof WireMessage.StoreReadBatchReply
+                || message instanceof WireMessage.StoreShardDigest
+                || message instanceof WireMessage.StoreKeyDigest
+                || message instanceof WireMessage.StoreState
+                || message instanceof WireMessage.StoreStateAck
+                || message instanceof WireMessage.StoreRangeSync
+                || message instanceof WireMessage.StoreRangeSyncAck;
+    }
+
+    /**
+     * Reads and the handshake run on the per-peer control queue, so a read cannot be starved by a
+     * delta backlog; writes, acks, digests and range sync run on the per-peer data queue.
+     */
+    private static boolean isStoreControlFrame(WireMessage message) {
+        return message instanceof WireMessage.StoreHello
+                || message instanceof WireMessage.StoreRead
+                || message instanceof WireMessage.StoreReadBatch;
+    }
+
+    /** Routes a store frame to the store collaborator on the existing per-peer queues. */
+    private void routeStoreFrame(String from, WireMessage message) {
+        if (store == null) {
+            // No store on this node: store frames are skipped, like any unknown type.
+            return;
+        }
+        if (isStoreControlFrame(message)) {
+            SerialExecutor controls = controlQueues.computeIfAbsent(from,
+                    ignored -> new SerialExecutor(actorExecutor, maxInboundQueue,
+                            maxInboundQueueBytes, "[" + selfId + "] control:" + from + " "));
+            if (!controls.submit(() -> store.onMessage(from, message),
+                    inboundRetainedBytes(message))) {
+                recordInboundDrop(from, message);
+            }
+            return;
+        }
+        SerialExecutor queue = inboundQueues.computeIfAbsent(from,
+                ignored -> new SerialExecutor(actorExecutor, maxInboundQueue,
+                        maxInboundQueueBytes, "[" + selfId + "] data:" + from + " "));
+        InboundOrder order = inboundOrder(from);
+        long sequence = order.receivedData();
+        if (!queue.submit(() -> {
+            try {
+                store.onMessage(from, message);
             } finally {
                 order.completedData(sequence);
             }
@@ -1847,6 +1990,25 @@ public final class OpenMeshNode implements AutoCloseable {
                 case WireMessage.AskReply reply -> onAskReply(from, reply);
                 case WireMessage.Delete delete -> onDeleteRequest(from, delete);
                 case WireMessage.DeleteReply reply -> completeReply(reply.requestId(), from, reply);
+                // Store frames are routed to the store collaborator in onMessage, before they can
+                // reach this actor handler. Reaching here is a routing bug, not a normal path.
+                case WireMessage.StoreHello ignored -> storeFallthrough(message);
+                case WireMessage.StoreOp ignored -> storeFallthrough(message);
+                case WireMessage.StoreOpAck ignored -> storeFallthrough(message);
+                case WireMessage.StoreRead ignored -> storeFallthrough(message);
+                case WireMessage.StoreReadReply ignored -> storeFallthrough(message);
+                case WireMessage.StoreReadBatch ignored -> storeFallthrough(message);
+                case WireMessage.StoreReadBatchReply ignored -> storeFallthrough(message);
+                case WireMessage.StoreShardDigest ignored -> storeFallthrough(message);
+                case WireMessage.StoreKeyDigest ignored -> storeFallthrough(message);
+                case WireMessage.StoreState ignored -> storeFallthrough(message);
+                case WireMessage.StoreStateAck ignored -> storeFallthrough(message);
+                case WireMessage.StoreRangeSync ignored -> storeFallthrough(message);
+                case WireMessage.StoreRangeSyncAck ignored -> storeFallthrough(message);
+                case WireMessage.StoreOpId ignored -> {
+                }
+                case WireMessage.StoreKeyDigestEntry ignored -> {
+                }
                 case WireMessage.Unknown unknown -> LOG.log(System.Logger.Level.DEBUG,
                         "[" + selfId + "] ignoring unknown wire type " + unknown.type());
             }
@@ -1859,6 +2021,13 @@ public final class OpenMeshNode implements AutoCloseable {
         return selfId.equals(nodeId) || peerIds.contains(nodeId);
     }
 
+    /** Logs a store frame that reached the actor handler: a routing bug, since onMessage diverts it. */
+    private void storeFallthrough(WireMessage message) {
+        LOG.log(System.Logger.Level.ERROR,
+                "[" + selfId + "] store frame " + message.getClass().getSimpleName()
+                        + " reached the actor handler; dropping it");
+    }
+
     private void onLeave(String from, WireMessage.Leave leave) {
         if (!leave.nodeId().equals(from)) {
             LOG.log(System.Logger.Level.WARNING,
@@ -1868,6 +2037,9 @@ public final class OpenMeshNode implements AutoCloseable {
         }
         left.put(from, leave.incarnation());
         markDead(from);
+        if (store != null) {
+            store.onLeave(from);
+        }
     }
 
     private void onReadProgress(String peer) {
@@ -1893,10 +2065,16 @@ public final class OpenMeshNode implements AutoCloseable {
         // Keep the periodic version/sync markers: the reconnect path is rate-limited, while the
         // periodic path still only sends when the directory actually changed.
         resyncPending.add(peer);
+        if (store != null) {
+            store.onPeerConnected(peer);
+        }
     }
 
     private void onHeartbeat(WireMessage.Heartbeat heartbeat) {
         String peer = heartbeat.nodeId();
+        if (store != null) {
+            store.onHeartbeat(peer);
+        }
         if (!dead.contains(peer) && restartPending.contains(peer)
                 && claimRestartReconcile(peer)) {
             restartPending.remove(peer);
@@ -2716,6 +2894,9 @@ public final class OpenMeshNode implements AutoCloseable {
         // A closed socket is not a dead node. The heartbeat timeout decides that, so a
         // reconnect stays healthy instead of permanently removing a live peer.
         LOG.log(System.Logger.Level.DEBUG, "[" + selfId + "] connection to " + peer + " closed");
+        if (store != null) {
+            store.onPeerDisconnected(peer);
+        }
         if (!dead.contains(peer) && !closed) {
             // Kick the outbound queue so it reconnects now instead of at the next tick.
             send(peer, new WireMessage.Heartbeat(selfId, incarnation));
@@ -3120,7 +3301,7 @@ public final class OpenMeshNode implements AutoCloseable {
         // The allocator zeroes every block on allocation/reuse; do not zero it a second time.
         ActorState state = new ActorState(block);
         ActorContext context = new ActorContext(id, ownerNode, state, this::tell,
-                this::sendEndpoint);
+                this::sendEndpoint, store == null ? null : store.store());
         return new ActorCell(id, type, ownerNode, epoch, durable, behavior, state, context,
                 maxMailboxSize, maxMailboxBytes, this::schedule, this::deliverReply,
                 () -> free(block));
@@ -3488,6 +3669,7 @@ public final class OpenMeshNode implements AutoCloseable {
         private Duration directorySyncInterval = Duration.ofSeconds(10);
         private Duration directoryTombstoneTtl = Duration.ofMinutes(10);
         private String bindHost = "127.0.0.1";
+        private StoreOptions storeOptions;
 
         private Builder(String nodeId, int port) {
             if (!TcpTransport.validNodeId(nodeId)) {
@@ -3685,6 +3867,12 @@ public final class OpenMeshNode implements AutoCloseable {
                 throw new IllegalArgumentException("bindAddress must not be blank");
             }
             this.bindHost = host;
+            return this;
+        }
+
+        /** Enables the cluster-wide CRDT store with the given configuration. */
+        public Builder store(StoreOptions options) {
+            this.storeOptions = Objects.requireNonNull(options, "storeOptions");
             return this;
         }
 

@@ -13,9 +13,13 @@ import java.util.Objects;
  * buffer and frees the old one. {@link #retainedBytes()} reports the off-heap bytes this entry
  * currently holds (the state buffer's capacity).</p>
  *
- * <p>The tombstone is key-level and orthogonal to the type and state: {@link #markDeleted} flags
- * the key as deleted at a stamp while the type and state remain as history, and {@link #markLive}
- * clears it. Reads treat a tombstoned entry as absent.</p>
+ * <p>The tombstone is key-level and orthogonal to the type and state. Its flag and stamp form a
+ * last-writer-wins register: {@link #markDeleted} flags the key as deleted at a stamp while the
+ * type and state remain as history, and {@link #markLive} clears it at a (newer) stamp. The stamp
+ * is always non-null once the entry exists — it is the entry's <em>liveness stamp</em>, initialized
+ * to the creation {@code typeHlc} and advanced by every delete and recreate — so a merge can
+ * resolve a concurrent delete against a recreate by HLC. Reads treat a tombstoned entry as
+ * absent.</p>
  */
 final class StoreEntry {
 
@@ -38,6 +42,7 @@ final class StoreEntry {
         this.typeHlc = Objects.requireNonNull(typeHlc, "typeHlc");
         this.versions = VersionVector.empty();
         this.deadlineMillis = NO_DEADLINE;
+        this.tombstoneHlc = typeHlc; // live as of creation
     }
 
     ByteKey key() {
@@ -76,7 +81,7 @@ final class StoreEntry {
         return deleted;
     }
 
-    /** Returns the stamp of the tombstone, or {@code null} when the key is not tombstoned. */
+    /** Returns the liveness stamp (the last delete-or-recreate HLC), never null after creation. */
     Hlc tombstoneHlc() {
         return tombstoneHlc;
     }
@@ -87,10 +92,10 @@ final class StoreEntry {
         this.tombstoneHlc = Objects.requireNonNull(tombstoneHlc, "tombstoneHlc");
     }
 
-    /** Clears the tombstone, making the key live again. */
-    void markLive() {
+    /** Marks the key as live again at the given stamp, which must beat any prior delete. */
+    void markLive(Hlc tombstoneHlc) {
         this.deleted = false;
-        this.tombstoneHlc = null;
+        this.tombstoneHlc = Objects.requireNonNull(tombstoneHlc, "tombstoneHlc");
     }
 
     /**
