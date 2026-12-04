@@ -9,7 +9,8 @@ import org.openmesh.vm.api.ActorId;
  * <p>Epochs are monotonically increasing per actor. A higher epoch always wins; equal epochs are
  * resolved by node id so all nodes converge without a coordinator.</p>
  */
-public record Placement(ActorId actor, String nodeId, long epoch, boolean durable, String type) {
+public record Placement(ActorId actor, String nodeId, long epoch, boolean durable, String type,
+                        int stateCapacity, boolean deleted) {
 
     public Placement {
         Objects.requireNonNull(actor, "actor");
@@ -18,5 +19,13 @@ public record Placement(ActorId actor, String nodeId, long epoch, boolean durabl
         if (epoch <= 0) {
             throw new IllegalArgumentException("epoch must be positive");
         }
+        if (stateCapacity < 64) {
+            throw new IllegalArgumentException("stateCapacity must be at least 64");
+        }
+    }
+
+    /** Compatibility constructor for callers that predate per-actor capacity and tombstones. */
+    public Placement(ActorId actor, String nodeId, long epoch, boolean durable, String type) {
+        this(actor, nodeId, epoch, durable, type, 1024, false);
     }
 }

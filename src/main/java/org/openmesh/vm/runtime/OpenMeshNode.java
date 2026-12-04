@@ -81,6 +81,7 @@ public final class OpenMeshNode implements AutoCloseable {
             new java.util.concurrent.atomic.AtomicInteger();
     private final int maxReplicas;
     private final int maxDirectoryEntries;
+    private final int stateCapacity;
     private final java.util.concurrent.atomic.AtomicLong replicationDispatches =
             new java.util.concurrent.atomic.AtomicLong();
 
@@ -158,14 +159,14 @@ public final class OpenMeshNode implements AutoCloseable {
         this.maxMoves = builder.maxMoves;
         this.maxReplicas = builder.maxReplicas;
         this.maxDirectoryEntries = builder.maxDirectoryEntries;
+        this.stateCapacity = Math.max(64, builder.stateCapacity);
         this.transport = new TcpTransport(selfId, requestedPort);
         builder.peers.forEach((id, address) -> {
             peerIds.add(id);
             transport.addPeer(id, address.host(), address.port());
         });
-        this.allocator = new OffHeapAllocator(
-                Math.max(64, builder.stateCapacity),
-                Math.max(64 * 1024, builder.stateCapacity * 4));
+        this.allocator = new OffHeapAllocator(stateCapacity,
+                Math.max(64 * 1024, stateCapacity * 4));
         this.actorTypes.putAll(builder.actorTypes);
         this.timer = Executors.newSingleThreadScheduledExecutor(runnable -> {
             Thread thread = new Thread(runnable, "openmesh-" + selfId + "-timer");
@@ -282,18 +283,20 @@ public final class OpenMeshNode implements AutoCloseable {
         if (factory == null) {
             throw new IllegalArgumentException("unknown actor type: " + type);
         }
-        if (directory.get(id).isPresent() || cells.containsKey(id)) {
+        Placement existing = directory.get(id).orElse(null);
+        if ((existing != null && !existing.deleted()) || cells.containsKey(id)) {
             throw new IllegalStateException("actor already exists: " + id);
         }
+        long epoch = existing == null ? 1 : existing.epoch() + 1;
         OffHeapBlock block = allocator.allocate();
-        ActorCell cell = newCell(id, type, selfId, 1, durable, factory, block);
+        ActorCell cell = newCell(id, type, selfId, epoch, durable, factory, block);
         if (cells.putIfAbsent(id, cell) != null) {
             allocator.free(block);
             throw new IllegalStateException("actor already exists: " + id);
         }
         replicas.remove(id);
         pushSources.remove(id);
-        Placement placement = new Placement(id, selfId, 1, durable, type);
+        Placement placement = new Placement(id, selfId, epoch, durable, type, stateCapacity, false);
         directory.apply(placement);
         broadcast(placementMessage(placement));
         if (durable) {
@@ -1603,7 +1606,7 @@ public final class OpenMeshNode implements AutoCloseable {
             return;
         }
         Placement candidate = new Placement(sync.actor(), sync.ownerNode(), sync.epoch(),
-                sync.durable(), sync.type());
+                sync.durable(), sync.type(), sync.stateCapacity(), false);
         if (!epochWithinStep(sync.actor(), sync.epoch())) {
             LOG.log(System.Logger.Level.WARNING,
                     "[" + selfId + "] rejecting replica sync for " + sync.actor()
@@ -1802,7 +1805,7 @@ public final class OpenMeshNode implements AutoCloseable {
         replicas.remove(transfer.actor());
         pushSources.put(transfer.actor(), new PushSource(from, transfer.epoch()));
         Placement placement = new Placement(transfer.actor(), selfId, transfer.epoch(),
-                transfer.durable(), transfer.type());
+                transfer.durable(), transfer.type(), transfer.stateCapacity(), false);
         directory.apply(placement);
         // The source announces the placement after the late mailbox is acknowledged.
         if (transfer.durable()) {
@@ -1871,7 +1874,8 @@ public final class OpenMeshNode implements AutoCloseable {
         cancel(context.timeout);
         cells.remove(context.cell.id(), context.cell);
         Placement placement = new Placement(context.cell.id(), context.targetNode,
-                context.newEpoch, context.cell.durable(), context.cell.type());
+                context.newEpoch, context.cell.durable(), context.cell.type(),
+                (int) context.cell.stateCapacity(), false);
         context.cell.dispose();
         directory.apply(placement);
         broadcast(placementMessage(placement));
@@ -2367,7 +2371,7 @@ public final class OpenMeshNode implements AutoCloseable {
             return;
         }
         Placement placement = new Placement(data.actor(), selfId, data.epoch() + 1,
-                data.durable(), data.type());
+                data.durable(), data.type(), stateCapacity, false);
         directory.apply(placement);
         broadcast(placementMessage(placement));
         String replica = data.durable() ? chooseReplica(data.actor()) : null;
@@ -2593,12 +2597,14 @@ public final class OpenMeshNode implements AutoCloseable {
 
     private static Placement toPlacement(WireMessage.Placement placement) {
         return new Placement(placement.actor(), placement.nodeId(), placement.epoch(),
-                placement.durable(), placement.type());
+                placement.durable(), placement.type(), placement.stateCapacity(),
+                placement.deleted());
     }
 
     private static WireMessage.Placement placementMessage(Placement placement) {
         return new WireMessage.Placement(placement.actor(), placement.nodeId(),
-                placement.epoch(), placement.durable(), placement.type());
+                placement.epoch(), placement.durable(), placement.type(),
+                placement.stateCapacity(), placement.deleted());
     }
 
     private static TellKey tellKey(ActorId actor, long messageId) {
