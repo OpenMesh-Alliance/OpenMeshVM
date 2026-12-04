@@ -207,6 +207,18 @@ public final class NodeMain {
                     expect(parts, 1, "STATUS");
                     reply(formatHealth(node.health()));
                 }
+                case "WAIT" -> {
+                    expect(parts, 2, "WAIT <peer>");
+                    String peer = parts[1];
+                    long deadline = System.nanoTime() + 60_000_000_000L;
+                    while (!node.isAlive(peer) && System.nanoTime() < deadline) {
+                        Thread.sleep(20);
+                    }
+                    if (!node.isAlive(peer)) {
+                        throw new IllegalStateException("peer did not contact us: " + peer);
+                    }
+                    reply("OK wait " + peer);
+                }
                 case "SLEEP" -> {
                     expect(parts, 2, "SLEEP <millis>");
                     Thread.sleep(Long.parseLong(parts[1]));

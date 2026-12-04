@@ -67,6 +67,7 @@ public final class TcpTransport implements Transport {
 
     private final String selfId;
     private final int requestedPort;
+    private volatile String bindHost = "127.0.0.1";
     private volatile int maxInboundConnections = 1_024;
     private final Map<String, InetSocketAddress> peers = new ConcurrentHashMap<>();
     private final Map<String, Session> sessions = new ConcurrentHashMap<>();
@@ -186,6 +187,23 @@ public final class TcpTransport implements Transport {
         return this;
     }
 
+    /** Sets the listener address before {@link #start()}; defaults to loopback. */
+    public TcpTransport bindAddress(String host) {
+        if (host == null || host.isBlank()) {
+            throw new IllegalArgumentException("bind host must not be blank");
+        }
+        if (running.get()) {
+            throw new IllegalStateException("bindAddress must be set before start()");
+        }
+        this.bindHost = host;
+        return this;
+    }
+
+    /** The address the listener will bind, or the default loopback. */
+    public String bindHost() {
+        return bindHost;
+    }
+
     /** Test hook: shrink the no-progress write timeout (default 5 s). */
     void writeTimeoutNanos(long nanos) {
         this.writeTimeoutNanos = Math.max(1, nanos);
@@ -199,9 +217,8 @@ public final class TcpTransport implements Transport {
         try {
             socketServer = SocketServer.start(SocketServerConfig.builder()
                     .port(requestedPort)
-                    // The VM is a cluster member: it accepts peers on every interface. The
-                    // library default stays loopback for stand-alone embedders.
-                    .host("0.0.0.0")
+                    // Loopback by default; a multi-host cluster opts into a wider bind.
+                    .host(bindHost)
                     .maxConnections(maxInboundConnections)
                     .maxConnectionsRetryCount(0)
                     // One inbound socket blocks its whole connection thread. A virtual thread

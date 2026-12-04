@@ -31,7 +31,7 @@ class NoSurvivingCopyTest {
             TestSupport.awaitContact(a, "b");
             TestSupport.awaitContact(a, "c");
 
-            ActorId actor = a.createActor("orphan-1", CounterActor.TYPE, false);
+            ActorId actor = a.createActor("orphan-1", CounterActor.TYPE, true);
             a.tell(actor, CounterActor.delta(7));
             TestSupport.awaitValue(a, actor, 7);
             a.flush(actor);

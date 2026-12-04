@@ -17,6 +17,9 @@ public sealed interface WireMessage {
     }
 
     record Leave(String nodeId, long incarnation) implements WireMessage {
+        public Leave(String nodeId) {
+            this(nodeId, 0L);
+        }
     }
 
     record Placement(ActorId actor, String nodeId, long epoch, boolean durable, String type,

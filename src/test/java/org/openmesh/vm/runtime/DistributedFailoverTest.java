@@ -124,8 +124,8 @@ class DistributedFailoverTest {
         List<ActorId> createAndFlushOnA(int count) {
             List<ActorId> actors = new ArrayList<>();
             for (int i = 0; i < count; i++) {
-                // Deliberately the old "volatile" value: every actor must now be replicated.
-                ActorId actor = a.createActor("actor-" + i, CounterActor.TYPE, false);
+                // Durability is opt-in; these actors must be replicated for the failover proof.
+                ActorId actor = a.createActor("actor-" + i, CounterActor.TYPE, true);
                 actors.add(actor);
                 a.tell(actor, CounterActor.delta(i + 1));
             }

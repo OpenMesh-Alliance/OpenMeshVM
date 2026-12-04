@@ -70,6 +70,8 @@ public final class OpenMeshNode implements AutoCloseable {
      * larger epoch, but an arbitrary jump would let one placement outrank every later move.
      */
     private static final long MAX_EPOCH_STEP = 1_000_000L;
+    private static final long LAG_WARNING_INTERVAL_NANOS = TimeUnit.SECONDS.toNanos(5);
+    private volatile long lastLagWarningNanos;
 
     private final String selfId;
     private final int requestedPort;
@@ -189,6 +191,7 @@ public final class OpenMeshNode implements AutoCloseable {
         this.stateCapacity = builder.stateCapacity;
         this.directoryTombstoneTtl = builder.directoryTombstoneTtl;
         this.transport = new TcpTransport(selfId, requestedPort);
+        this.transport.bindAddress(builder.bindHost);
         builder.peers.forEach((id, address) -> {
             peerIds.add(id);
             transport.addPeer(id, address.host(), address.port());
@@ -271,6 +274,8 @@ public final class OpenMeshNode implements AutoCloseable {
                     directorySyncInterval.toMillis(), directorySyncInterval.toMillis(),
                     TimeUnit.MILLISECONDS);
             started = true;
+            LOG.log(System.Logger.Level.INFO, "[" + selfId + "] started on "
+                    + transport.bindHost() + ":" + transport.port() + " peers=" + peerIds);
         } catch (RuntimeException failure) {
             // A partially started node must not keep the port bound or accept API calls.
             transport.close();
@@ -311,6 +316,11 @@ public final class OpenMeshNode implements AutoCloseable {
      */
     public ActorId createActor(String actorId, String type, boolean durable) {
         return createActor(ActorId.of(actorId), type, durable, stateCapacity);
+    }
+
+    /** Convenience for callers that want the durable default. */
+    public ActorId createActor(String actorId, String type) {
+        return createActor(ActorId.of(actorId), type, true, stateCapacity);
     }
 
     /** Creates an actor with a per-actor state capacity, rounded up to a size class. */
@@ -1135,6 +1145,7 @@ public final class OpenMeshNode implements AutoCloseable {
         }
         closed = true;
         if (graceful && started) {
+            LOG.log(System.Logger.Level.INFO, "[" + selfId + "] closing gracefully");
             sendBroadcast(new WireMessage.Leave(selfId, incarnation));
             transport.awaitOutbound(300);
         }
@@ -1608,6 +1619,34 @@ public final class OpenMeshNode implements AutoCloseable {
                 sendDirectoryTo(peer);
             }
         }
+        checkReplicationLag(now);
+    }
+
+    private void checkReplicationLag(long now) {
+        int lagging = 0;
+        int unsynced = 0;
+        ActorId first = null;
+        for (ActorCell cell : cells.values()) {
+            if (cell.replicaNode() != null && cell.lastAckedVersion() < cell.version()) {
+                lagging++;
+                if (first == null) {
+                    first = cell.id();
+                }
+            }
+            if (cell.hasUnsyncedMailbox()) {
+                unsynced++;
+            }
+        }
+        if ((lagging == 0 && unsynced == 0)
+                || now - lastLagWarningNanos < LAG_WARNING_INTERVAL_NANOS) {
+            return;
+        }
+        lastLagWarningNanos = now;
+        LOG.log(System.Logger.Level.WARNING,
+                "[" + selfId + "] replication lag: actors=" + lagging
+                        + " unsyncedMailboxes=" + unsynced
+                        + (first == null ? "" : " first=" + first)
+                        + "; state after the last ack is at risk on failover");
     }
 
     private void onMessage(Transport.Envelope envelope) {
@@ -3448,6 +3487,7 @@ public final class OpenMeshNode implements AutoCloseable {
         private Duration callTimeout = Duration.ofSeconds(5);
         private Duration directorySyncInterval = Duration.ofSeconds(10);
         private Duration directoryTombstoneTtl = Duration.ofMinutes(10);
+        private String bindHost = "127.0.0.1";
 
         private Builder(String nodeId, int port) {
             if (!TcpTransport.validNodeId(nodeId)) {
@@ -3636,6 +3676,15 @@ public final class OpenMeshNode implements AutoCloseable {
         /** How long a deletion tombstone is retained (default 10 minutes). */
         public Builder directoryTombstoneTtl(Duration ttl) {
             this.directoryTombstoneTtl = requirePositive(ttl, "directoryTombstoneTtl");
+            return this;
+        }
+
+        /** Listener address before start (default loopback; pass {@code 0.0.0.0} to widen). */
+        public Builder bindAddress(String host) {
+            if (host == null || host.isBlank()) {
+                throw new IllegalArgumentException("bindAddress must not be blank");
+            }
+            this.bindHost = host;
             return this;
         }
 

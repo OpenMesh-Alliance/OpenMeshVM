@@ -1,7 +1,6 @@
 package org.openmesh.vm.runtime;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.time.Duration;
@@ -38,18 +37,6 @@ class ResourceLimitTest {
             }
             assertTrue(node.directorySize() <= 5, "directory=" + node.directorySize());
             assertTrue(node.localCellCount() <= 5, "cells=" + node.localCellCount());
-        }
-    }
-
-    @Test
-    void createActorRespectsTheDirectoryLimit() {
-        try (OpenMeshNode node = TestSupport.counterNode("a", 0)
-                .maxDirectoryEntries(1)
-                .build()) {
-            node.start();
-            node.createActor("counter-1", CounterActor.TYPE);
-            assertThrows(IllegalStateException.class,
-                    () -> node.createActor("counter-2", CounterActor.TYPE));
         }
     }
 

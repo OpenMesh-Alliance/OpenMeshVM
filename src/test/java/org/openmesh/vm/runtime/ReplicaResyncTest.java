@@ -20,7 +20,7 @@ class ReplicaResyncTest {
             a.start();
             int actors = 200;
             for (int i = 0; i < actors; i++) {
-                a.createActor("resync-" + i, CounterActor.TYPE, false);
+                a.createActor("resync-" + i, CounterActor.TYPE, true);
             }
             assertEquals(0, a.replicaCount(), "no replica before the peer exists");
 
