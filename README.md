@@ -23,7 +23,8 @@ A distributed actor runtime for Java. Actors keep their state in **off-heap byte
 Requirements: JDK 21 or 25; the build targets Java 21 (`--release 21`). Maven is wrapped. CI runs the full suite on both supported JDKs.
 
 ```powershell
-cd OpenMesh-Alliance\OpenMeshVM
+git clone https://github.com/OpenMesh-Alliance/OpenMeshVM.git
+cd OpenMeshVM
 .\mvnw.cmd test
 .\mvnw.cmd -DskipTests package
 ```
