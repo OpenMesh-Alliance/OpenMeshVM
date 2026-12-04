@@ -18,7 +18,13 @@ final class TcpListenerTransport implements Transport {
 
     @Override
     public Socket accept(ServerSocket listener) throws IOException {
-        return listener.accept();
+        Socket socket = listener.accept();
+        try {
+            socket.setTcpNoDelay(true);
+        } catch (IOException ignored) {
+            // A socket that rejects the option still works, just with Nagle delays.
+        }
+        return socket;
     }
 
     @Override
