@@ -41,9 +41,4 @@ final class TcpListenerTransport implements Transport {
         return new ListenerInfo(new InetSocketAddress(listener.getInetAddress(),
                 listener.getLocalPort()));
     }
-
-    @Override
-    public InetSocketAddress peername(Socket socket) {
-        return (InetSocketAddress) socket.getRemoteSocketAddress();
-    }
 }

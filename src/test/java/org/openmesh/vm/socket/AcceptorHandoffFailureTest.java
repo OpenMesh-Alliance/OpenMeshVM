@@ -74,11 +74,6 @@ class AcceptorHandoffFailureTest {
             public ListenerInfo sockname(ServerSocket listener) {
                 return new ListenerInfo(new InetSocketAddress("127.0.0.1", listener.getLocalPort()));
             }
-
-            @Override
-            public InetSocketAddress peername(Socket socket) {
-                return (InetSocketAddress) socket.getRemoteSocketAddress();
-            }
         };
 
         Thread acceptor = new Thread(

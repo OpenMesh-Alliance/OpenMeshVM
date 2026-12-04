@@ -46,10 +46,21 @@ public final class SocketServer implements AutoCloseable {
 
     /** Binds the listener and starts accepting; throws when the port cannot be bound. */
     public static SocketServer start(SocketServerConfig config, ConnectionHandler handler) {
+        return start(config, handler, new TcpListenerTransport());
+    }
+
+    /**
+     * Starts with an explicit transport, so an embedder can bring TLS or another socket family
+     * without editing the library. The transport binds the configured host/port.
+     */
+    public static SocketServer start(SocketServerConfig config, ConnectionHandler handler,
+                                     Transport transport) {
         if (handler == null) {
             throw new IllegalArgumentException("handler must not be null");
         }
-        Transport transport = new TcpListenerTransport();
+        if (transport == null) {
+            throw new IllegalArgumentException("transport must not be null");
+        }
         ServerSocket listener;
         try {
             listener = transport.listen(config);

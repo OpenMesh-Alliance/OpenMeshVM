@@ -39,11 +39,6 @@ class AcceptBackoffTest {
             public ListenerInfo sockname(ServerSocket ignored) {
                 return new ListenerInfo(new InetSocketAddress("127.0.0.1", ignored.getLocalPort()));
             }
-
-            @Override
-            public InetSocketAddress peername(Socket socket) {
-                return null;
-            }
         };
         Acceptor acceptor = new Acceptor(server, alwaysFailing, listener, 0);
         Thread thread = new Thread(acceptor, "test-accept-backoff");

@@ -63,11 +63,6 @@ class AdmissionHandoffFailureTest {
             public ListenerInfo sockname(ServerSocket listener) {
                 return new ListenerInfo(new InetSocketAddress("127.0.0.1", listener.getLocalPort()));
             }
-
-            @Override
-            public InetSocketAddress peername(Socket socket) {
-                return null;
-            }
         };
         Acceptor acceptor = new Acceptor(server, transport, incoming, 1_000);
         Thread acceptorThread = new Thread(acceptor, "admission-failure-acceptor");

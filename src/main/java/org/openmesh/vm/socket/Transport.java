@@ -25,6 +25,4 @@ public interface Transport {
     void close(ServerSocket listener);
 
     ListenerInfo sockname(ServerSocket listener);
-
-    InetSocketAddress peername(Socket socket);
 }
