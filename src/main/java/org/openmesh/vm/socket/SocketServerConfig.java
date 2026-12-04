@@ -7,7 +7,8 @@ import java.time.Duration;
  *
  * <p>Defaults are the values the design pins: one acceptor, 1,024 connections server-wide, five
  * retries of one second, a 30 s read timeout, a 5 s handshake timeout (only transports that
- * implement a handshake use it), a 100 ms accept backoff, and platform connection threads.</p>
+ * implement a handshake use it), a 100 ms accept backoff, platform connection threads, and a
+ * loopback host. Binding every interface is an explicit {@code host("0.0.0.0")}.</p>
  */
 public final class SocketServerConfig {
 
@@ -89,7 +90,7 @@ public final class SocketServerConfig {
     public static final class Builder {
 
         private int port;
-        private String host = "0.0.0.0";
+        private String host = "127.0.0.1";
         private int acceptors = 1;
         private int maxConnections = 1_024;
         private Duration maxConnectionsRetryWait = Duration.ofSeconds(1);

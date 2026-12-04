@@ -185,6 +185,9 @@ public final class TcpTransport implements Transport {
         try {
             socketServer = SocketServer.start(SocketServerConfig.builder()
                     .port(requestedPort)
+                    // The VM is a cluster member: it accepts peers on every interface. The
+                    // library default stays loopback for stand-alone embedders.
+                    .host("0.0.0.0")
                     .maxConnections(maxInboundConnections)
                     .maxConnectionsRetryCount(0)
                     .readTimeout(java.time.Duration.ofMillis(HANDSHAKE_TIMEOUT_MS))

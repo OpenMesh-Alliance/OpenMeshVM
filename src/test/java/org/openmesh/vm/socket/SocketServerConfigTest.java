@@ -35,4 +35,10 @@ class SocketServerConfigTest {
         assertThrows(IllegalArgumentException.class,
                 () -> SocketServerConfig.builder().readTimeout(java.time.Duration.ofMillis(-1)).build());
     }
+
+    @Test
+    void defaultsToLoopback() {
+        assertEquals("127.0.0.1", SocketServerConfig.builder().build().host(),
+                "a stand-alone server must not expose every interface by default");
+    }
 }
