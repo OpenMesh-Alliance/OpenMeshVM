@@ -113,10 +113,6 @@ public final class SocketServer implements AutoCloseable {
         return transport.sockname(listener);
     }
 
-    public SocketServerConfig config() {
-        return config;
-    }
-
     // --- accept side -------------------------------------------------------
 
     void acceptFailed(IOException cause) {

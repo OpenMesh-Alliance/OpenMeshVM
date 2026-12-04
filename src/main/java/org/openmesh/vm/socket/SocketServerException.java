@@ -6,8 +6,4 @@ public class SocketServerException extends RuntimeException {
     public SocketServerException(String message, Throwable cause) {
         super(message, cause);
     }
-
-    public SocketServerException(String message) {
-        super(message);
-    }
 }

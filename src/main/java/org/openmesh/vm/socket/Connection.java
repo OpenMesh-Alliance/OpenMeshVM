@@ -78,17 +78,13 @@ public final class Connection {
 
     /**
      * Records a reason without closing, so the library can close after the reason is decided.
-     *
-     * @return true when this call set the reason
      */
-    boolean markReason(CloseReason closeReason, Throwable error) {
+    void markReason(CloseReason closeReason, Throwable error) {
         if (reason.compareAndSet(null, closeReason)) {
             if (error != null) {
                 cause.set(error);
             }
-            return true;
         }
-        return false;
     }
 
     CloseReason reason() {

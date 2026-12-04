@@ -85,12 +85,6 @@ final class ConnectionRegistry {
         }
     }
 
-    boolean isEmpty() {
-        synchronized (lock) {
-            return live.isEmpty();
-        }
-    }
-
     /** Closes every live connection with the given reason; returns how many were open. */
     int closeAll(CloseReason reason) {
         List<Connection> snapshot;
