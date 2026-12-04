@@ -24,7 +24,7 @@ class TimerIsolationTest {
                      .build()) {
             a.start();
             b.start();
-            TestSupport.await(TestSupport.WAIT, () -> a.isAlive("b"), "peer b to contact");
+            TestSupport.awaitContact(a, "b");
             ActorId actor = a.createActor("slow-1", "slow", true);
             a.flush(actor); // replica exists on b before the slow message
 

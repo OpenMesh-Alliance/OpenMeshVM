@@ -148,3 +148,45 @@ events) is specified in `docs/specs/SPEC-openmesh-vm.md` §12 and planned in
   (socket/transport, runtime) emit events and do no inline logging; the package is the consumer.
   Recorded now so the socket layer is designed with emission points, not with a logging dependency.
 
+## Post-v0: Cluster-wide actor failover (2026-12-01)
+
+Design: [`docs/superpowers/specs/2026-11-30-distributed-actor-failover-design.md`](../docs/superpowers/specs/2026-11-30-distributed-actor-failover-design.md)
+
+### Task list
+
+- [x] Task 1: Replicate every actor, not only `durable` ones; keep the old flag as a compatibility no-op.
+  - Acceptance: an actor created with the old `volatile` value gets a replica and survives owner death.
+  - Verify: `DistributedFailoverTest`.
+  - Files: `runtime/OpenMeshNode.java`.
+- [x] Task 2: Do not treat configured-but-uncontacted peers as alive or as replicas; assign missing replicas on first contact.
+  - Acceptance: `isAlive` and health report false/0 before the first heartbeat; `flush` throws while unreplicated.
+  - Verify: `StartupLivenessTest`.
+  - Files: `runtime/OpenMeshNode.java`, test.
+- [x] Task 3: Promote all replicas from a dead node, spread over the survivors, and install replacement replicas.
+  - Acceptance: 40 actors from A are served by B and C, both own a share, no duplicates, and every actor gets a new replica.
+  - Verify: `DistributedFailoverTest`.
+  - Files: `runtime/OpenMeshNode.java`, test.
+- [x] Task 4: Make promotion epoch dominate a stale directory entry and keep a failover grace window for orphaned placements.
+  - Acceptance: promotion uses `max(directory, replica) + 1`; tells in the gap become pending; orphaned entries expire after `failureTimeout`.
+  - Verify: `NoSurvivingCopyTest`, full suite.
+  - Files: `runtime/OpenMeshNode.java`, test.
+- [x] Task 5: Second failure after re-replication.
+  - Acceptance: after A dies and replacement replicas are flushed, killing B leaves C owning every actor.
+  - Verify: `DistributedFailoverTest.secondNodeDeathSurvivesAfterReReplication`.
+- [x] Task 6: CLI `WAIT <peer>` and process-test readiness.
+  - Acceptance: `ProcessFailoverIT` waits for first contact before `CREATE`/`FLUSH`.
+  - Verify: `ProcessFailoverIT`.
+- [x] Task 7: Three-JVM process test (`ProcessClusterFailoverIT`).
+  - Acceptance: kill A with `destroyForcibly()`, query from B and C, assert state and spread.
+  - Verify: `ProcessClusterFailoverIT` (20 actors: 10 owned by B, 10 by C).
+- [x] Task 8: Spec, intent, README, plan/todo sync.
+  - Acceptance: documents describe every-actor replication, `k = 1`, no outbox, and the survival condition.
+  - Verify: review.
+
+### Verification log
+
+- 2026-12-01: `.\mvnw.cmd test` → 98 tests, 0 failures, 0 errors (feature branch worktree).
+- 2026-12-01: `DistributedFailoverTest` (2 tests) and `NoSurvivingCopyTest` green.
+- 2026-12-01: `ProcessClusterFailoverIT` green: killed A forcibly, B and C each owned 10 of 20 actors, `unreplicated=0`, `replicas=10` per survivor.
+- 2026-12-01: production-readiness loop fixed BUG-045..050, SEC-016/017, DEBT-022..029, PERF-014; full suite 129 tests, five consecutive green runs after the flake fixes.
+

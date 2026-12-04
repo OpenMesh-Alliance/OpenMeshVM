@@ -35,6 +35,8 @@ class MailboxBoundTest {
 
             int mailboxSize = node.health().mailboxDepth();
             assertTrue(mailboxSize <= 50, "mailbox size was " + mailboxSize);
+            assertTrue(node.health().droppedMailbox() > 0,
+                    "rejected mailbox messages must be counted");
 
             release.countDown();
             TestSupport.await(TestSupport.WAIT,

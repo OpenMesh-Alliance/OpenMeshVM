@@ -1,6 +1,6 @@
 # Design: Cluster-wide actor failover with state
 
-Status: draft for review (2026-11-30)
+Status: implemented on `feature/distributed-failover` (2026-12-01); 129 tests green
 Related: [`docs/intent/openmesh-vm.md`](../../intent/openmesh-vm.md), [`docs/specs/SPEC-openmesh-vm.md`](../../specs/SPEC-openmesh-vm.md)
 
 ## 1. Intent
@@ -19,8 +19,11 @@ contract must be explicit and testable, not accidental.
 ### Decision log from the design conversation
 
 - **Scope:** all actors, not an opt-in "durable" subset.
-- **State:** the last replicated snapshot (state + mailbox). Writes after that snapshot may be
-  lost. `flush` remains the explicit barrier.
+- **State:** continuous replication is state-only and asynchronous. `flush` is the explicit
+  barrier: it ships state **and** the pending mailbox and completes when the replica has stored
+  and acknowledged that snapshot. Writes and messages after the last flush may be lost.
+- **Flush without a replica:** throws `IllegalStateException`; it must never claim durability
+  when no copy exists.
 - **Copies:** one replica per actor (`k = 1`). An actor survives exactly one node failure.
 - **No central store:** state is replicated between nodes; there is no shared disk, database, or
   object store.
@@ -54,13 +57,17 @@ contract must be explicit and testable, not accidental.
   protocol exists and can be used by a future placement policy, but v1 promotes the holder.
 - Off-heap storage for replica snapshots. Replicas remain `byte[]` on the heap, as today.
 - Hot code reload or actor migration between incompatible versions.
+- A replicated outbox. An actor's outgoing tells that have not been delivered when its node dies
+  are lost, even if its state survives. This is documented next to the loss window.
 
 ## 4. Constraints
 
 - Java 21, Maven, no runtime dependencies. The wire format stays hand-encoded.
 - Actor state remains off-heap and opaque; replica snapshots are exact copies of the used region.
-- Static membership: every node is started with the full peer list. `dead` is permanent for the
-  lifetime of a node process; a node that was declared dead is not re-admitted.
+- Static membership: every node is started with the full peer list. A peer declared dead is
+  re-admitted on first contact, on an equal incarnation (resume/partition), or on a newer
+  incarnation (restart). A peer that sent `LEAVE` needs a strictly newer incarnation; see
+  `LeaveRejoinTest` and `RejoinNeverContactedTest`.
 - Failure detection is local heartbeat timeout (default 1500 ms, 200 ms interval). Detection
   times can differ per node; the directory converges by `(epoch, nodeId)`.
 - Every node must register every actor behavior type before `start()`. An actor can only be
@@ -121,15 +128,21 @@ chosen survivor can take over an arbitrary actor without a copy; that would requ
 
 ### 6.1 Replication
 
-- Every actor is replicated. The `durable` / `volatile` distinction is removed from the public
-  API and CLI. Internally the durability bit is always true; wire fields that carry it remain
-  for compatibility and always say true.
+- Every actor is replicated. The `durable` / `volatile` distinction is gone in behaviour:
+  `createActor(id, type, durable)` is retained for source compatibility, but both values create a
+  replicated actor. The new `createActor(id, type)` overload is the primary API. Internally the
+  durability bit is always true; wire fields that carry it remain and always say true.
 - At creation, a replica node is chosen by rendezvous over the currently alive peers (excluding
-  self). If no peer is alive, the actor has no replica and is not protected until one appears.
-- The replica receives `(version, state, mailbox, owner, epoch, type)` asynchronously. It stores
-  the snapshot only if its version is not older than the one it holds.
-- `flush(actorId)` forces a sync and completes when the replica has acknowledged the current
-  version. It is the only "this state is now on two nodes" barrier.
+  self). "Alive" means a heartbeat has been received; configured-but-uncontacted peers are not
+  selected. If no peer is alive, the actor has no replica and is not protected until one appears;
+  the first contact assigns missing replicas.
+- Continuous replication is asynchronous and does not resend a pending mailbox. A tick is
+  skipped while the mailbox is non-empty; once it drains, the owner sends
+  `(version, state, empty mailbox, owner, epoch, type)` and the replica stores it if the version
+  is not older.
+- `flush(actorId)` forces a **full** snapshot: state plus the pending mailbox, correlated by a
+  snapshot id. It completes only when the replica has stored that snapshot and acknowledged the
+  id. It is the only "this state is now on two nodes" barrier.
 - Replication is coalesced: dirty actors are synced once per tick, not per message.
 
 ### 6.2 Failure and takeover
@@ -137,17 +150,20 @@ chosen survivor can take over an arbitrary actor without a copy; that would requ
 When a node is declared dead:
 
 1. Every replica held for an actor owned by the dead node is promoted on its holder:
-   restore state and mailbox, set `owner = self`, `epoch = replica.epoch + 1`, broadcast
-   `PLACEMENT`.
+   restore state and mailbox, set `owner = self`,
+   `epoch = max(directory epoch, replica epoch) + 1`, broadcast `PLACEMENT`.
 2. The promoted cell immediately chooses a new replica among the surviving peers and syncs.
 3. Every local actor whose replica was the dead node chooses a new replica and syncs
    (`handleReplicaDeath`).
-4. Directory entries that still point at the dead node and have no local replica are removed.
+4. Directory entries that still point at the dead node and have no local replica are kept for a
+   failover grace period (`failureTimeout`) so new tells become pending instead of being dropped
+   as "unknown actor". If no new owner appears, they are removed after the grace.
 5. Placement broadcasts converge the directory on all survivors. Senders retry unresolved tells
    and route to the new owner.
 
 Promotion is idempotent per actor: the replica is removed after promotion, and a placement with
-the higher epoch wins if two nodes ever race.
+the higher epoch wins if two nodes ever race. A promoted cell that loses the directory race is a
+known split-brain edge; fencing is out of scope (see §7).
 
 ### 6.3 Survival condition
 
@@ -177,12 +193,15 @@ Consequences:
 
 ### 6.5 Delivery during takeover
 
-- The replica snapshot includes the pending mailbox. Promoted actors process it in order.
-- Senders keep retrying unacknowledged `TELL`s and re-resolve the owner each time; messages that
-  arrived during the failure window are delivered to the new owner (at-least-once; duplicates
-  allowed).
-- `flush` on an actor whose replica died but has no replacement fails with a clear error instead
-  of hanging.
+- A `flush` snapshot includes the pending mailbox. Promoted actors process it in order.
+- Senders keep retrying unacknowledged `TELL`s and re-resolve the owner each time. The grace
+  period keeps the placement visible so tells that arrive in the gap become pending; messages
+  that arrive during the failure window are delivered to the new owner (at-least-once;
+  duplicates allowed).
+- `flush` on an actor whose replica died but has no replacement fails immediately with
+  `IllegalStateException` instead of hanging or claiming success.
+- Outgoing tells that have not been delivered when the sender's node dies are not replicated and
+  are lost; there is no outbox in v1.
 
 ## 7. Risks and accepted limitations
 
@@ -196,16 +215,22 @@ Consequences:
 | Replicator tick is single-threaded | Bursts of dirty actors can delay replication | Existing coalescing; measure with a many-actor test. If needed, bound the number of syncs per tick (round-robin) without changing the contract. |
 | Replica snapshots are on the heap | Memory pressure and a deviation from the off-heap pillar | Existing behaviour; out of scope. Note as follow-up. |
 | `TRANSFER` during a future rebalance | Two copies / split ownership if it fails mid-way | Existing move has the same caveat; v1 does not use it for failover. |
+| No replicated outbox | An outgoing tell can be lost when its sender dies, even though the sender's state survives | Accepted v1 limitation; documented next to the loss window. A replicated outbox is a separate feature. |
+| Flush without a replica | Callers might expect a durability barrier where none exists | `flush` throws; health reports the actor as unreplicated. |
+| Orphan grace period | A genuinely gone actor stays visible for `failureTimeout` | Bounded by the same timeout; tells that arrive in the gap are retried, then dropped when the entry expires. |
 
 ## 8. API and CLI changes
 
-- Public API: `createActor(String actorId, String type)` becomes the primary method. The
-  `createActor(String, String, boolean)` overload is either removed or deprecated and treats both
-  values as "replicated"; the design recommends removing it before v1 to avoid a misleading
-  flag.
-- `flush`, `tell`, `queryState`, `move`, `placement` keep their signatures and semantics.
-- CLI: `CREATE <actorId>` (no `durable|volatile` suffix). Keep accepting the old suffix for one
-  release with a warning, or reject it with a clear error; tests use the new form.
+- Public API: `createActor(String actorId, String type)` is the primary method. The
+  `createActor(String, String, boolean)` overload is retained for source compatibility; both
+  values now create a replicated actor and its Javadoc says so. The old flag should be removed in
+  a later cleanup.
+- `flush`, `tell`, `queryState`, `move`, `placement` keep their signatures; `flush` throws when
+  no replica exists.
+- CLI: `CREATE <actorId> [durable|volatile]` — the mode is optional and both values mean
+  replicated; the reply is `OK <actorId> replicated` and no longer implies an unprotected mode.
+  `WAIT <peer>` waits for the first heartbeat and is used by the process test before creating
+  actors.
 - `STATE` and `WHERE` output unchanged; `WHERE` is the observable way to see the distribution.
 - No new wire message types. `PLACEMENT`, `STATE_SYNC`, `STATE_ACK`, `TELL` retry, and the
   existing promotion path are sufficient. The durability field in `PLACEMENT` / `STATE_SYNC` is
@@ -218,23 +243,22 @@ deadline; state assertions flush before a kill so the expected value is determin
 
 ### 9.1 New tests
 
-- `AllActorsReplicatedTest`: on a 3-node cluster, create actors (formerly "volatile") on A;
-  assert each has a replica on B or C, `flush` succeeds, kill A, assert every actor exists on
-  B/C with the flushed state.
-- `DistributedFailoverTest`: create `N` actors on A; kill A; assert exactly one owner per actor,
-  both B and C own a share, states match, and no actor is duplicated.
-- `ReReplicationTest`: after A dies, assert surviving actors have a new replica; kill B; assert
-  the actors that were re-replicated and flushed survive on C.
+- `DistributedFailoverTest`: 3 nodes, 40 actors created with the old `volatile` value on A;
+  flush; kill A; assert exactly one owner per actor, both B and C own a share, states match, and
+  every actor gets a replacement replica. A second test kills B after re-replication and asserts
+  C owns all 40.
 - `NoSurvivingCopyTest`: an actor whose owner and replica holder are both gone is removed from
-  the directory and is not resurrected.
-- `SingleNodeTest`: one node, actor, node stops; nothing resurrects it.
-- `ProcessFailoverIT` extension (or a new `ProcessClusterFailoverIT`): three JVMs, create actors
-  on A, flush, `destroyForcibly()` A, query from B and C, assert state and spread.
+  the directory after the grace period and is not resurrected.
+- `StartupLivenessTest`: an unreachable configured peer is not alive and is not selected as a
+  replica; the actor is reported unreplicated and `flush` throws.
+- `ProcessClusterFailoverIT`: three JVMs, create actors on A, flush, `destroyForcibly()` A,
+  query from B and C, assert state and spread.
 
 ### 9.2 Existing tests to update
 
-- `FailoverTest`: the old `noReplica` case is no longer reachable through the public API; replace
-  it with `NoSurvivingCopyTest` semantics (owner + replica gone).
+- `FailoverTest`: the single-node/no-live-peer case still exists and is intentional; `flush`
+  throws and the actor is gone when its node dies. `NoSurvivingCopyTest` covers the two-holder
+  loss separately.
 - `ReplicationTest`: drop assertions that a volatile actor is not replicated.
 - `MigrationTest`, `ClusterRoutingTest`, `LocalActorTest`: update `createActor` calls and CLI
   syntax.
@@ -245,9 +269,9 @@ deadline; state assertions flush before a kill so the expected value is determin
 
 | ID | Criterion | Test |
 |---|---|---|
-| A9 | Every actor has one replica on another live node | `AllActorsReplicatedTest` |
+| A9 | Every actor has one replica on another live node | `DistributedFailoverTest` |
 | A10 | Killing a node promotes all its actors on survivors, with the last flushed state | `DistributedFailoverTest` |
-| A11 | Surviving actors get a new replica; a second single-node failure preserves them | `ReReplicationTest` |
+| A11 | Surviving actors get a new replica; a second single-node failure preserves them | `DistributedFailoverTest.secondNodeDeathSurvivesAfterReReplication` |
 | A12 | An actor with no surviving copy is gone and not resurrected | `NoSurvivingCopyTest` |
 | A13 | Three real JVMs survive the forced kill of one node | `ProcessClusterFailoverIT` |
 | A6 (revised) | Owner and replica both gone means the actor is gone | `NoSurvivingCopyTest` |
@@ -272,8 +296,6 @@ The builder may decide without another design round:
   or keep it fixed true).
 - Whether `maxReplicas` is derived from `maxDirectoryEntries` or raised with a documented
   default.
-- The precise test hook for the "no surviving copy" case (kill both holders before
-  re-replication, or a package-private helper).
 - Whether the old 3-argument `createActor` is removed or deprecated for one release.
 - Batching or round-robin inside the replicator tick, as long as the contract and latency are
   documented and tested.
@@ -286,10 +308,13 @@ The builder must not change without a new design round:
 - The public wire format (a new message type or an incompatible field change).
 - The no-quorum limitation and its documentation.
 
-## 12. Working-tree note
+## 12. Implementation note
 
-The `OpenMeshVM` working tree currently contains uncommitted hardening changes (BUG-009/010,
-SEC-003, DEBT-002..007, QOL-001, `ReplicaDeathTest`, and edits to `OpenMeshNode` / README / spec).
-Implementation must start from that state without reverting it, or after the owner commits it.
-This design is additive and does not assume those changes are absent; it assumes the current
-replica-repair path (`handleReplicaDeath`) is present.
+Implemented on `feature/distributed-failover` in a separate worktree, based on `ec5052c`. The
+working tree also contains the earlier hardening fixes (flush snapshot correlation, state-only
+replication, replica repair). The production-readiness audit followed with six lenses and fixed
+BUG-045..050, SEC-016/017, DEBT-022..029, and PERF-014 (move-freeze death, pre-auth memory,
+stdin/SIGTERM, bind address, orphan race, create limits, drop counters, mailbox-ack race,
+lag warning, wire version, rejoin coverage, class split, lifecycle logging, durable cleanup,
+cap docs, paced resync). Full suite: **129 tests, 0 failures, 0 errors** (2026-12-01),
+including the three-JVM `ProcessClusterFailoverIT` (10 actors owned by B, 10 by C after A died).

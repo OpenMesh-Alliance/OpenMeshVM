@@ -102,6 +102,11 @@ final class Directory {
         return false;
     }
 
+    /** Removes the entry only if it still equals {@code expected}; safe against a concurrent update. */
+    boolean remove(ActorId actor, Placement expected) {
+        return placements.remove(actor, expected);
+    }
+
     int size() {
         return placements.size();
     }

@@ -92,6 +92,20 @@ class TcpTransportTest {
     }
 
     @Test
+    void bindsLoopbackByDefaultAndAcceptsAConfiguredAddress() throws Exception {
+        try (TcpTransport transport = new TcpTransport("a", 0)) {
+            assertEquals("127.0.0.1", transport.bindHost());
+            transport.start();
+            try (Socket socket = new Socket("127.0.0.1", transport.port())) {
+                assertTrue(socket.isConnected());
+            }
+        }
+        try (TcpTransport transport = new TcpTransport("a", 0).bindAddress("0.0.0.0")) {
+            assertEquals("0.0.0.0", transport.bindHost());
+        }
+    }
+
+    @Test
     void capsInboundConnections() throws Exception {
         try (TcpTransport transport = new TcpTransport("a", 0).maxInboundConnections(1)) {
             transport.start();
@@ -133,6 +147,44 @@ class TcpTransportTest {
                 out.flush();
                 int length = in.readInt();
                 assertTrue(length > 0);
+            }
+        }
+    }
+
+    @Test
+    void rejectsOversizePreAuthFrameBeforeAllocatingIt() throws Exception {
+        try (TcpTransport transport = new TcpTransport("a", 0)
+                .addPeer("b", "127.0.0.1", freePort())) {
+            transport.start();
+            try (Socket socket = new Socket("127.0.0.1", transport.port())) {
+                socket.setSoTimeout(2_000);
+                DataInputStream in = new DataInputStream(socket.getInputStream());
+                DataOutputStream out = new DataOutputStream(socket.getOutputStream());
+                int serverHello = in.readInt();
+                in.readFully(new byte[serverHello]);
+                out.writeInt(TcpTransport.MAX_PREAUTH_FRAME_BYTES + 1);
+                out.flush();
+                assertEquals(-1, in.read(), "pre-auth frame must be rejected and the socket closed");
+            }
+        }
+    }
+
+    @Test
+    void rejectsAnIncompatibleProtocolVersion() throws Exception {
+        try (TcpTransport transport = new TcpTransport("a", 0)
+                .addPeer("b", "127.0.0.1", freePort())) {
+            transport.start();
+            try (Socket socket = new Socket("127.0.0.1", transport.port())) {
+                socket.setSoTimeout(2_000);
+                DataInputStream in = new DataInputStream(socket.getInputStream());
+                DataOutputStream out = new DataOutputStream(socket.getOutputStream());
+                int serverHello = in.readInt();
+                in.readFully(new byte[serverHello]);
+                byte[] hello = Codec.encode(new WireMessage.Hello("b", 999));
+                out.writeInt(hello.length);
+                out.write(hello);
+                out.flush();
+                assertEquals(-1, in.read(), "incompatible protocol version must be rejected");
             }
         }
     }

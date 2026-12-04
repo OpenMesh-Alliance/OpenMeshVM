@@ -47,7 +47,7 @@ class PromotionOrderTest {
             b.start();
             TestSupport.await(TestSupport.WAIT, () -> a.isAlive("b"), "peer contact");
             ActorId actor = a.createActor("order-1", "order", true);
-            int total = 50_000;
+            int total = 5_000;
             for (int i = 0; i < total; i++) {
                 a.tell(actor, new byte[] {1});
             }

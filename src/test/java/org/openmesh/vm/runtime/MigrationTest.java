@@ -22,7 +22,7 @@ class MigrationTest {
                      .peer("a", "127.0.0.1", portA).build()) {
             a.start();
             b.start();
-            TestSupport.await(TestSupport.WAIT, () -> a.isAlive("b"), "peer b to contact");
+            TestSupport.awaitContact(a, "b");
             ActorId actor = a.createActor("counter-1", CounterActor.TYPE, true);
             a.tell(actor, CounterActor.delta(3));
             a.tell(actor, CounterActor.delta(4));
