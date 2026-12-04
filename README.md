@@ -165,6 +165,33 @@ resources the survivor can still touch. Close reasons come from what escapes the
 (`EOFException` → `PEER_CLOSED`, `SocketTimeoutException` → `TIMEOUT`), and every event is
 reported through `ServerEvents` instead of a logger.
 
+## Configuration
+
+`OpenMeshNode.builder(nodeId, port)` exposes these options; the defaults are the builder's field
+initializers. Sizes are per actor unless the effect says otherwise.
+
+| Option | Unit | Default | Effect |
+|---|---|---|---|
+| `peer(id, host, port)` | - | - | Statically known member this node connects to; repeatable, ids must be unique |
+| `actorType(type, factory)` | - | - | Behavior factory used by `createActor` and replica promotion |
+| `stateCapacity` | bytes | 1024 | Off-heap state reserved per actor |
+| `maxMailboxSize` | messages | 10,000 | Mailbox cap per actor; further tells are rejected |
+| `maxMailboxBytes` | bytes | 8 MiB | Byte cap of one actor's mailbox |
+| `maxInboundQueue` | frames | 4,096 | Per-peer inbound frame queue |
+| `maxInboundQueueBytes` | bytes | 64 MiB | Per-peer inbound byte budget |
+| `maxPendingTells` | tells | 10,000 | Tells waiting for a route or acknowledgement |
+| `maxPendingTellBytes` | bytes | 64 MiB | Bytes across pending tells |
+| `maxFlushWaiters` | waiters | 10,000 | Concurrent `flush` callers |
+| `maxMoves` | moves | 10,000 | In-flight migrations |
+| `maxReplicas` | replicas | 10,000 | Replicas this node holds for other nodes |
+| `maxDirectoryEntries` | entries | 100,000 | Placement-directory entries |
+| `heartbeatInterval` | duration | 200 ms | Heartbeat send interval |
+| `failureTimeout` | duration | 1500 ms | Silence after which a peer is marked dead |
+| `replicationInterval` | duration | 50 ms | Dirty durable actors are replicated at this tick |
+| `retryInterval` | duration | 200 ms | Retry cadence for pending tells and repairs |
+| `callTimeout` | duration | 5 s | Default timeout for `flush`, `move`, and request/reply calls |
+| `directorySyncInterval` | duration | 10 s | Full directory sync cadence |
+
 ## How it works
 
 ```

@@ -11,6 +11,10 @@ public final class ActorContext {
     private final ActorState state;
     private final BiConsumer<ActorId, byte[]> sender;
 
+    /**
+     * @apiNote Runtime-internal. Actors receive a context from the runtime and must not construct
+     *     one; the constructor is public only because the runtime lives in another package.
+     */
     public ActorContext(ActorId self, String nodeId, ActorState state,
                         BiConsumer<ActorId, byte[]> sender) {
         this.self = Objects.requireNonNull(self, "self");
