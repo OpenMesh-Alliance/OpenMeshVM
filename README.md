@@ -139,14 +139,20 @@ timeouts, drain, and events are the library's, the protocol is yours. It has no 
 does not log.
 
 ```java
-try (SocketServer server = SocketServer.start(
-        SocketServerConfig.builder().host("127.0.0.1").port(9100).readTimeout(Duration.ofSeconds(30)).build(),
-        connection -> {
-            // Runs on this connection's thread; return to close it.
-            connection.out().write(connection.in().read());
-            connection.out().flush();
-        })) {
-    System.out.println("listening on " + server.port());
+public static void main(String[] args) throws Exception {
+    try (SocketServer server = SocketServer.start(
+            SocketServerConfig.builder().host("127.0.0.1").port(9100).build(),
+            connection -> {
+                // Runs on this connection's thread; return to close it.
+                int b;
+                while ((b = connection.in().read()) != -1) {
+                    connection.out().write(b);
+                    connection.out().flush();
+                }
+            })) {
+        System.out.println("listening on " + server.port());
+        Thread.currentThread().join(); // serve until the process is stopped
+    }
 }
 ```
 
