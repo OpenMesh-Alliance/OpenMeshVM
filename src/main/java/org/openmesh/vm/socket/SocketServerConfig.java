@@ -16,6 +16,7 @@ public final class SocketServerConfig {
     private final String host;
     private final int acceptors;
     private final int maxConnections;
+    private final int maxConnectionsPerSource;
     private final Duration maxConnectionsRetryWait;
     private final int maxConnectionsRetryCount;
     private final Duration readTimeout;
@@ -29,6 +30,7 @@ public final class SocketServerConfig {
         this.host = builder.host;
         this.acceptors = builder.acceptors;
         this.maxConnections = builder.maxConnections;
+        this.maxConnectionsPerSource = builder.maxConnectionsPerSource;
         this.maxConnectionsRetryWait = builder.maxConnectionsRetryWait;
         this.maxConnectionsRetryCount = builder.maxConnectionsRetryCount;
         this.readTimeout = builder.readTimeout;
@@ -56,6 +58,11 @@ public final class SocketServerConfig {
 
     public int maxConnections() {
         return maxConnections;
+    }
+
+    /** Upper bound on concurrent connections from one remote address. */
+    public int maxConnectionsPerSource() {
+        return maxConnectionsPerSource;
     }
 
     public Duration maxConnectionsRetryWait() {
@@ -93,6 +100,7 @@ public final class SocketServerConfig {
         private String host = "127.0.0.1";
         private int acceptors = 1;
         private int maxConnections = 1_024;
+        private int maxConnectionsPerSource = 64;
         private Duration maxConnectionsRetryWait = Duration.ofSeconds(1);
         private int maxConnectionsRetryCount = 5;
         private Duration readTimeout = Duration.ofSeconds(30);
@@ -118,6 +126,11 @@ public final class SocketServerConfig {
 
         public Builder maxConnections(int value) {
             this.maxConnections = value;
+            return this;
+        }
+
+        public Builder maxConnectionsPerSource(int value) {
+            this.maxConnectionsPerSource = value;
             return this;
         }
 
@@ -161,6 +174,7 @@ public final class SocketServerConfig {
             require(host != null && !host.isBlank(), "host must not be blank");
             require(acceptors >= 1 && acceptors <= 64, "acceptors must be 1-64");
             require(maxConnections >= 1, "maxConnections must be positive");
+            require(maxConnectionsPerSource >= 1, "maxConnectionsPerSource must be positive");
             require(maxConnectionsRetryCount >= 0, "maxConnectionsRetryCount must not be negative");
             requirePositiveOrZero(maxConnectionsRetryWait, "maxConnectionsRetryWait");
             requirePositiveOrZero(readTimeout, "readTimeout");

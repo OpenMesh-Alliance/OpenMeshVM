@@ -106,11 +106,11 @@ public final class SocketServer implements AutoCloseable {
     }
 
     void handleAccepted(Socket socket) {
-        if (tryReserve()) {
+        if (tryReserve(socket)) {
             try {
                 startConnection(socket);
             } catch (RuntimeException | Error failure) {
-                registry.release();
+                registry.release(socket.getInetAddress());
                 throw failure;
             }
             return;
@@ -156,8 +156,9 @@ public final class SocketServer implements AutoCloseable {
         closeQuietly(socket);
     }
 
-    boolean tryReserve() {
-        return registry.tryReserve(config.maxConnections());
+    boolean tryReserve(Socket socket) {
+        return registry.tryReserve(config.maxConnections(), socket.getInetAddress(),
+                config.maxConnectionsPerSource());
     }
 
     /** Starts the connection thread; the caller already holds a reservation. */
@@ -199,7 +200,7 @@ public final class SocketServer implements AutoCloseable {
             connection = new Connection(socket);
         } catch (IOException e) {
             closeQuietly(socket);
-            registry.release();
+            registry.release(socket.getInetAddress());
             connectionThreads.remove(Thread.currentThread());
             return;
         }
@@ -207,7 +208,7 @@ public final class SocketServer implements AutoCloseable {
             // stop() began between reserve and registration: refuse instead of running a handler
             connection.closeAs(CloseReason.DRAIN_TIMEOUT, null);
             config.events().closed(connection.remote(), CloseReason.DRAIN_TIMEOUT, null);
-            registry.release();
+            registry.release(socket.getInetAddress());
             connectionThreads.remove(Thread.currentThread());
             return;
         }
@@ -235,7 +236,7 @@ public final class SocketServer implements AutoCloseable {
             // an application callback must not break the accounting below
         }
         registry.remove(connection);
-        registry.release();
+        registry.release(socket.getInetAddress());
         connectionThreads.remove(Thread.currentThread());
     }
 

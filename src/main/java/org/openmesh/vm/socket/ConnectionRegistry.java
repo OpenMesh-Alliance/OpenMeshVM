@@ -1,6 +1,7 @@
 package org.openmesh.vm.socket;
 
 import java.util.LinkedHashSet;
+import java.util.Map;
 import java.util.Set;
 
 /**
@@ -13,13 +14,21 @@ final class ConnectionRegistry {
 
     private final Object lock = new Object();
     private final Set<Connection> live = new LinkedHashSet<>();
+    private final Map<java.net.InetAddress, Integer> perSource = new java.util.HashMap<>();
     private int active;
     private boolean accepting = true;
 
-    boolean tryReserve(int max) {
+    boolean tryReserve(int max, java.net.InetAddress source, int maxPerSource) {
         synchronized (lock) {
             if (!accepting || active >= max) {
                 return false;
+            }
+            if (source != null) {
+                int fromSource = perSource.getOrDefault(source, 0);
+                if (fromSource >= maxPerSource) {
+                    return false;
+                }
+                perSource.put(source, fromSource + 1);
             }
             active++;
             return true;
@@ -40,9 +49,12 @@ final class ConnectionRegistry {
         }
     }
 
-    void release() {
+    void release(java.net.InetAddress source) {
         synchronized (lock) {
             active--;
+            if (source != null) {
+                perSource.computeIfPresent(source, (ignored, count) -> count <= 1 ? null : count - 1);
+            }
             lock.notifyAll();
         }
     }

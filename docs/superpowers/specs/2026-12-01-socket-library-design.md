@@ -275,8 +275,10 @@ thousand_island's per-acceptor wording, which assumes one reuse-port listener pe
 the server is at the cap, the accepted socket moves to an
 **admission thread** which waits `maxConnectionsRetryWait` (default 1 s) up to
 `maxConnectionsRetryCount` (default 5) times for a slot to free, then closes the socket and emits
-`rejectedOverLimit`. The acceptor has already returned to `accept()` before that wait begins, so a
-throttled socket costs one short-lived thread, not the whole listener.
+`rejectedOverLimit`. A second, lower cap (`maxConnectionsPerSource`, default 64) limits how many of
+those slots one remote address can hold, so a single host cannot deny service to every configured
+peer by opening idle sockets. The acceptor has already returned to `accept()` before that wait
+begins, so a throttled socket costs one short-lived thread, not the whole listener.
 
 This is deliberately not "reject immediately": a short-lived burst should not surface as an error
 to the peer, and a sustained overload should. Both outcomes are observable, so the caller can
