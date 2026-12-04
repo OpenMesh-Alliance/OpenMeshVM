@@ -31,7 +31,9 @@ import org.openmesh.vm.api.ActorUnavailableException;
 import org.openmesh.vm.api.AskResult;
 import org.openmesh.vm.api.AskTimeoutException;
 import org.openmesh.vm.api.Durability;
+import org.openmesh.vm.api.Endpoint;
 import org.openmesh.vm.api.Message;
+import org.openmesh.vm.api.TellOutcome;
 import org.openmesh.vm.api.UnreplicatedException;
 import org.openmesh.vm.api.Utf8;
 import org.openmesh.vm.memory.OffHeapAllocator;
@@ -106,6 +108,11 @@ public final class OpenMeshNode implements AutoCloseable {
     private final Map<AskKey, PendingRemoteAsk> remoteAsks = new ConcurrentHashMap<>();
     private final Map<AskKey, CachedAskReply> askReplies = new LinkedHashMap<>();
     private long askReplyBytes;
+    private final Map<Long, Endpoint> endpoints = new ConcurrentHashMap<>();
+    private final AtomicLong endpointIds = new AtomicLong();
+    private final AtomicLong endpointDropped = new AtomicLong();
+    private final AtomicLong mailboxRejected = new AtomicLong();
+    private final AtomicLong askTimeouts = new AtomicLong();
     private final Map<TellKey, PendingTell> pendingTells = new ConcurrentHashMap<>();
     private final Map<ActorId, MoveContext> moves = new ConcurrentHashMap<>();
     private final Map<ActorId, PendingPush> pendingPushes = new ConcurrentHashMap<>();
@@ -340,7 +347,7 @@ public final class OpenMeshNode implements AutoCloseable {
      * Sends a message to an actor. Delivery is asynchronous; the call returns after routing or
      * deferral. Cross-node delivery is retried until acknowledged or the call timeout expires.
      */
-    public void tell(ActorId actor, byte[] payload) {
+    public TellOutcome tell(ActorId actor, byte[] payload) {
         ensureStarted();
         Objects.requireNonNull(actor, "actor");
         Objects.requireNonNull(payload, "payload");
@@ -351,7 +358,7 @@ public final class OpenMeshNode implements AutoCloseable {
                     + org.openmesh.vm.transport.Codec.MAX_BYTES + " bytes)");
         }
         Message message = new Message(messageIds.incrementAndGet(), selfId, payload);
-        routeTell(actor, message);
+        return routeTell(actor, message);
     }
 
     /** Reads the current state using the default call timeout. */
@@ -379,6 +386,41 @@ public final class OpenMeshNode implements AutoCloseable {
         }
         return StateSnapshot.trusted(actor, queryReply.ownerNode(), queryReply.version(),
                 queryReply.state(), queryReply.mailboxSize());
+    }
+
+    /** Registers a node-local push sink. */
+    public LocalEndpoint openEndpoint(Endpoint sink) {
+        ensureStarted();
+        Objects.requireNonNull(sink, "sink");
+        long id = endpointIds.incrementAndGet();
+        endpoints.put(id, sink);
+        return new LocalEndpoint(this, id);
+    }
+
+    /** Delivers bytes to a node-local endpoint; false when it is unknown or refused. */
+    public boolean sendEndpoint(long endpointId, byte[] payload) {
+        Objects.requireNonNull(payload, "payload");
+        Endpoint endpoint = endpoints.get(endpointId);
+        if (endpoint == null) {
+            endpointDropped.incrementAndGet();
+            return false;
+        }
+        try {
+            boolean accepted = endpoint.deliver(payload);
+            if (!accepted) {
+                endpointDropped.incrementAndGet();
+            }
+            return accepted;
+        } catch (RuntimeException e) {
+            endpointDropped.incrementAndGet();
+            LOG.log(System.Logger.Level.WARNING,
+                    "[" + selfId + "] endpoint " + endpointId + " failed: " + e);
+            return false;
+        }
+    }
+
+    void closeEndpoint(long endpointId) {
+        endpoints.remove(endpointId);
     }
 
     /** Sends one ask and waits for exactly one reply. */
@@ -493,6 +535,7 @@ public final class OpenMeshNode implements AutoCloseable {
                     Throwable cause = failure instanceof java.util.concurrent.CompletionException
                             && failure.getCause() != null ? failure.getCause() : failure;
                     if (cause instanceof TimeoutException) {
+                        askTimeouts.incrementAndGet();
                         result.completeExceptionally(new AskTimeoutException(
                                 "ask " + actor + " timed out after " + timeout.toMillis() + " ms"));
                     } else {
@@ -515,6 +558,7 @@ public final class OpenMeshNode implements AutoCloseable {
             }
             if (now >= pending.deadlineNanos) {
                 if (pendingAsks.remove(entry.getKey(), pending)) {
+                    askTimeouts.incrementAndGet();
                     pending.future.completeExceptionally(new AskTimeoutException(
                             "ask " + pending.actor + " timed out"));
                 }
@@ -867,7 +911,8 @@ public final class OpenMeshNode implements AutoCloseable {
                 lagging, mailboxDepth, transport.outboundQueueDepth(), transport.droppedFrames(),
                 inboundDroppedFrames.get(), transport.inboundRejections(),
                 transport.acceptFailures(), transport.outboundQueuedBytes(), pendingRepairs,
-                oldestRepairMillis, allocatedBlocks(), slabCount());
+                oldestRepairMillis, allocatedBlocks(), slabCount(), mailboxRejected.get(),
+                endpointDropped.get(), askTimeouts.get(), 0);
     }
 
     /** Announces `LEAVE`, stops all tasks, closes the transport, and releases state. */
@@ -1103,23 +1148,24 @@ public final class OpenMeshNode implements AutoCloseable {
         }
     }
 
-    private void routeTell(ActorId actor, Message message) {
+    private TellOutcome routeTell(ActorId actor, Message message) {
         Placement placement = directory.get(actor).orElse(null);
-        if (placement == null) {
+        if (placement == null || placement.deleted()) {
             LOG.log(System.Logger.Level.WARNING,
                     "[" + selfId + "] dropping message " + message.id() + " from "
                             + message.sender() + " to unknown actor " + actor);
-            return;
+            return TellOutcome.UNKNOWN_ACTOR;
         }
         if (placement.nodeId().equals(selfId)) {
             ActorCell cell = cells.get(actor);
             if (cell != null && cell.offer(message)) {
-                return;
+                return TellOutcome.QUEUED;
             }
             if (cell != null && cell.isFull(message.retainedBytes())) {
+                mailboxRejected.incrementAndGet();
                 LOG.log(System.Logger.Level.DEBUG,
                         "[" + selfId + "] dropping local tell to " + actor + ": mailbox is full");
-                return;
+                return TellOutcome.MAILBOX_FULL;
             }
             // The cell may be closing for a move, or the placement may be stale. Keep the
             // message pending so the retry loop can deliver it once the new owner is known.
@@ -1130,11 +1176,12 @@ public final class OpenMeshNode implements AutoCloseable {
         long totalBytes = pendingTellBytes.addAndGet(payloadBytes);
         if (pendingTells.size() >= maxPendingTells || totalBytes > maxPendingTellBytes) {
             pendingTellBytes.addAndGet(-payloadBytes);
+            mailboxRejected.incrementAndGet();
             LOG.log(System.Logger.Level.WARNING,
                     "[" + selfId + "] dropping tell from " + message.sender() + " to " + actor
                             + ": pending-tell limit " + maxPendingTells + " / "
                             + maxPendingTellBytes + " bytes reached");
-            return;
+            return TellOutcome.MAILBOX_FULL;
         }
         long now = System.nanoTime();
         PendingTell pending = new PendingTell(actor, message,
@@ -1144,6 +1191,7 @@ public final class OpenMeshNode implements AutoCloseable {
         if (!placement.nodeId().equals(selfId)) {
             send(placement.nodeId(), new WireMessage.Tell(actor, message.id(), message.payload()));
         }
+        return TellOutcome.QUEUED;
     }
 
     private static long inboundRetainedBytes(WireMessage message) {
@@ -2749,7 +2797,8 @@ public final class OpenMeshNode implements AutoCloseable {
         }
         // The allocator zeroes every block on allocation/reuse; do not zero it a second time.
         ActorState state = new ActorState(block);
-        ActorContext context = new ActorContext(id, ownerNode, state, this::tell);
+        ActorContext context = new ActorContext(id, ownerNode, state, this::tell,
+                this::sendEndpoint);
         return new ActorCell(id, type, ownerNode, epoch, durable, behavior, state, context,
                 maxMailboxSize, maxMailboxBytes, this::schedule, this::deliverReply,
                 () -> free(block));

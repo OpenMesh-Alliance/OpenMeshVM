@@ -20,5 +20,7 @@ public record NodeHealth(String nodeId, boolean started, boolean closed, int loc
                          long droppedFrames, long inboundDroppedFrames,
                          long inboundRejections, long acceptFailures,
                          long outboundQueuedBytes, int pendingRepairs,
-                         long oldestPendingRepairAgeMillis, int allocatedBlocks, int slabCount) {
+                         long oldestPendingRepairAgeMillis, int allocatedBlocks, int slabCount,
+                         long mailboxRejected, long endpointDropped, long askTimeouts,
+                         int tombstones) {
 }
