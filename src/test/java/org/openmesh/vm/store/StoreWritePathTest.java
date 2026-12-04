@@ -307,7 +307,15 @@ class StoreWritePathTest {
             awaitStoreMembership(3, a, b, c);
 
             for (int i = 0; i < 200; i++) {
-                a.store().put("k" + i, bytes("v" + i));
+                int key = i;
+                TestSupport.await(TestSupport.WAIT, () -> {
+                    try {
+                        a.store().put("k" + key, bytes("v" + key));
+                        return true;
+                    } catch (StoreUnavailableException notReadyYet) {
+                        return false;
+                    }
+                }, "shard for k" + key + " to become ready");
             }
 
             TestSupport.await(TestSupport.WAIT,
