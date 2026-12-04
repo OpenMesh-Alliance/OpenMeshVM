@@ -157,6 +157,31 @@ node.deleteActor(session, Duration.ofSeconds(1));
 The CLI has the same surface: `CREATE <id> durable|volatile [capacity]`, `ASK <id>`, and
 `DELETE <id>` print `ASK <value>` and `DELETE ok|absent`.
 
+## Cluster store (v0.1)
+
+The optional store is a separate, sharded CRDT keyspace owned by the node. It is opt-in:
+
+```java
+OpenMeshNode node = OpenMeshNode.builder("a", 7001)
+        .peer("b", "127.0.0.1", 7002)
+        .store(StoreOptions.builder()
+                .replicaFactor(2)
+                .shardCount(1024)
+                .memoryBytes(64L << 20)
+                .build())
+        .build();
+node.start();
+
+ClusterStore store = node.store();
+store.put("config/theme", new byte[] {1});
+byte[] theme = store.get("config/theme");
+store.incr("visits", 1);
+```
+
+Store frames are types 23-35 on the same transport. The store has no watch/subscribe or
+change feed in v0.1; poll or use an actor for notifications. Actor state and store state
+are independent: a store write is not covered by an actor `flush`.
+
 Install the logging format once from the embedding entry point (`org.openmesh.vm.runtime.NodeLogging`). Without it the runtime still logs through `java.util.logging`, but the default formatter localizes level names and timestamps on non-English JVMs.
 
 Behaviors must be stateless. The following is correct:
@@ -272,7 +297,7 @@ The wire format is documented in the spec (§3.1). Frames are hand-encoded; the 
 - `ask` is at-least-once: a timeout means the outcome is unknown, and a retry after failover can apply an event twice. A queued ask is owner-local and is lost on failover. Non-idempotent events need an application id.
 - Deletion tombstones expire after `directoryTombstoneTtl`; a node partitioned longer can resurrect an old placement. Session ids should be random and never reused.
 - Protocol 2 rejects mixed-version clusters; there is no rolling upgrade.
-- The CRDT store module is single-node and not wired into `OpenMeshNode`; there is no watch/subscribe or pub/sub.
+- The cluster store is opt-in (`Builder.store(StoreOptions)`) and separate from actor state; there is no watch/subscribe or pub/sub, and `flush` does not cover store writes.
 - Best-effort deduplication; duplicates are allowed after failover.
 - Actor behavior types must be registered on every node before promotion.
 - The CLI is a demo harness, not a control plane.

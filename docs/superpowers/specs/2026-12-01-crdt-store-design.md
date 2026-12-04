@@ -549,7 +549,7 @@ Output stays ASCII and bounded, like the actor commands.
 
 ### 8.3 Wire protocol
 
-Additive frame types (numbered after the existing 18):
+Additive frame types (type bytes 23-35, after the actor plane and the session-host frames):
 
 | Type | Fields | Direction |
 |---|---|---|

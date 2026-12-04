@@ -29,7 +29,7 @@ The first user is the author. The product target is a platform third parties bui
 - Rebalancing beyond an explicit `move` command.
 - Automatic replica re-placement when nodes join.
 - Cluster-wide create-if-absent: a partitioned owner can still create a second cell.
-- A clustered or watchable CRDT store; the store module stays single-node and unwired in v0.1.
+- A watchable or pub/sub CRDT store; the clustered store is opt-in and has no change feed.
 - Durable timers; the host application schedules and re-arms them.
 
 ## 2. Semantics
@@ -148,12 +148,26 @@ Message types:
 | 20 | `ASK_REPLY` | requestId, ok, ownerNode, epoch, payload, error | owner → requester |
 | 21 | `DELETE` | actorId, requestId | any → owner |
 | 22 | `DELETE_REPLY` | requestId, ok, error | owner → requester |
+| 23 | `STORE_HELLO` | nodeId, storeEpoch, replicaFactor, shardCount, codecIds | connect |
+| 24 | `STORE_OP` | opId, key, opcode, delta | coordinator → replica |
+| 25 | `STORE_OP_ACK` | key, opId, ok, error | replica → coordinator |
+| 26 | `STORE_READ` | key, requestId, mode | requester → replica |
+| 27 | `STORE_READ_REPLY` | requestId, found, type, typeHlc, state, versions, deadline | replica → requester |
+| 28 | `STORE_READ_BATCH` | requestId, mode, keys, maxBytes | requester → replica |
+| 29 | `STORE_READ_BATCH_REPLY` | requestId, entries, truncated | replica → requester |
+| 30 | `STORE_SHARD_DIGEST` | syncId, rootHash, shardHashes | replica → replica |
+| 31 | `STORE_KEY_DIGEST` | syncId, shard, cursor, entries | replica → replica |
+| 32 | `STORE_STATE` | syncId, key, type, typeHlc, state, versions, deadline | replica → replica |
+| 33 | `STORE_STATE_ACK` | syncId, key, versions | replica → replica |
+| 34 | `STORE_RANGE_SYNC` | syncId, reason, shardFrom, shardCount, phase, entries | donor → returning node |
+| 35 | `STORE_RANGE_SYNC_ACK` | syncId, shardFrom, shardCount, phase | returning node → donor |
 
 A mailbox is encoded as `int count`, then per message: `long messageId`, `string sender`, `bytes payload`. Ask messages are owner-local and are never encoded into a mailbox snapshot (§12.1). Sender ids are limited to 128 characters and their UTF-8 bytes count toward the mailbox byte budget alongside the payload, both for a live mailbox and for a stored replica. Continuous replication is skipped while the mailbox is non-empty, so it cannot erase a flushed mailbox; once the mailbox drains, the owner sends the new state with an empty mailbox. A `STATE_SYNC` with `mailboxIncluded = false` keeps the replica's existing mailbox, and the replica ignores it when the mailbox version does not match. Every state sync carries a unique `snapshotId`, echoed by `STATE_ACK`; a flush completes only when the ack names the snapshot that included its mailbox.
 
 Unknown message types decode to an internal `Unknown` marker, are logged at `DEBUG`, and the frame is skipped; the connection stays open (forward compatibility). Encoding an unknown type is rejected.
 
-There are 22 message types in v0.1, as listed above.
+There are 35 message types in v0.1, as listed above. Types 23-35 belong to the optional
+cluster store plane (`Builder.store(StoreOptions)`).
 
 `HELLO` carries protocol version 2. The handshake fails and the session is closed when the
 versions differ; v0.1 has no rolling upgrade. Unknown message types are still skipped for
@@ -377,7 +391,8 @@ v0.1 is done when the full suite is green and:
 - Actor capacity is fixed and rounded up to a size class; there is no growth, compaction, or state-layout migration.
 - Deletion tombstones expire (default 10 minutes). A node partitioned longer can resurrect an old placement; session ids are random and never reused, so this is a leak, not a duplicate session.
 - Protocol version 2 rejects mixed-version clusters; there is no rolling upgrade.
-- The CRDT store is single-node and not wired into the node in v0.1.
+- The cluster store is opt-in (`Builder.store(StoreOptions)`); it has no watch/subscribe or
+  change feed, and it is separate from actor state.
 
 ## 12. Session-host API (v0.1)
 
@@ -507,9 +522,11 @@ on; it adds capability and does not relax §2.
   (4) calls `node.close()`. The node's `LEAVE` lets peers promote the flushed sessions; the
   host must not call `close()` first, because the VM does not know about client sockets.
 
-### 12.8 Store (deferred)
+### 12.8 Cluster store
 
-The node does not expose a store in v0.1. The CRDT store module is single-node today
-(`KeyspaceBackend`, empty version vector, no transport hook); wiring it into the node and
-adding watch/subscribe is a separate track. LiveView state lives in the session actor;
-shared state and presence are deferred until that track exists.
+The store is opt-in per node: `Builder.store(StoreOptions)`. The node then exposes
+`store()`, and `ActorContext.store()` gives behaviors the same handle. The store is a
+sharded, replicated CRDT keyspace (map/list/counter/register/set) with its own frames
+(23-35); it is separate from actor state and survives independently. There is no
+watch/subscribe or pub/sub feed in v0.1. LiveView session state stays in the actor; shared
+state can use the store when the host enables it.
