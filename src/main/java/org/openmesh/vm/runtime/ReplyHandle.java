@@ -11,6 +11,9 @@ final class ReplyHandle implements Reply {
     private final long messageId;
     private final String sender;
     private final AtomicBoolean answered = new AtomicBoolean();
+    private final AtomicBoolean flushed = new AtomicBoolean();
+    private volatile byte[] payload;
+    private volatile String error;
 
     ReplyHandle(ReplySink sink, long messageId, String sender) {
         this.sink = Objects.requireNonNull(sink, "sink");
@@ -32,7 +35,15 @@ final class ReplyHandle implements Reply {
         if (!answered.compareAndSet(false, true)) {
             throw new IllegalStateException("ask " + messageId + " was already answered");
         }
-        sink.deliver(messageId, sender, payload, error);
+        this.payload = payload;
+        this.error = error;
+    }
+
+    /** Delivers the buffered answer after the actor's state lock has been released. */
+    void flush() {
+        if (answered.get() && flushed.compareAndSet(false, true)) {
+            sink.deliver(messageId, sender, payload, error);
+        }
     }
 
     private static String bounded(String code) {

@@ -37,6 +37,27 @@ class AskMailboxTest {
         cell.dispose();
     }
 
+    @Test
+    void aTellAndAnAskWithTheSameIdAreDistinct() {
+        OffHeapAllocator allocator = new OffHeapAllocator();
+        OffHeapBlock block = allocator.allocate();
+        ActorState state = new ActorState(block);
+        ActorId actor = ActorId.of("ask-dedup");
+        ActorContext context = new ActorContext(actor, "a", state, (target, payload) -> {
+        });
+        ActorCell cell = new ActorCell(actor, "echo", "a", 1, false,
+                new TestActors.RequestEcho(), state, context, 10, 1024,
+                ignored -> {
+                }, () -> allocator.free(block));
+
+        cell.offer(new Message(7, "a", longBytes(1)));
+        cell.offer(Message.ask(7, "a", longBytes(2)));
+
+        assertEquals(2, cell.mailboxDepth(),
+                "the dedup window must not confuse a tell with an ask");
+        cell.dispose();
+    }
+
     private static byte[] longBytes(long value) {
         return ByteBuffer.allocate(Long.BYTES).putLong(value).array();
     }

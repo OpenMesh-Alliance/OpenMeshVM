@@ -120,8 +120,9 @@ events) is specified in `docs/specs/SPEC-openmesh-vm.md` §12 and planned in
   2, `ReadTimeoutTest`+`HandlerFailureTest` 2, `ConnectionLimitTest` 1, `DrainTest` 3 +
   `QuiescentStopTest` 1, `SuspendResumeTest` 1, `ExternalCloseTest` 1, `PackageBoundaryTest` 1.
 - 2026-12-04: session-host track (`feature/session-host-api`) implemented per
-  `docs/superpowers/plans/2026-12-04-session-host-api.md`. `.\mvnw.cmd -B test` → 420 tests,
-  0 failures, 0 errors, BUILD SUCCESS (JDK 25). `SessionFailoverIT` spawned two JVMs, created a
+  `docs/superpowers/plans/2026-12-04-session-host-api.md`. After the review fix pass,
+  `.\mvnw.cmd -B test` → 426 tests, 0 failures, 0 errors, BUILD SUCCESS (JDK 25).
+  `SessionFailoverIT` spawned two JVMs, created a
   durable 16 KiB session, `ASK`ed it, flushed, killed the owner with `destroyForcibly()`, re-asked
   on the peer (`ASK 5`), told it to 8, deleted it (`DELETE ok`), and a later `ASK` returned `ERR`.
   The baseline `ControlQosTest` flake did not recur in the final run.

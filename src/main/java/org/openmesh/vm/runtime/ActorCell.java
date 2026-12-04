@@ -38,7 +38,7 @@ final class ActorCell {
     private static final System.Logger LOG = System.getLogger(ActorCell.class.getName());
     private static final int DEDUP_WINDOW = 256;
 
-    private record MessageKey(String sender, long messageId) {
+    private record MessageKey(boolean ask, String sender, long messageId) {
     }
 
     record Snapshot(long version, long mailboxVersion, byte[] state, List<Message> mailbox) {
@@ -327,7 +327,8 @@ final class ActorCell {
             if (closed) {
                 return false;
             }
-            MessageKey dedupKey = new MessageKey(message.sender(), message.id());
+            MessageKey dedupKey = new MessageKey(message.expectsReply(), message.sender(),
+                    message.id());
             if (recentMessageIds.contains(dedupKey)) {
                 return true;
             }
@@ -415,6 +416,15 @@ final class ActorCell {
                     synchronized (mailboxLock) {
                         processing = false;
                         mailboxLock.notifyAll();
+                    }
+                }
+                if (reply != null) {
+                    try {
+                        // Outside stateLock: a host continuation may query the same actor.
+                        reply.flush();
+                    } catch (RuntimeException e) {
+                        LOG.log(System.Logger.Level.ERROR,
+                                "[" + ownerNode + "] cannot deliver the reply for " + id + ": " + e);
                     }
                 }
             } finally {

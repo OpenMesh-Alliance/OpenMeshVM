@@ -19,8 +19,9 @@ public record Placement(ActorId actor, String nodeId, long epoch, boolean durabl
         if (epoch <= 0) {
             throw new IllegalArgumentException("epoch must be positive");
         }
-        if (stateCapacity < 64) {
-            throw new IllegalArgumentException("stateCapacity must be at least 64");
+        if (!org.openmesh.vm.memory.SizeClasses.isClass(stateCapacity)) {
+            throw new IllegalArgumentException(
+                    "stateCapacity must be one of the size classes, got " + stateCapacity);
         }
     }
 

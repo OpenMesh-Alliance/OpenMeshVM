@@ -37,6 +37,12 @@ class DeleteRemoteTest {
             assertEquals(0, a.localCellCount());
             assertTrue(b.placement(actor).orElseThrow().deleted());
 
+            a.crash();
+            TestSupport.await(Duration.ofSeconds(5), () -> !b.isAlive("a"),
+                    "a marked dead on b");
+            assertTrue(b.placement(actor).orElseThrow().deleted(),
+                    "a tombstone must outlive the node that wrote it");
+
             ActorId recreated = b.createActor("session-remote", "echo", false, 4096);
             assertEquals(3, b.placement(recreated).orElseThrow().epoch());
             assertArrayEquals(longBytes(0), b.ask(recreated, longBytes(0), Duration.ofSeconds(2)));

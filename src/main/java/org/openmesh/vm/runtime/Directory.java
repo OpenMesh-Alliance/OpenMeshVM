@@ -62,8 +62,11 @@ final class Directory {
                 continue;
             }
             Placement placement = placements.get(entry.getKey());
-            if (placement != null && placement.deleted()
-                    && placements.remove(entry.getKey(), placement)) {
+            if (placement == null || !placement.deleted()) {
+                tombstoneAt.remove(entry.getKey(), entry.getValue());
+                continue;
+            }
+            if (placements.remove(entry.getKey(), placement)) {
                 tombstoneAt.remove(entry.getKey(), entry.getValue());
                 version.incrementAndGet();
             }
@@ -90,7 +93,11 @@ final class Directory {
     boolean removeIf(ActorId actor, String nodeId, long epoch) {
         Placement current = placements.get(actor);
         if (current != null && current.nodeId().equals(nodeId) && current.epoch() == epoch) {
-            return placements.remove(actor, current);
+            boolean removed = placements.remove(actor, current);
+            if (removed) {
+                tombstoneAt.remove(actor);
+            }
+            return removed;
         }
         return false;
     }

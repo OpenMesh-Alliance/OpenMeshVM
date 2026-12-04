@@ -660,6 +660,10 @@ public final class OpenMeshNode implements AutoCloseable {
             return;
         }
         Placement placement = directory.get(ask.actor()).orElse(null);
+        if (placement != null && !placement.deleted() && !placement.nodeId().equals(selfId)) {
+            // Stale route during a move/promotion: drop it and let the requester re-resolve.
+            return;
+        }
         ActorCell cell = cells.get(ask.actor());
         if (placement == null || placement.deleted() || cell == null) {
             CachedAskReply gone = new CachedAskReply(false, "", 0L, new byte[0], "gone",
@@ -681,12 +685,26 @@ public final class OpenMeshNode implements AutoCloseable {
     }
 
     private void onAskReply(String from, WireMessage.AskReply reply) {
-        PendingAsk waiter = pendingAsks.remove(reply.requestId());
-        if (waiter == null) {
+        PendingAsk waiter = pendingAsks.get(reply.requestId());
+        if (waiter == null || !from.equals(waiter.ownerNode)) {
+            // A late reply from an old owner must not complete a retried ask.
+            return;
+        }
+        if (!pendingAsks.remove(reply.requestId(), waiter)) {
             return;
         }
         if (!reply.ok()) {
             if ("gone".equals(reply.error())) {
+                Placement current = directory.get(waiter.actor).orElse(null);
+                if (current != null && !current.deleted()
+                        && !current.nodeId().equals(waiter.ownerNode)) {
+                    // The actor moved; re-arm the retry against the new owner.
+                    waiter.ownerNode = current.nodeId();
+                    waiter.epoch = current.epoch();
+                    waiter.nextAttemptNanos = 0;
+                    pendingAsks.put(reply.requestId(), waiter);
+                    return;
+                }
                 waiter.future.completeExceptionally(
                         new ActorUnavailableException("actor is gone: " + waiter.actor));
             } else {
@@ -854,32 +872,64 @@ public final class OpenMeshNode implements AutoCloseable {
         ensureStarted();
         Objects.requireNonNull(actor, "actor");
         Objects.requireNonNull(timeout, "timeout");
+        if (timeout.isZero() || timeout.isNegative()) {
+            throw new IllegalArgumentException("timeout must be positive");
+        }
+        long deadline = System.nanoTime() + timeout.toNanos();
         Placement placement = directory.get(actor).orElse(null);
-        if (placement == null || placement.deleted()) {
-            return false;
+        for (int attempt = 0; attempt < 3; attempt++) {
+            if (placement == null || placement.deleted()) {
+                return false;
+            }
+            if (placement.nodeId().equals(selfId)) {
+                return deleteLocal(actor, placement, timeout);
+            }
+            long remaining = deadline - System.nanoTime();
+            if (remaining <= 0) {
+                throw new IllegalStateException("delete timed out for " + actor);
+            }
+            long requestId = requestIds.getAndIncrement();
+            WireMessage reply = exchange(placement.nodeId(), requestId,
+                    new WireMessage.Delete(actor, requestId), Duration.ofNanos(remaining),
+                    "delete " + actor);
+            if (!(reply instanceof WireMessage.DeleteReply deleteReply)) {
+                throw new IllegalStateException("delete failed for " + actor);
+            }
+            if (!deleteReply.error().isEmpty()) {
+                if ("moved".equals(deleteReply.error())) {
+                    Placement current = directory.get(actor).orElse(null);
+                    if (current != null && !current.deleted()
+                            && !current.nodeId().equals(placement.nodeId())) {
+                        placement = current;
+                        continue;
+                    }
+                }
+                throw new IllegalStateException(
+                        "delete failed for " + actor + ": " + deleteReply.error());
+            }
+            if (deleteReply.ok()) {
+                return true;
+            }
+            Placement current = directory.get(actor).orElse(null);
+            if (current == null || current.deleted()
+                    || current.nodeId().equals(placement.nodeId())) {
+                return false;
+            }
+            placement = current;
         }
-        if (placement.nodeId().equals(selfId)) {
-            return deleteLocal(actor, placement, timeout);
-        }
-        long requestId = requestIds.getAndIncrement();
-        WireMessage reply = exchange(placement.nodeId(), requestId,
-                new WireMessage.Delete(actor, requestId), timeout, "delete " + actor);
-        if (!(reply instanceof WireMessage.DeleteReply deleteReply)) {
-            throw new IllegalStateException("delete failed for " + actor);
-        }
-        if (!deleteReply.error().isEmpty()) {
-            throw new IllegalStateException(
-                    "delete failed for " + actor + ": " + deleteReply.error());
-        }
-        return deleteReply.ok();
+        return false;
     }
 
     private boolean deleteLocal(ActorId actor, Placement placement, Duration timeout) {
-        ActorCell cell = cells.remove(actor);
+        ActorCell cell = cells.get(actor);
         if (cell == null) {
             return false;
         }
+        // Freeze first: a timeout must leave the actor owned and deletable, not orphaned.
         cell.freeze(timeout);
+        if (!cells.remove(actor, cell)) {
+            return false;
+        }
         cell.dispose();
         replicas.remove(actor);
         pushSources.remove(actor);
@@ -2052,6 +2102,11 @@ public final class OpenMeshNode implements AutoCloseable {
 
     private void onDeleteRequest(String from, WireMessage.Delete delete) {
         Placement placement = directory.get(delete.actor()).orElse(null);
+        if (placement != null && !placement.deleted() && !placement.nodeId().equals(selfId)) {
+            // Stale route during a move/promotion: the requester re-resolves and retries.
+            send(from, new WireMessage.DeleteReply(delete.requestId(), false, "moved"));
+            return;
+        }
         boolean removed = false;
         if (placement != null && !placement.deleted() && placement.nodeId().equals(selfId)) {
             try {
@@ -2105,6 +2160,28 @@ public final class OpenMeshNode implements AutoCloseable {
             return;
         }
         if (sync.ownerNode().equals(selfId)) {
+            return;
+        }
+        if (!SizeClasses.isClass(sync.stateCapacity())) {
+            LOG.log(System.Logger.Level.WARNING,
+                    "[" + selfId + "] rejecting replica snapshot for " + sync.actor()
+                            + ": capacity " + sync.stateCapacity() + " is not a size class");
+            return;
+        }
+        ReplicaData held = replicas.get(sync.actor());
+        Placement existing = directory.get(sync.actor()).orElse(null);
+        if ((held != null && held.ownerNode().equals(sync.ownerNode())
+                    && held.epoch() == sync.epoch()
+                    && held.stateCapacity() != sync.stateCapacity())
+                || (existing != null && !existing.deleted()
+                    && existing.stateCapacity() != sync.stateCapacity())) {
+            LOG.log(System.Logger.Level.WARNING,
+                    "[" + selfId + "] rejecting replica snapshot for " + sync.actor()
+                            + ": capacity " + sync.stateCapacity() + " does not match "
+                            + (held != null && held.ownerNode().equals(sync.ownerNode())
+                                && held.epoch() == sync.epoch()
+                                ? held.stateCapacity()
+                                : existing == null ? -1 : existing.stateCapacity()));
             return;
         }
         if (sync.state().length > sync.stateCapacity() || sync.version() < 0) {
@@ -2261,6 +2338,12 @@ public final class OpenMeshNode implements AutoCloseable {
                     "[" + selfId + "] cannot install " + transfer.actor() + ": unknown type");
             return;
         }
+        if (!SizeClasses.isClass(transfer.stateCapacity())) {
+            LOG.log(System.Logger.Level.WARNING,
+                    "[" + selfId + "] rejecting transfer of " + transfer.actor() + ": capacity "
+                            + transfer.stateCapacity() + " is not a size class");
+            return;
+        }
         if (transfer.state().length > transfer.stateCapacity()) {
             LOG.log(System.Logger.Level.WARNING,
                     "[" + selfId + "] rejecting transfer of " + transfer.actor() + ": state "
@@ -2279,6 +2362,13 @@ public final class OpenMeshNode implements AutoCloseable {
                             + " from " + from + " epoch " + transfer.epoch()
                             + " (owner " + (knownOwner == null ? "unknown"
                                     : knownOwner.nodeId() + "@" + knownOwner.epoch()) + ")");
+            return;
+        }
+        if (knownOwner.stateCapacity() != transfer.stateCapacity()) {
+            LOG.log(System.Logger.Level.WARNING,
+                    "[" + selfId + "] rejecting transfer of " + transfer.actor() + ": capacity "
+                            + transfer.stateCapacity() + " does not match placement "
+                            + knownOwner.stateCapacity());
             return;
         }
         long currentEpoch = knownOwner.epoch();
@@ -2932,6 +3022,10 @@ public final class OpenMeshNode implements AutoCloseable {
 
     private void removePlacementsWithoutReplica(String deadNode) {
         for (Placement placement : directory.snapshot()) {
+            if (placement.deleted()) {
+                // Tombstones outlive their owner; only gcTombstones removes them.
+                continue;
+            }
             if (placement.nodeId().equals(deadNode) && !replicas.containsKey(placement.actor())) {
                 directory.removeIf(placement.actor(), deadNode, placement.epoch());
             }

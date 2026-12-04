@@ -3,6 +3,7 @@ package org.openmesh.vm.runtime;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.time.Duration;
 import java.util.List;
 import org.junit.jupiter.api.Test;
 import org.openmesh.vm.TestPeer;
@@ -47,6 +48,29 @@ class InboundStateValidationTest {
 
             assertTrue(node.replicaData(ghost).isEmpty());
             assertTrue(node.placement(ghost).isEmpty());
+        }
+    }
+
+    @Test
+    void aCapacityChangeOnAResyncIsRejected() throws Exception {
+        try (OpenMeshNode node = TestSupport.counterNode("a", 0)
+                .peer("evil", "127.0.0.1", TestSupport.freePort()).build()) {
+            node.start();
+            ActorId ghost = ActorId.of("capacity-ghost");
+
+            try (TestPeer peer = TestPeer.connect("evil", node.port())) {
+                peer.send(new WireMessage.StateSync(ghost, "evil", 1, true, CounterActor.TYPE,
+                        4096, 1, true, 1, new byte[8], List.of(), 0L));
+                TestSupport.await(Duration.ofSeconds(5),
+                        () -> node.replicaData(ghost).isPresent(), "first replica snapshot");
+
+                peer.send(new WireMessage.StateSync(ghost, "evil", 1, true, CounterActor.TYPE,
+                        1024, 2, true, 2, new byte[8], List.of(), 0L));
+                Thread.sleep(300);
+            }
+
+            assertEquals(4096, node.replicaData(ghost).orElseThrow().stateCapacity(),
+                    "a later sync must not shrink the replica's class");
         }
     }
 

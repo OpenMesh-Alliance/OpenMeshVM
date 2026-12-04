@@ -26,10 +26,10 @@ class PlacementTombstoneTest {
         assertTrue(directory.get(ACTOR).orElseThrow().deleted(),
                 "a lower epoch must not resurrect the actor");
 
-        directory.apply(new Placement(ACTOR, "b", 3, true, "session", 8192, false));
+        directory.apply(new Placement(ACTOR, "b", 3, true, "session", 16384, false));
         Placement recreated = directory.get(ACTOR).orElseThrow();
         assertFalse(recreated.deleted());
         assertEquals(3, recreated.epoch());
-        assertEquals(8192, recreated.stateCapacity());
+        assertEquals(16384, recreated.stateCapacity());
     }
 }

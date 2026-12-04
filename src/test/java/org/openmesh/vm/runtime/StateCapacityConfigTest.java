@@ -29,6 +29,13 @@ class StateCapacityConfigTest {
     }
 
     @Test
+    void aPlacementCapacityMustBeASizeClass() {
+        assertThrows(IllegalArgumentException.class,
+                () -> new Placement(ActorId.of("bad-capacity"), "a", 1, true, "counter",
+                        5_000, false));
+    }
+
+    @Test
     void aPerActorRequestIsRoundedToTheNextClass() {
         try (OpenMeshNode node = TestSupport.counterNode("a", 0)
                 .actorType("capacity", TestActors.Capacity::new)

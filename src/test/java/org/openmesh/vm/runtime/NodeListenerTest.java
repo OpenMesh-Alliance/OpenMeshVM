@@ -1,5 +1,6 @@
 package org.openmesh.vm.runtime;
 
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.time.Duration;
@@ -37,7 +38,12 @@ class NodeListenerTest {
             node.deleteActor(actor, Duration.ofSeconds(1));
             TestSupport.await(Duration.ofSeconds(5), () -> removed.contains(actor),
                     "removal notification");
+
             handle.close();
+            ActorId afterClose = node.createActor("listener-after-close", CounterActor.TYPE, false);
+            Thread.sleep(100);
+            assertFalse(placements.contains(afterClose),
+                    "a closed listener handle must not receive further callbacks");
         }
     }
 

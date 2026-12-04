@@ -7,6 +7,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.nio.ByteBuffer;
 import java.time.Duration;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Test;
@@ -50,6 +51,7 @@ class AskTest {
 
             assertThrows(AskTimeoutException.class,
                     () -> node.ask(actor, longBytes(1), Duration.ofMillis(50)));
+            assertEquals(1, node.health().askTimeouts(), "a timeout must clean up and be counted");
             assertTrue(entered.await(2, TimeUnit.SECONDS), "request must have reached the actor");
             release.countDown();
         }
@@ -92,6 +94,22 @@ class AskTest {
 
             byte[] reply = node.ask(actor, new byte[0], Duration.ofSeconds(1));
             assertArrayEquals(new byte[] {1}, reply);
+        }
+    }
+
+    @Test
+    void aContinuationMayQueryTheSameActor() throws Exception {
+        try (OpenMeshNode node = TestSupport.counterNode("a", 0)
+                .actorType("echo", TestActors.RequestEcho::new)
+                .build()) {
+            node.start();
+            ActorId actor = node.createActor("continuation", "echo", false, 4096);
+
+            CompletableFuture<Long> epoch = node.askAsync(actor, longBytes(1),
+                            Duration.ofSeconds(1))
+                    .thenApply(value -> node.queryState(actor).epoch());
+
+            assertEquals(1, epoch.get(2, TimeUnit.SECONDS));
         }
     }
 

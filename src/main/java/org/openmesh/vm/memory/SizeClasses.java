@@ -34,4 +34,14 @@ public final class SizeClasses {
     public static int[] classes() {
         return CLASSES.clone();
     }
+
+    /** True when {@code capacity} is exactly one of the supported classes. */
+    public static boolean isClass(int capacity) {
+        for (int candidate : CLASSES) {
+            if (candidate == capacity) {
+                return true;
+            }
+        }
+        return false;
+    }
 }
