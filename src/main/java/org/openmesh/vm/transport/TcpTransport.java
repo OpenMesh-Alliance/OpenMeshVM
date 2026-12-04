@@ -59,6 +59,8 @@ public final class TcpTransport implements Transport {
     private volatile long readTimeoutNanos = TimeUnit.MILLISECONDS.toNanos(READ_TIMEOUT_MS);
     private volatile long writeTimeoutNanos = WRITE_TIMEOUT_NANOS;
     private static final long WRITE_WATCHDOG_INTERVAL_MS = 250;
+    /** At most one accept/rejection warning per window; the rest are counted, not printed. */
+    private static final long LOG_THROTTLE_NANOS = TimeUnit.SECONDS.toNanos(5);
     /** Longest accepted node id; also caps what a rejected handshake can put in a log line. */
     public static final int MAX_NODE_ID_LENGTH = 128;
     private static final int DISPLAY_ID_LENGTH = 64;
@@ -78,6 +80,14 @@ public final class TcpTransport implements Transport {
     private final java.util.concurrent.atomic.AtomicLong lastDropWarnNanos =
             new java.util.concurrent.atomic.AtomicLong();
     private final java.util.concurrent.atomic.AtomicLong lastHeartbeatFailureLogNanos =
+            new java.util.concurrent.atomic.AtomicLong();
+    private final java.util.concurrent.atomic.AtomicLong lastAcceptFailureLogNanos =
+            new java.util.concurrent.atomic.AtomicLong();
+    private final java.util.concurrent.atomic.AtomicLong suppressedAcceptFailures =
+            new java.util.concurrent.atomic.AtomicLong();
+    private final java.util.concurrent.atomic.AtomicLong lastRejectionLogNanos =
+            new java.util.concurrent.atomic.AtomicLong();
+    private final java.util.concurrent.atomic.AtomicLong suppressedRejections =
             new java.util.concurrent.atomic.AtomicLong();
 
     private volatile SocketServer socketServer;
@@ -221,16 +231,16 @@ public final class TcpTransport implements Transport {
             @Override
             public void acceptFailed(IOException cause) {
                 if (running.get()) {
-                    LOG.log(System.Logger.Level.WARNING,
+                    logThrottled(lastAcceptFailureLogNanos, suppressedAcceptFailures,
                             "[" + selfId + "] accept failed: " + cause.getMessage());
                 }
             }
 
             @Override
             public void rejectedOverLimit(InetSocketAddress remote, long waitedMillis) {
-                LOG.log(System.Logger.Level.WARNING,
-                        "[" + selfId + "] rejecting inbound connection: limit "
-                                + maxInboundConnections + " reached");
+                logThrottled(lastRejectionLogNanos, suppressedRejections,
+                        "[" + selfId + "] rejecting inbound connection from " + remote + " after "
+                                + waitedMillis + " ms: limit " + maxInboundConnections + " reached");
             }
 
             @Override
@@ -261,6 +271,23 @@ public final class TcpTransport implements Transport {
                 }
             }
         };
+    }
+
+    /**
+     * Emits at most one line per {@link #LOG_THROTTLE_NANOS} window and folds the rest into a
+     * suppressed count on the next line, so an attacker cannot dictate log volume.
+     */
+    private void logThrottled(java.util.concurrent.atomic.AtomicLong lastNanos,
+                              java.util.concurrent.atomic.AtomicLong suppressed, String message) {
+        long now = System.nanoTime();
+        long previous = lastNanos.get();
+        if (now - previous >= LOG_THROTTLE_NANOS && lastNanos.compareAndSet(previous, now)) {
+            long skipped = suppressed.getAndSet(0);
+            LOG.log(System.Logger.Level.WARNING,
+                    message + (skipped > 0 ? " (" + skipped + " similar suppressed)" : ""));
+        } else {
+            suppressed.incrementAndGet();
+        }
     }
 
     /**
