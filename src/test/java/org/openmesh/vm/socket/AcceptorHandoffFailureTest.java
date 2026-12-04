@@ -92,7 +92,9 @@ class AcceptorHandoffFailureTest {
             TestSupport.await(Duration.ofSeconds(5), () -> acceptFailed.get() == 1,
                     "one acceptFailed event, got " + acceptFailed.get());
             assertTrue(acceptor.isAlive(), "the acceptor thread survived");
-            assertEquals(0, server.activeConnections(), "no reservation leaked");
+            TestSupport.await(Duration.ofSeconds(5), () -> server.activeConnections() == 0,
+                    "no reservation leaked, got " + server.activeConnections());
+            assertEquals(0, server.activeConnections());
         } finally {
             server.stop(Duration.ofMillis(200));
             incoming.close();

@@ -5,7 +5,7 @@ import java.time.Duration;
 /**
  * Immutable configuration for one {@link SocketServer}.
  *
- * <p>Defaults are the values the design pins: one acceptor, 1,024 connections per acceptor, five
+ * <p>Defaults are the values the design pins: one acceptor, 1,024 connections server-wide, five
  * retries of one second, a 30 s read timeout, a 5 s handshake timeout (only transports that
  * implement a handshake use it), a 100 ms accept backoff, and platform connection threads.</p>
  */

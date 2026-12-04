@@ -179,7 +179,7 @@ The types listed in §7.1 are public; everything else is package-private.
 SocketServer server = SocketServer.start(SocketServerConfig.builder()
         .port(7001)
         .acceptors(1)                    // default 1; bounded 1..64
-        .maxConnections(1_024)           // per acceptor, see 7.5
+        .maxConnections(1_024)           // server-wide, see 7.5
         .readTimeoutMillis(30_000)       // 0 = none
         .connectionThreads(ThreadMode.PLATFORM)
         .events(events)
@@ -268,8 +268,11 @@ them regardless.
 
 ### 7.5 Limits and throttling
 
-`maxConnections` is **per acceptor**, as in thousand_island, so the server-wide cap is
-`acceptors × maxConnections`. When a handler slot is full, the accepted socket moves to an
+`maxConnections` is **server-wide**, not per acceptor. Every acceptor shares one listener, so a
+per-acceptor counter would reject a connection while another acceptor still has a free handler
+slot; the enforceable cap is `maxConnections` regardless of `acceptors`. (An earlier draft copied
+thousand_island's per-acceptor wording, which assumes one reuse-port listener per acceptor.) When
+the server is at the cap, the accepted socket moves to an
 **admission thread** which waits `maxConnectionsRetryWait` (default 1 s) up to
 `maxConnectionsRetryCount` (default 5) times for a slot to free, then closes the socket and emits
 `rejectedOverLimit`. The acceptor has already returned to `accept()` before that wait begins, so a
