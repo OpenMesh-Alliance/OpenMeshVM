@@ -14,6 +14,7 @@ import org.openmesh.vm.api.ActorContext;
 import org.openmesh.vm.api.ActorId;
 import org.openmesh.vm.api.ActorState;
 import org.openmesh.vm.api.Message;
+import org.openmesh.vm.api.RequestActor;
 
 /**
  * One live actor: behavior, off-heap state, mailbox, and the flags that keep it single-threaded.
@@ -60,6 +61,7 @@ final class ActorCell {
     private final ActorState state;
     private final ActorContext context;
     private final Consumer<ActorCell> scheduler;
+    private final ReplySink replySink;
     private final Runnable disposeAction;
     private final int maxMailboxSize;
     private final int maxMailboxBytes;
@@ -97,9 +99,19 @@ final class ActorCell {
     private final Object ackLock = new Object();
     private final ReentrantLock snapshotLock = new ReentrantLock();
 
+    /** Test/legacy constructor: asks are rejected because there is no reply sink. */
     ActorCell(ActorId id, String type, String ownerNode, long epoch, boolean durable,
               Actor behavior, ActorState state, ActorContext context, int maxMailboxSize,
               int maxMailboxBytes, Consumer<ActorCell> scheduler, Runnable disposeAction) {
+        this(id, type, ownerNode, epoch, durable, behavior, state, context, maxMailboxSize,
+                maxMailboxBytes, scheduler, (messageId, sender, payload, error) -> {
+                }, disposeAction);
+    }
+
+    ActorCell(ActorId id, String type, String ownerNode, long epoch, boolean durable,
+              Actor behavior, ActorState state, ActorContext context, int maxMailboxSize,
+              int maxMailboxBytes, Consumer<ActorCell> scheduler, ReplySink replySink,
+              Runnable disposeAction) {
         this.id = Objects.requireNonNull(id, "id");
         this.type = Objects.requireNonNull(type, "type");
         this.ownerNode = Objects.requireNonNull(ownerNode, "ownerNode");
@@ -111,6 +123,7 @@ final class ActorCell {
         this.maxMailboxSize = maxMailboxSize;
         this.maxMailboxBytes = maxMailboxBytes;
         this.scheduler = Objects.requireNonNull(scheduler, "scheduler");
+        this.replySink = Objects.requireNonNull(replySink, "replySink");
         this.disposeAction = Objects.requireNonNull(disposeAction, "disposeAction");
     }
 
@@ -370,14 +383,31 @@ final class ActorCell {
                     mailboxDepth = mailbox.size();
                     processing = true;
                 }
+                ReplyHandle reply = message.expectsReply()
+                        ? new ReplyHandle(replySink, message.id(), message.sender()) : null;
                 try {
                     synchronized (stateLock) {
                         try {
-                            behavior.onMessage(context, message);
+                            if (reply != null) {
+                                if (behavior instanceof RequestActor requestActor) {
+                                    requestActor.onRequest(context, message, reply);
+                                } else {
+                                    reply.fail("failed");
+                                }
+                            } else {
+                                behavior.onMessage(context, message);
+                            }
                         } catch (Throwable e) {
                             LOG.log(System.Logger.Level.ERROR,
                                     "[" + ownerNode + "] actor " + id + " failed on message " + message.id()
                                             + " from " + message.sender(), e);
+                            if (reply != null) {
+                                try {
+                                    reply.fail("failed");
+                                } catch (RuntimeException ignored) {
+                                    // the actor already answered before it threw
+                                }
+                            }
                         }
                         version++;
                     }
@@ -433,7 +463,7 @@ final class ActorCell {
         List<Message> snapshotMailbox;
         long snapshotMailboxVersion;
         synchronized (mailboxLock) {
-            snapshotMailbox = new ArrayList<>(mailbox);
+            snapshotMailbox = visibleMailbox();
             snapshotMailboxVersion = mailboxVersion;
             mailbox.clear();
             mailboxBytes = 0;
@@ -528,7 +558,7 @@ final class ActorCell {
                     throw new IllegalStateException("interrupted while closing " + id, e);
                 }
             }
-            List<Message> remaining = new ArrayList<>(mailbox);
+            List<Message> remaining = visibleMailbox();
             mailbox.clear();
             mailboxBytes = 0;
             mailboxDepth = 0;
@@ -537,10 +567,21 @@ final class ActorCell {
         }
     }
 
+    /** Mailbox messages that may leave the node; queued asks are owner-local. */
+    private List<Message> visibleMailbox() {
+        List<Message> visible = new ArrayList<>(mailbox.size());
+        for (Message message : mailbox) {
+            if (!message.expectsReply()) {
+                visible.add(message);
+            }
+        }
+        return visible;
+    }
+
     /** Copies the pending mailbox without closing the cell; used by a move before final handoff. */
     MailboxView mailboxView() {
         synchronized (mailboxLock) {
-            return new MailboxView(mailboxVersion, new ArrayList<>(mailbox));
+            return new MailboxView(mailboxVersion, visibleMailbox());
         }
     }
 
@@ -567,7 +608,7 @@ final class ActorCell {
                 mailboxDepth = mailbox.size();
                 mailboxVersion++;
             }
-            return new MailboxView(mailboxVersion, new ArrayList<>(mailbox));
+            return new MailboxView(mailboxVersion, visibleMailbox());
         }
     }
 
@@ -583,7 +624,7 @@ final class ActorCell {
             List<Message> snapshotMailbox;
             long snapshotMailboxVersion;
             synchronized (mailboxLock) {
-                snapshotMailbox = new ArrayList<>(mailbox);
+                snapshotMailbox = visibleMailbox();
                 snapshotMailboxVersion = mailboxVersion;
             }
             return new Snapshot(snapshotVersion, snapshotMailboxVersion, snapshotState,

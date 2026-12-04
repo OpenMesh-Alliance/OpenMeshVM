@@ -23,8 +23,13 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Supplier;
 import org.openmesh.vm.api.Actor;
 import org.openmesh.vm.api.ActorContext;
+import org.openmesh.vm.api.ActorFailedException;
 import org.openmesh.vm.api.ActorId;
 import org.openmesh.vm.api.ActorState;
+import org.openmesh.vm.api.ActorUnavailableException;
+import org.openmesh.vm.api.AskResult;
+import org.openmesh.vm.api.AskTimeoutException;
+import org.openmesh.vm.api.Durability;
 import org.openmesh.vm.api.Message;
 import org.openmesh.vm.api.Utf8;
 import org.openmesh.vm.memory.OffHeapAllocator;
@@ -95,6 +100,7 @@ public final class OpenMeshNode implements AutoCloseable {
     private final Map<ActorId, ActorCell> cells = new ConcurrentHashMap<>();
     private final Map<ActorId, ReplicaData> replicas = new ConcurrentHashMap<>();
     private final Map<Long, PendingReply> pendingReplies = new ConcurrentHashMap<>();
+    private final Map<Long, PendingAsk> pendingAsks = new ConcurrentHashMap<>();
     private final Map<TellKey, PendingTell> pendingTells = new ConcurrentHashMap<>();
     private final Map<ActorId, MoveContext> moves = new ConcurrentHashMap<>();
     private final Map<ActorId, PendingPush> pendingPushes = new ConcurrentHashMap<>();
@@ -366,6 +372,113 @@ public final class OpenMeshNode implements AutoCloseable {
         }
         return StateSnapshot.trusted(actor, queryReply.ownerNode(), queryReply.version(),
                 queryReply.state(), queryReply.mailboxSize());
+    }
+
+    /** Sends one ask and waits for exactly one reply. */
+    public byte[] ask(ActorId actor, byte[] payload, Duration timeout) {
+        return ask(actor, payload, timeout, Durability.NONE);
+    }
+
+    /** Sends one ask and waits for exactly one reply. */
+    public byte[] ask(ActorId actor, byte[] payload, Duration timeout, Durability durability) {
+        AskResult result = askResult(actor, payload, timeout);
+        if (durability == Durability.REPLICA_ACK) {
+            throw new UnsupportedOperationException("REPLICA_ACK is wired in Task 7");
+        }
+        return result.payload();
+    }
+
+    /** Sends one ask and returns the payload with the answering owner and epoch. */
+    public AskResult askResult(ActorId actor, byte[] payload, Duration timeout) {
+        try {
+            return askResultAsync(actor, payload, timeout).get();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("interrupted while asking " + actor, e);
+        } catch (ExecutionException e) {
+            Throwable cause = e.getCause();
+            if (cause instanceof RuntimeException runtime) {
+                throw runtime;
+            }
+            if (cause instanceof Error error) {
+                throw error;
+            }
+            throw new IllegalStateException("ask " + actor + " failed", cause);
+        }
+    }
+
+    /** Asynchronous variant of {@link #ask}. */
+    public CompletableFuture<byte[]> askAsync(ActorId actor, byte[] payload, Duration timeout) {
+        return askResultAsync(actor, payload, timeout).thenApply(AskResult::payload);
+    }
+
+    /** Asynchronous ask that also reports the answering owner and epoch. */
+    public CompletableFuture<AskResult> askResultAsync(ActorId actor, byte[] payload,
+                                                       Duration timeout) {
+        ensureStarted();
+        Objects.requireNonNull(actor, "actor");
+        Objects.requireNonNull(payload, "payload");
+        Objects.requireNonNull(timeout, "timeout");
+        if (timeout.isZero() || timeout.isNegative()) {
+            throw new IllegalArgumentException("timeout must be positive");
+        }
+        Placement placement = directory.get(actor).orElse(null);
+        if (placement == null || placement.deleted()) {
+            return CompletableFuture.failedFuture(
+                    new ActorUnavailableException("unknown actor: " + actor));
+        }
+        if (!placement.nodeId().equals(selfId)) {
+            return CompletableFuture.failedFuture(new UnsupportedOperationException(
+                    "remote ask is wired in Task 6"));
+        }
+        ActorCell cell = cells.get(actor);
+        if (cell == null) {
+            return CompletableFuture.failedFuture(
+                    new ActorUnavailableException("actor is not local: " + actor));
+        }
+        long requestId = requestIds.getAndIncrement();
+        CompletableFuture<AskResult> future = new CompletableFuture<>();
+        pendingAsks.put(requestId, new PendingAsk(future, selfId, placement.epoch()));
+        if (!cell.offer(Message.ask(requestId, selfId, payload))) {
+            pendingAsks.remove(requestId);
+            return CompletableFuture.failedFuture(
+                    new ActorUnavailableException("mailbox is full for " + actor));
+        }
+        CompletableFuture<AskResult> result = new CompletableFuture<>();
+        future.orTimeout(timeout.toMillis(), TimeUnit.MILLISECONDS)
+                .whenComplete((value, failure) -> {
+                    if (failure == null) {
+                        result.complete(value);
+                        return;
+                    }
+                    pendingAsks.remove(requestId);
+                    Throwable cause = failure instanceof java.util.concurrent.CompletionException
+                            && failure.getCause() != null ? failure.getCause() : failure;
+                    if (cause instanceof TimeoutException) {
+                        result.completeExceptionally(new AskTimeoutException(
+                                "ask " + actor + " timed out after " + timeout.toMillis() + " ms"));
+                    } else {
+                        result.completeExceptionally(cause);
+                    }
+                });
+        return result;
+    }
+
+    private void deliverReply(long messageId, String sender, byte[] payload, String error) {
+        if (!sender.equals(selfId)) {
+            // Remote ASK_REPLY routing is wired in Task 6.
+            return;
+        }
+        PendingAsk waiter = pendingAsks.remove(messageId);
+        if (waiter == null) {
+            return;
+        }
+        if (error != null) {
+            waiter.future.completeExceptionally(
+                    new ActorFailedException(error, "actor failed ask " + messageId));
+        } else {
+            waiter.future.complete(new AskResult(payload, waiter.ownerNode, waiter.epoch));
+        }
     }
 
     /**
@@ -2454,7 +2567,8 @@ public final class OpenMeshNode implements AutoCloseable {
         ActorState state = new ActorState(block);
         ActorContext context = new ActorContext(id, ownerNode, state, this::tell);
         return new ActorCell(id, type, ownerNode, epoch, durable, behavior, state, context,
-                maxMailboxSize, maxMailboxBytes, this::schedule, () -> free(block));
+                maxMailboxSize, maxMailboxBytes, this::schedule, this::deliverReply,
+                () -> free(block));
     }
 
     private OffHeapBlock allocate(int requestedCapacity) {
@@ -2705,6 +2819,9 @@ public final class OpenMeshNode implements AutoCloseable {
     }
 
     private record PendingReply(CompletableFuture<WireMessage> future, String expectedNode) {
+    }
+
+    private record PendingAsk(CompletableFuture<AskResult> future, String ownerNode, long epoch) {
     }
 
     private record PushSource(String nodeId, long epoch) {

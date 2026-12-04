@@ -24,13 +24,14 @@ public final class Message {
     private final String sender;
     private final byte[] payload;
     private final int senderBytes;
+    private final boolean expectsReply;
 
     /**
      * Creates a message, copying the payload. Use this from actor code: the caller keeps its
      * array and the stored copy cannot change.
      */
     public Message(long id, String sender, byte[] payload) {
-        this(id, sender, payload, false);
+        this(id, sender, payload, false, false);
     }
 
     /**
@@ -39,10 +40,16 @@ public final class Message {
      * caller must not retain or mutate the array afterwards.
      */
     public static Message adopt(long id, String sender, byte[] payload) {
-        return new Message(id, sender, payload, true);
+        return new Message(id, sender, payload, true, false);
     }
 
-    private Message(long id, String sender, byte[] payload, boolean owned) {
+    /** Creates a message that must be answered through {@link RequestActor}. */
+    public static Message ask(long id, String sender, byte[] payload) {
+        return new Message(id, sender, payload, false, true);
+    }
+
+    private Message(long id, String sender, byte[] payload, boolean owned,
+                    boolean expectsReply) {
         this.id = id;
         this.sender = Objects.requireNonNull(sender, "sender");
         if (sender.isEmpty() || sender.length() > MAX_SENDER_LENGTH) {
@@ -53,10 +60,16 @@ public final class Message {
         this.payload = owned
                 ? Objects.requireNonNull(payload, "payload")
                 : Objects.requireNonNull(payload, "payload").clone();
+        this.expectsReply = expectsReply;
     }
 
     public long id() {
         return id;
+    }
+
+    /** True for an ask; such a message is never copied into a replicated mailbox. */
+    public boolean expectsReply() {
+        return expectsReply;
     }
 
     public String sender() {
