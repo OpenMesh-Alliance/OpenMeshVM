@@ -8,25 +8,37 @@ public final class StateSnapshot {
 
     private final ActorId actor;
     private final String ownerNode;
+    private final long epoch;
     private final long version;
     private final byte[] state;
     private final int mailboxSize;
 
     public StateSnapshot(ActorId actor, String ownerNode, long version, byte[] state,
                          int mailboxSize) {
-        this(actor, ownerNode, version, state, mailboxSize, false);
+        this(actor, ownerNode, 0L, version, state, mailboxSize, false);
+    }
+
+    public StateSnapshot(ActorId actor, String ownerNode, long epoch, long version, byte[] state,
+                         int mailboxSize) {
+        this(actor, ownerNode, epoch, version, state, mailboxSize, false);
     }
 
     /** Wraps an array already owned by the snapshot without a second copy. */
     static StateSnapshot trusted(ActorId actor, String ownerNode, long version, byte[] state,
                                  int mailboxSize) {
-        return new StateSnapshot(actor, ownerNode, version, state, mailboxSize, true);
+        return new StateSnapshot(actor, ownerNode, 0L, version, state, mailboxSize, true);
     }
 
-    private StateSnapshot(ActorId actor, String ownerNode, long version, byte[] state,
+    static StateSnapshot trusted(ActorId actor, String ownerNode, long epoch, long version,
+                                 byte[] state, int mailboxSize) {
+        return new StateSnapshot(actor, ownerNode, epoch, version, state, mailboxSize, true);
+    }
+
+    private StateSnapshot(ActorId actor, String ownerNode, long epoch, long version, byte[] state,
                           int mailboxSize, boolean owned) {
         this.actor = Objects.requireNonNull(actor, "actor");
         this.ownerNode = Objects.requireNonNull(ownerNode, "ownerNode");
+        this.epoch = epoch;
         this.version = version;
         Objects.requireNonNull(state, "state");
         // The public constructor must not retain a caller-owned array; internal query paths
@@ -41,6 +53,10 @@ public final class StateSnapshot {
 
     public String ownerNode() {
         return ownerNode;
+    }
+
+    public long epoch() {
+        return epoch;
     }
 
     public long version() {

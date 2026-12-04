@@ -9,8 +9,10 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -18,9 +20,11 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
 import org.openmesh.vm.api.Actor;
 import org.openmesh.vm.api.ActorContext;
@@ -114,6 +118,9 @@ public final class OpenMeshNode implements AutoCloseable {
     private final AtomicLong endpointDropped = new AtomicLong();
     private final AtomicLong mailboxRejected = new AtomicLong();
     private final AtomicLong askTimeouts = new AtomicLong();
+    private final List<NodeListener> listeners = new CopyOnWriteArrayList<>();
+    private final ExecutorService listenerExecutor;
+    private final AtomicLong listenerDropped = new AtomicLong();
     private final Map<TellKey, PendingTell> pendingTells = new ConcurrentHashMap<>();
     private final Map<ActorId, MoveContext> moves = new ConcurrentHashMap<>();
     private final Map<ActorId, PendingPush> pendingPushes = new ConcurrentHashMap<>();
@@ -197,6 +204,12 @@ public final class OpenMeshNode implements AutoCloseable {
             thread.setDaemon(true);
             return thread;
         });
+        this.listenerExecutor = new ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS,
+                new ArrayBlockingQueue<>(1024), runnable -> {
+                    Thread thread = new Thread(runnable, "openmesh-" + selfId + "-listener");
+                    thread.setDaemon(true);
+                    return thread;
+                }, (runnable, executor) -> listenerDropped.incrementAndGet());
     }
 
     /** Starts a fluent configuration for a node with a static peer list. */
@@ -334,6 +347,7 @@ public final class OpenMeshNode implements AutoCloseable {
         Placement placement = new Placement(id, selfId, epoch, durable, type, capacity, false);
         directory.apply(placement);
         broadcast(placementMessage(placement));
+        notifyListeners(listener -> listener.onPlacement(id, placement));
         if (durable) {
             String replica = chooseReplica(id);
             cell.replicaNode(replica);
@@ -389,8 +403,56 @@ public final class OpenMeshNode implements AutoCloseable {
         if (!(reply instanceof WireMessage.QueryReply queryReply) || !queryReply.found()) {
             throw new IllegalStateException("actor not found: " + actor);
         }
-        return StateSnapshot.trusted(actor, queryReply.ownerNode(), queryReply.version(),
-                queryReply.state(), queryReply.mailboxSize());
+        return StateSnapshot.trusted(actor, queryReply.ownerNode(), queryReply.epoch(),
+                queryReply.version(), queryReply.state(), queryReply.mailboxSize());
+    }
+
+    /** Registers best-effort ownership and membership callbacks. */
+    public AutoCloseable addListener(NodeListener listener) {
+        Objects.requireNonNull(listener, "listener");
+        listeners.add(listener);
+        return () -> listeners.remove(listener);
+    }
+
+    private void notifyListeners(Consumer<NodeListener> event) {
+        if (listeners.isEmpty()) {
+            return;
+        }
+        try {
+            listenerExecutor.execute(() -> {
+                for (NodeListener listener : listeners) {
+                    try {
+                        event.accept(listener);
+                    } catch (RuntimeException e) {
+                        LOG.log(System.Logger.Level.WARNING,
+                                "[" + selfId + "] node listener failed: " + e);
+                    }
+                }
+            });
+        } catch (RejectedExecutionException e) {
+            listenerDropped.incrementAndGet();
+        }
+    }
+
+    /** Point-in-time view of the actors this node owns. */
+    public List<ActorInfo> localActors() {
+        List<ActorInfo> result = new ArrayList<>(cells.size());
+        for (ActorCell cell : cells.values()) {
+            result.add(toInfo(cell));
+        }
+        return List.copyOf(result);
+    }
+
+    /** Point-in-time view of one locally owned actor. */
+    public Optional<ActorInfo> localActor(ActorId id) {
+        ActorCell cell = cells.get(id);
+        return cell == null ? Optional.empty() : Optional.of(toInfo(cell));
+    }
+
+    private static ActorInfo toInfo(ActorCell cell) {
+        return new ActorInfo(cell.id(), cell.type(), cell.durable(), cell.version(),
+                cell.mailboxDepth(), cell.replicaNode(), cell.epoch(),
+                (int) cell.stateCapacity());
     }
 
     /** Registers a node-local push sink. */
@@ -831,6 +893,8 @@ public final class OpenMeshNode implements AutoCloseable {
                 placement.type(), placement.stateCapacity(), true);
         directory.apply(tombstone);
         broadcast(placementMessage(tombstone));
+        notifyListeners(listener -> listener.onActorRemoved(actor));
+        notifyListeners(listener -> listener.onPlacement(actor, tombstone));
         return true;
     }
 
@@ -1027,6 +1091,7 @@ public final class OpenMeshNode implements AutoCloseable {
         transport.close();
         timer.shutdownNow();
         replicationTimer.shutdownNow();
+        listenerExecutor.shutdownNow();
         actorExecutor.shutdownNow();
         for (ActorCell cell : cells.values()) {
             cell.dispose();
@@ -1718,7 +1783,9 @@ public final class OpenMeshNode implements AutoCloseable {
 
     private void onReadProgress(String peer) {
         if (isMember(peer) && !dead.contains(peer)) {
-            alive.add(peer);
+            if (alive.add(peer)) {
+                notifyListeners(listener -> listener.onPeerUp(peer));
+            }
             lastSeen.put(peer, System.nanoTime());
         }
     }
@@ -1772,6 +1839,7 @@ public final class OpenMeshNode implements AutoCloseable {
                 LOG.log(System.Logger.Level.INFO,
                         "[" + selfId + "] node " + peer + " rejoined with incarnation "
                                 + heartbeat.incarnation());
+                notifyListeners(listener -> listener.onPeerUp(peer));
                 sendDirectoryTo(peer);
                 scheduleMissingReplicas();
             }
@@ -1948,6 +2016,7 @@ public final class OpenMeshNode implements AutoCloseable {
         if (effective == null) {
             return;
         }
+        notifyListeners(listener -> listener.onPlacement(placement.actor(), effective));
         if (effective.deleted()) {
             replicas.remove(placement.actor());
             ActorCell staleCell = cells.get(placement.actor());
@@ -1962,6 +2031,7 @@ public final class OpenMeshNode implements AutoCloseable {
                 }
                 if (cells.remove(placement.actor(), staleCell)) {
                     staleCell.dispose();
+                    notifyListeners(listener -> listener.onActorRemoved(placement.actor()));
                 }
             }
             return;
@@ -2344,6 +2414,7 @@ public final class OpenMeshNode implements AutoCloseable {
         context.cell.dispose();
         directory.apply(placement);
         broadcast(placementMessage(placement));
+        notifyListeners(listener -> listener.onPlacement(context.cell.id(), placement));
         return true;
     }
 
@@ -2440,7 +2511,7 @@ public final class OpenMeshNode implements AutoCloseable {
         ActorCell cell = cells.get(query.actor());
         if (cell == null) {
             send(from, new WireMessage.QueryReply(query.requestId(), false, query.actor(), "",
-                    0, new byte[0], 0));
+                    0L, 0, new byte[0], 0));
             return;
         }
         // Do not copy a large state only to have the control budget drop the reply. The reply
@@ -2454,7 +2525,7 @@ public final class OpenMeshNode implements AutoCloseable {
         ActorCell.StateView view = cell.stateView();
         queryStateCopies.incrementAndGet();
         send(from, new WireMessage.QueryReply(query.requestId(), true, query.actor(), selfId,
-                view.version(), view.state(), view.mailboxSize()));
+                cell.epoch(), view.version(), view.state(), view.mailboxSize()));
     }
 
     private void onFlushRequest(String from, WireMessage.Flush flush) {
@@ -2529,6 +2600,7 @@ public final class OpenMeshNode implements AutoCloseable {
         alive.remove(peer);
         contacted.remove(peer);
         LOG.log(System.Logger.Level.INFO, "[" + selfId + "] node " + peer + " is dead");
+        notifyListeners(listener -> listener.onPeerDown(peer));
         // Promotion, cleanup, and replica repair take actor locks and can be large; never run
         // them on the heartbeat/tell-retry timer thread.
         try {
@@ -2844,6 +2916,8 @@ public final class OpenMeshNode implements AutoCloseable {
                 data.durable(), data.type(), data.stateCapacity(), false);
         directory.apply(placement);
         broadcast(placementMessage(placement));
+        notifyListeners(listener -> listener.onPromotion(data.actor(), placement.epoch()));
+        notifyListeners(listener -> listener.onPlacement(data.actor(), placement));
         String replica = data.durable() ? chooseReplica(data.actor()) : null;
         cell.replicaNode(replica);
         cell.unfreezeAndSchedule();
@@ -2990,7 +3064,7 @@ public final class OpenMeshNode implements AutoCloseable {
         actorExecutor.execute(() -> {
             try {
                 ActorCell.StateView view = cell.stateView();
-                future.complete(StateSnapshot.trusted(actor, selfId, view.version(),
+                future.complete(StateSnapshot.trusted(actor, selfId, cell.epoch(), view.version(),
                         view.state(), view.mailboxSize()));
             } catch (RuntimeException e) {
                 future.completeExceptionally(e);
