@@ -20,7 +20,9 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
+import org.openmesh.vm.socket.CloseReason;
 import org.openmesh.vm.socket.Connection;
+import org.openmesh.vm.socket.DrainResult;
 import org.openmesh.vm.socket.ServerEvents;
 import org.openmesh.vm.socket.SocketServer;
 import org.openmesh.vm.socket.SocketServerConfig;
@@ -73,6 +75,7 @@ public final class TcpTransport implements Transport {
             new java.util.concurrent.atomic.AtomicLong();
 
     private volatile SocketServer socketServer;
+    private volatile DrainResult lastDrain;
     private volatile Consumer<Envelope> messageHandler = envelope -> {
     };
     private volatile Consumer<String> disconnectHandler = nodeId -> {
@@ -221,6 +224,33 @@ public final class TcpTransport implements Transport {
                         "[" + selfId + "] rejecting inbound connection: limit "
                                 + maxInboundConnections + " reached");
             }
+
+            @Override
+            public void draining(int activeConnections) {
+                // The library cannot unblock a read() itself: close our sessions so their reader
+                // loops return and the drain can finish instead of burning the whole grace.
+                for (Map.Entry<String, Session> entry : sessions.entrySet()) {
+                    closeSession(entry.getKey(), entry.getValue());
+                }
+            }
+
+            @Override
+            public void drained(boolean finished, int cut, int stuckThreads) {
+                if (cut > 0 || stuckThreads > 0) {
+                    LOG.log(System.Logger.Level.WARNING,
+                            "[" + selfId + "] socket drain cut " + cut + " connection(s), "
+                                    + stuckThreads + " handler thread(s) still running");
+                }
+            }
+
+            @Override
+            public void closed(InetSocketAddress remote, CloseReason reason, Throwable cause) {
+                if (reason == CloseReason.DRAIN_TIMEOUT) {
+                    LOG.log(System.Logger.Level.DEBUG,
+                            "[" + selfId + "] inbound connection cut at the drain deadline: "
+                                    + remote);
+                }
+            }
         };
     }
 
@@ -325,7 +355,7 @@ public final class TcpTransport implements Transport {
         }
         SocketServer current = socketServer;
         if (current != null) {
-            current.stop(java.time.Duration.ofMillis(250));
+            lastDrain = current.stop(java.time.Duration.ofMillis(250));
         }
         for (OutboundQueue queue : outbound.values()) {
             queue.stop();
@@ -335,6 +365,11 @@ public final class TcpTransport implements Transport {
             closeSession(entry.getKey(), entry.getValue());
         }
         sessions.clear();
+    }
+
+    /** Result of the socket layer's drain, for the shutdown path and tests. */
+    DrainResult lastDrain() {
+        return lastDrain;
     }
 
     private Session ensureSession(String nodeId) {

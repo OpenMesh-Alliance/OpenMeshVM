@@ -17,6 +17,7 @@ import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Test;
 import org.openmesh.vm.api.ActorId;
+import org.openmesh.vm.socket.DrainResult;
 import org.openmesh.vm.transport.Transport.Envelope;
 
 class TcpTransportTest {
@@ -142,6 +143,33 @@ class TcpTransportTest {
                     () -> a.send("ghost", new WireMessage.Heartbeat("a", 1L)));
         } finally {
             a.close();
+        }
+    }
+
+    @Test
+    void closeDrainsAConnectedPeerWithoutCuttingIt() throws Exception {
+        int portA = freePort();
+        int portB = freePort();
+        TcpTransport a = new TcpTransport("a", portA).addPeer("b", "127.0.0.1", portB);
+        TcpTransport b = new TcpTransport("b", portB).addPeer("a", "127.0.0.1", portA);
+        BlockingQueue<Envelope> inboxB = new LinkedBlockingQueue<>();
+        b.setMessageHandler(inboxB::add);
+        try {
+            a.start();
+            b.start();
+            a.send("b", new WireMessage.Heartbeat("a", 1L));
+            assertTrue(inboxB.poll(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS) != null,
+                    "a-to-b connection established");
+
+            b.close();
+
+            DrainResult result = b.lastDrain();
+            assertTrue(result.finished(), "clean drain, got " + result);
+            assertEquals(0, result.cut(), "no forced cuts: " + result);
+            assertEquals(0, result.stuckThreads());
+        } finally {
+            a.close();
+            b.close();
         }
     }
 
