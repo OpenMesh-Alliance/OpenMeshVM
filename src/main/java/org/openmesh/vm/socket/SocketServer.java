@@ -60,6 +60,7 @@ public final class SocketServer implements AutoCloseable {
         SocketServer server = new SocketServer(config, handler, transport, listener);
         server.startAcceptors();
         server.status.set(ServerStatus.RUNNING);
+        config.events().listenerBound(server.listenerInfo());
         return server;
     }
 
@@ -307,6 +308,7 @@ public final class SocketServer implements AutoCloseable {
             }
             startAcceptors();
             status.set(ServerStatus.RUNNING);
+            config.events().listenerBound(listenerInfo());
             config.events().resumed();
         }
     }
