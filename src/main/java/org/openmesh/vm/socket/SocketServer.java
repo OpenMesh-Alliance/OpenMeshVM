@@ -184,7 +184,14 @@ public final class SocketServer implements AutoCloseable {
             connectionThreads.remove(Thread.currentThread());
             return;
         }
-        registry.add(connection);
+        if (!registry.addIfAccepting(connection)) {
+            // stop() began between reserve and registration: refuse instead of running a handler
+            connection.closeAs(CloseReason.DRAIN_TIMEOUT, null);
+            config.events().closed(connection.remote(), CloseReason.DRAIN_TIMEOUT, null);
+            registry.release();
+            connectionThreads.remove(Thread.currentThread());
+            return;
+        }
         CloseReason reason;
         Throwable cause = null;
         try {

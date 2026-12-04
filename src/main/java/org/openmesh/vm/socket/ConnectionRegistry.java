@@ -47,10 +47,14 @@ final class ConnectionRegistry {
         }
     }
 
-    void add(Connection connection) {
+    boolean addIfAccepting(Connection connection) {
         synchronized (lock) {
+            if (!accepting) {
+                return false;
+            }
             live.add(connection);
             lock.notifyAll();
+            return true;
         }
     }
 
@@ -87,10 +91,10 @@ final class ConnectionRegistry {
         return closed;
     }
 
-    /** Waits until no connection is live or the deadline passes; returns whether it is empty. */
+    /** Waits until no connection is live and no reservation is pending, or the deadline passes. */
     boolean awaitEmpty(long deadlineNanos) {
         synchronized (lock) {
-            while (!live.isEmpty()) {
+            while (!live.isEmpty() || active > 0) {
                 long remainingNanos = deadlineNanos - System.nanoTime();
                 if (remainingNanos <= 0) {
                     return false;
@@ -99,7 +103,7 @@ final class ConnectionRegistry {
                     lock.wait(Math.max(1, Math.min(50, remainingNanos / 1_000_000L)));
                 } catch (InterruptedException e) {
                     Thread.currentThread().interrupt();
-                    return live.isEmpty();
+                    return live.isEmpty() && active == 0;
                 }
             }
             return true;
