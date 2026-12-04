@@ -36,6 +36,10 @@ and the documented `.\mvnw.cmd` command on Windows (JDK 21).
 
 ## Two-node demo
 
+> **Exposure warning.** Each demo node listens on every interface (`0.0.0.0`), and v0 has no
+> authentication: any reachable host that presents a configured member id can join and forge control
+> frames. Run the demo only on a trusted machine or network, and do not expose the ports.
+
 Terminal 1:
 
 ```powershell
