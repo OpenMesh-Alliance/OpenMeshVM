@@ -215,7 +215,11 @@ public final class SocketServer implements AutoCloseable {
         } catch (RuntimeException ignored) {
             // an application callback must not break the accounting below
         }
-        config.events().closed(connection.remote(), connection.reason(), connection.cause());
+        try {
+            config.events().closed(connection.remote(), connection.reason(), connection.cause());
+        } catch (RuntimeException ignored) {
+            // an application callback must not break the accounting below
+        }
         registry.remove(connection);
         registry.release();
         connectionThreads.remove(Thread.currentThread());
