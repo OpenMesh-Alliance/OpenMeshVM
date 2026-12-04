@@ -82,7 +82,7 @@ Build the v0 runtime described by `docs/specs/SPEC-openmesh-vm.md`: off-heap act
   - Verify: full test run output.
   - Files: `README.md`, `docs/specs/SPEC-openmesh-vm.md` if needed.
 
-## Session-host track (v0.1 — implemented on `feature/session-host-api`)
+## Session-host track (v0.1 — merged into `main`)
 
 The session-host API (ask/reply, push endpoints, per-actor capacity, deletion, ownership
 events) is specified in `docs/specs/SPEC-openmesh-vm.md` §12 and planned in
@@ -92,7 +92,7 @@ events) is specified in `docs/specs/SPEC-openmesh-vm.md` §12 and planned in
   - Acceptance: SPEC §10 v0.1 criteria; `SessionFailoverIT` proves ask + flush + kill + ask.
   - Verify: the plan's per-task tests, then `.\mvnw.cmd test` (see the verification log).
   - Files: `api/`, `memory/SizeClasses.java`, `runtime/`, `transport/`, `cli/NodeMain.java`, tests.
-  - Status: implemented on the branch; not merged.
+  - Status: implemented and merged into `main` with the failover and store lines (2026-12-05).
 
 ## Checkpoints
 
@@ -126,6 +126,14 @@ events) is specified in `docs/specs/SPEC-openmesh-vm.md` §12 and planned in
   durable 16 KiB session, `ASK`ed it, flushed, killed the owner with `destroyForcibly()`, re-asked
   on the peer (`ASK 5`), told it to 8, deleted it (`DELETE ok`), and a later `ASK` returned `ERR`.
   The baseline `ControlQosTest` flake did not recur in the final run.
+- 2026-12-05: consolidated `feature/session-host-api`, `feature/distributed-failover`, and
+  `feature/crdt-store` into `main`. The failover branch's old transport was not restored; its
+  unique pieces (loopback bind, lifecycle/lag logging, distributed-failover tests, `WAIT`)
+  were ported onto the current socket stack. The store plane is wired into the node and uses
+  wire types 23-35 (actor/session planes keep 1-22). Final `.\mvnw.cmd -B test` → 549 tests,
+  0 failures, 0 errors, BUILD SUCCESS (JDK 25), including `SessionFailoverIT`,
+  `ProcessClusterFailoverIT`, and the store cluster/failover tests. The temporary feature
+  worktrees and local feature branches were removed; `origin` was not pushed.
 
 ## Risks and Mitigations
 
