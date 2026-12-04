@@ -82,16 +82,17 @@ Build the v0 runtime described by `docs/specs/SPEC-openmesh-vm.md`: off-heap act
   - Verify: full test run output.
   - Files: `README.md`, `docs/specs/SPEC-openmesh-vm.md` if needed.
 
-## Session-host track (v0.1, proposed — not started)
+## Session-host track (v0.1 — implemented on `feature/session-host-api`)
 
 The session-host API (ask/reply, push endpoints, per-actor capacity, deletion, ownership
 events) is specified in `docs/specs/SPEC-openmesh-vm.md` §12 and planned in
-`docs/superpowers/plans/2026-12-04-session-host-api.md`. No code has been written.
+`docs/superpowers/plans/2026-12-04-session-host-api.md`.
 
-- [ ] Task 13: Session-host API end to end
+- [x] Task 13: Session-host API end to end
   - Acceptance: SPEC §10 v0.1 criteria; `SessionFailoverIT` proves ask + flush + kill + ask.
-  - Verify: the plan's per-task tests, then `.\mvnw.cmd test`.
+  - Verify: the plan's per-task tests, then `.\mvnw.cmd test` (see the verification log).
   - Files: `api/`, `memory/SizeClasses.java`, `runtime/`, `transport/`, `cli/NodeMain.java`, tests.
+  - Status: implemented on the branch; not merged.
 
 ## Checkpoints
 
@@ -118,6 +119,12 @@ events) is specified in `docs/specs/SPEC-openmesh-vm.md` §12 and planned in
 - 2026-12-01: socket-layer tests green per task: `SocketServerConfigTest` 2, `SocketServerAcceptTest`
   2, `ReadTimeoutTest`+`HandlerFailureTest` 2, `ConnectionLimitTest` 1, `DrainTest` 3 +
   `QuiescentStopTest` 1, `SuspendResumeTest` 1, `ExternalCloseTest` 1, `PackageBoundaryTest` 1.
+- 2026-12-04: session-host track (`feature/session-host-api`) implemented per
+  `docs/superpowers/plans/2026-12-04-session-host-api.md`. `.\mvnw.cmd -B test` → 420 tests,
+  0 failures, 0 errors, BUILD SUCCESS (JDK 25). `SessionFailoverIT` spawned two JVMs, created a
+  durable 16 KiB session, `ASK`ed it, flushed, killed the owner with `destroyForcibly()`, re-asked
+  on the peer (`ASK 5`), told it to 8, deleted it (`DELETE ok`), and a later `ASK` returned `ERR`.
+  The baseline `ControlQosTest` flake did not recur in the final run.
 
 ## Risks and Mitigations
 

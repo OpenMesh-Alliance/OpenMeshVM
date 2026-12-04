@@ -1,5 +1,6 @@
 package org.openmesh.vm.examples;
 
+import java.time.Duration;
 import org.openmesh.vm.api.ActorId;
 import org.openmesh.vm.demo.CounterActor;
 import org.openmesh.vm.runtime.NodeLogging;
@@ -34,7 +35,10 @@ public final class EmbeddingExample {
         long total = CounterActor.value(node.queryState(counter).state());
         node.flush(counter);          // barrier: replica acknowledged this version
         node.move(counter, "b");      // byte-identical migration
-        System.out.println("counter-1 total: " + total);
+        byte[] answer = node.ask(counter, new byte[0], Duration.ofSeconds(5));
+        System.out.println("counter-1 total: " + total
+                + ", ask: " + CounterActor.value(answer));
+        node.deleteActor(counter, Duration.ofSeconds(5));
         node.close();
     }
 }

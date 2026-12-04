@@ -16,7 +16,6 @@ import org.openmesh.vm.api.ActorFailedException;
 import org.openmesh.vm.api.ActorId;
 import org.openmesh.vm.api.AskResult;
 import org.openmesh.vm.api.AskTimeoutException;
-import org.openmesh.vm.demo.CounterActor;
 
 class AskTest {
 
@@ -72,9 +71,11 @@ class AskTest {
 
     @Test
     void anActorWithoutRequestSupportFailsTheAsk() {
-        try (OpenMeshNode node = TestSupport.counterNode("a", 0).build()) {
+        try (OpenMeshNode node = TestSupport.counterNode("a", 0)
+                .actorType("plain", TestActors.Capacity::new)
+                .build()) {
             node.start();
-            ActorId actor = node.createActor("plain", CounterActor.TYPE, false, 4096);
+            ActorId actor = node.createActor("plain", "plain", false, 4096);
 
             assertThrows(ActorFailedException.class,
                     () -> node.ask(actor, longBytes(1), Duration.ofSeconds(1)));

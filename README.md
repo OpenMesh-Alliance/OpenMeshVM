@@ -108,7 +108,53 @@ node.move(counter, "b");      // byte-identical migration
 
 The complete, compiled file is [`src/test/java/org/openmesh/vm/examples/EmbeddingExample.java`](src/test/java/org/openmesh/vm/examples/EmbeddingExample.java); `mvn test-compile` builds it, so the sample cannot drift from the API unnoticed.
 
-`tell` is asynchronous. `queryState` may observe the actor before the message was processed, so poll the state or implement a request/reply protocol on top of actors. `flush` sends a state+mailbox snapshot and is the durability barrier at that point. Continuous replication is state-only, so a message enqueued after the last flush can be lost if the owner dies; it is never replayed on top of a newer state.
+`tell` is asynchronous. `queryState` may observe the actor before the message was processed, so poll the state, or use `ask` for a one-reply request. `flush` sends a state+mailbox snapshot and is the durability barrier at that point. Continuous replication is state-only, so a message enqueued after the last flush can be lost if the owner dies; it is never replayed on top of a newer state.
+
+## Session-host API (v0.1)
+
+A session is an ordinary actor that implements `RequestActor`. Events arrive through
+`onRequest` and are answered exactly once; pushes leave through a node-local endpoint.
+
+```java
+public final class SessionActor implements RequestActor {
+    public void onMessage(ActorContext ctx, Message msg) { /* tells */ }
+
+    public void onRequest(ActorContext ctx, Message event, Reply reply) {
+        // mutate ctx.state() from the event, render the patch, then:
+        reply.send(patch);
+    }
+}
+
+ActorId session = node.createActor("session-1", "session", true, 16 * 1024);
+AskResult answer = node.askResult(session, event, Duration.ofSeconds(1));
+System.out.println(answer.ownerNode() + " epoch " + answer.epoch());
+
+LocalEndpoint endpoint = node.openEndpoint(patch -> connection.send(patch));
+// the actor stores endpoint.id() in its state and calls ctx.sendEndpoint(id, patch)
+
+NodeListener listener = new NodeListener() {
+    public void onPromotion(ActorId actor, long epoch) { /* close the old socket */ }
+    public void onPeerDown(String nodeId) { /* reconnect clients */ }
+};
+node.addListener(listener);
+
+node.deleteActor(session, Duration.ofSeconds(1));
+```
+
+- `ask` is one-reply and at-least-once: a timeout means the outcome is unknown; non-idempotent
+  events need an application id and dedupe. `Durability.REPLICA_ACK` additionally waits for
+  the replica before returning.
+- `createActor(id, type, durable, capacity)` rounds the state to a size class between 1 KiB and
+  4 MiB; the class travels to the replica and a move target.
+- `deleteActor` frees the block, drops the replica, and broadcasts a tombstone. A re-create
+  uses the next epoch; queued asks time out, new asks get `gone`.
+- Endpoints and asks are node-local/owner-local; after a promotion the client reconnects to the
+  new owner and the actor is attached to a new endpoint id.
+- Drain sequence: suspend the host listener, close client sockets with a reconnect hint,
+  `flush` every durable session from `localActors()`, then `node.close()`.
+
+The CLI has the same surface: `CREATE <id> durable|volatile [capacity]`, `ASK <id>`, and
+`DELETE <id>` print `ASK <value>` and `DELETE ok|absent`.
 
 Install the logging format once from the embedding entry point (`org.openmesh.vm.runtime.NodeLogging`). Without it the runtime still logs through `java.util.logging`, but the default formatter localizes level names and timestamps on non-English JVMs.
 
@@ -174,7 +220,7 @@ initializers. Sizes are per actor unless the effect says otherwise.
 |---|---|---|---|
 | `peer(id, host, port)` | - | - | Statically known member this node connects to; repeatable, ids must be unique |
 | `actorType(type, factory)` | - | - | Behavior factory used by `createActor` and replica promotion |
-| `stateCapacity` | bytes | 1024 | Off-heap state reserved per actor |
+| `stateCapacity` | bytes | 1024 | Default off-heap state class; `createActor` can request another (1 KiB-4 MiB) |
 | `maxMailboxSize` | messages | 10,000 | Mailbox cap per actor; further tells are rejected |
 | `maxMailboxBytes` | bytes | 8 MiB | Byte cap of one actor's mailbox |
 | `maxInboundQueue` | frames | 4,096 | Per-peer inbound frame queue |
@@ -191,6 +237,7 @@ initializers. Sizes are per actor unless the effect says otherwise.
 | `retryInterval` | duration | 200 ms | Retry cadence for pending tells and repairs |
 | `callTimeout` | duration | 5 s | Default timeout for `flush`, `move`, and request/reply calls |
 | `directorySyncInterval` | duration | 10 s | Full directory sync cadence |
+| `directoryTombstoneTtl` | duration | 10 min | Retention of deletion tombstones |
 
 ## How it works
 
@@ -218,9 +265,13 @@ The wire format is documented in the spec (§3.1). Frames are hand-encoded; the 
 
 - No quorum: a partitioned owner can keep writing while its replica promotes (split brain).
 - Replication is asynchronous: state written after the last acknowledged snapshot is lost on failover. Use `flush` as a barrier when it matters.
-- Fixed state capacity; no growth, compaction, or disk persistence.
-- Mailboxes are bounded by configurable message and byte budgets. Messages beyond the bound are rejected (and logged), including during a migration freeze.
+- Fixed per-actor state capacity (a size class); no growth, compaction, state-layout migration, or disk persistence.
+- Mailboxes are bounded by configurable message and byte budgets. Messages beyond the bound are rejected (`tell` reports `MAILBOX_FULL`), including during a migration freeze.
 - One replica per actor; no rebalancing when nodes join. If the replica dies, the owner picks another live node or, without one, stays unreplicated (`flush` then fails and logs a warning).
+- `ask` is at-least-once: a timeout means the outcome is unknown, and a retry after failover can apply an event twice. A queued ask is owner-local and is lost on failover. Non-idempotent events need an application id.
+- Deletion tombstones expire after `directoryTombstoneTtl`; a node partitioned longer can resurrect an old placement. Session ids should be random and never reused.
+- Protocol 2 rejects mixed-version clusters; there is no rolling upgrade.
+- The CRDT store module is single-node and not wired into `OpenMeshNode`; there is no watch/subscribe or pub/sub.
 - Best-effort deduplication; duplicates are allowed after failover.
 - Actor behavior types must be registered on every node before promotion.
 - The CLI is a demo harness, not a control plane.
@@ -231,4 +282,4 @@ The wire format is documented in the spec (§3.1). Frames are hand-encoded; the 
 2. Quorum-based ownership (Raft or a lease service) to remove split brain.
 3. Stable storage and event-sourced durability.
 4. Replica placement and rebalancing on membership changes.
-5. Wire protocol version negotiation and a documented compatibility policy.
+5. Protocol negotiation for rolling upgrades (v0.1 rejects mixed versions).

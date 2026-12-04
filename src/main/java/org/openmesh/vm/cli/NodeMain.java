@@ -135,21 +135,48 @@ public final class NodeMain {
         try {
             switch (parts[0].toUpperCase()) {
                 case "CREATE" -> {
-                    expect(parts, 3, "CREATE <actor> durable|volatile");
+                    if (parts.length < 3 || parts.length > 4) {
+                        throw new IllegalArgumentException(
+                                "usage: CREATE <actor> durable|volatile [capacity]");
+                    }
                     ActorId actor = ActorId.of(parts[1]);
                     String mode = parts[2].toLowerCase();
                     if (!mode.equals("durable") && !mode.equals("volatile")) {
                         throw new IllegalArgumentException("mode must be durable or volatile");
                     }
                     boolean durable = mode.equals("durable");
-                    node.createActor(actor, CounterActor.TYPE, durable);
-                    reply("OK " + actor + " " + (durable ? "durable" : "volatile"));
+                    if (parts.length == 4) {
+                        int capacity;
+                        try {
+                            capacity = Integer.parseInt(parts[3]);
+                        } catch (NumberFormatException e) {
+                            throw new IllegalArgumentException(
+                                    "usage: CREATE <actor> durable|volatile [capacity]");
+                        }
+                        node.createActor(actor, CounterActor.TYPE, durable, capacity);
+                        reply("OK " + actor + " " + mode + " " + capacity);
+                    } else {
+                        node.createActor(actor, CounterActor.TYPE, durable);
+                        reply("OK " + actor + " " + mode);
+                    }
                 }
                 case "TELL" -> {
                     expect(parts, 3, "TELL <actor> <delta>");
                     ActorId actor = ActorId.of(parts[1]);
                     node.tell(actor, CounterActor.delta(Long.parseLong(parts[2])));
                     reply("OK tell " + actor);
+                }
+                case "ASK" -> {
+                    expect(parts, 2, "ASK <actor>");
+                    ActorId actor = ActorId.of(parts[1]);
+                    byte[] answer = node.ask(actor, new byte[0], Duration.ofSeconds(5));
+                    reply("ASK " + CounterActor.value(answer));
+                }
+                case "DELETE" -> {
+                    expect(parts, 2, "DELETE <actor>");
+                    boolean removed = node.deleteActor(ActorId.of(parts[1]),
+                            Duration.ofSeconds(5));
+                    reply("DELETE " + (removed ? "ok" : "absent"));
                 }
                 case "STATE" -> {
                     expect(parts, 2, "STATE <actor>");
