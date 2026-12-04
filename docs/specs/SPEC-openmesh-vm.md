@@ -458,8 +458,9 @@ on; it adds capability and does not relax §2.
   `createActor` treats a tombstone as absent and creates with `epoch + 1`; the new actor
   starts from zeroed state and never inherits the old bytes.
 - An ask that arrives after deletion gets `gone`; asks already queued when the actor is
-  deleted are dropped with the mailbox and time out. The call returns after the owner removed
-  the cell and applied the tombstone; the replica drop is best effort.
+  deleted fail locally with `ActorUnavailableException`. An ask that was in flight on a node
+  that then dies is lost with the mailbox and times out. The call returns after the owner
+  removed the cell and applied the tombstone; the replica drop is best effort.
 - Tombstones are kept for `Builder.directoryTombstoneTtl` (default 10 minutes) and then
   garbage-collected; while live they count toward `maxDirectoryEntries`, and a full directory
   rejects new placements by the existing rule. A node partitioned longer than the TTL can

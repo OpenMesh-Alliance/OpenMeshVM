@@ -147,7 +147,8 @@ node.deleteActor(session, Duration.ofSeconds(1));
 - `createActor(id, type, durable, capacity)` rounds the state to a size class between 1 KiB and
   4 MiB; the class travels to the replica and a move target.
 - `deleteActor` frees the block, drops the replica, and broadcasts a tombstone. A re-create
-  uses the next epoch; queued asks time out, new asks get `gone`.
+  uses the next epoch; locally queued asks fail with `ActorUnavailableException`, new asks get
+  `gone`, and an ask lost on failover times out.
 - Endpoints and asks are node-local/owner-local; after a promotion the client reconnects to the
   new owner and the actor is attached to a new endpoint id.
 - Drain sequence: suspend the host listener, close client sockets with a reconnect hint,
