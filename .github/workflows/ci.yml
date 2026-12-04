@@ -28,6 +28,12 @@ jobs:
       - name: Run tests
         run: ./mvnw -B test
 
+      - name: Assert that tests actually ran
+        run: |
+          awk -F'[:,]' '/Tests run:/ { sum += $2 }
+            END { print "executed tests: " sum; exit (sum > 0 ? 0 : 1) }' \
+            target/surefire-reports/*.txt
+
       - name: Package
         id: package
         run: |

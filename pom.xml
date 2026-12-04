@@ -44,6 +44,8 @@
                 <version>3.5.2</version>
                 <configuration>
                     <trimStackTrace>false</trimStackTrace>
+                    <!-- A gate that passes with zero tests is worse than no gate. -->
+                    <failIfNoTests>true</failIfNoTests>
                     <includes>
                         <include>**/*Test.java</include>
                         <include>**/*IT.java</include>
