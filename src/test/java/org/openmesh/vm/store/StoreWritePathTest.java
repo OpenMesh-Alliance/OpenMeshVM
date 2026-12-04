@@ -86,6 +86,17 @@ class StoreWritePathTest {
         }, "all nodes to connect");
     }
 
+    private static void putEventually(OpenMeshNode node, String key, byte[] value) {
+        TestSupport.await(TestSupport.WAIT, () -> {
+            try {
+                node.store().put(key, value);
+                return true;
+            } catch (StoreUnavailableException notReadyYet) {
+                return false;
+            }
+        }, "store write " + key + " to find a ready replica");
+    }
+
     private static void awaitStoreMembership(int liveNodes, OpenMeshNode... nodes) {
         TestSupport.await(TestSupport.WAIT, () -> {
             for (OpenMeshNode node : nodes) {
@@ -117,7 +128,7 @@ class StoreWritePathTest {
             byte[] value = bytes("v1");
 
             // A write on the non-replica forwards to the first replica and is acknowledged.
-            a.store().put(key, value);
+            putEventually(a, key, value);
 
             // The shard's replica set (b and c) converges on the value. Reads route (Task 13),
             // so the non-replica a answers the read by forwarding to a replica rather than
@@ -307,15 +318,7 @@ class StoreWritePathTest {
             awaitStoreMembership(3, a, b, c);
 
             for (int i = 0; i < 200; i++) {
-                int key = i;
-                TestSupport.await(TestSupport.WAIT, () -> {
-                    try {
-                        a.store().put("k" + key, bytes("v" + key));
-                        return true;
-                    } catch (StoreUnavailableException notReadyYet) {
-                        return false;
-                    }
-                }, "shard for k" + key + " to become ready");
+                putEventually(a, "k" + i, bytes("v" + i));
             }
 
             TestSupport.await(TestSupport.WAIT,

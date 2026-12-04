@@ -148,6 +148,11 @@ class StoreDigestTest {
                             k -> Arrays.equals(bytes("v"), cluster.node("b").get(k, ReadMode.LOCAL))),
                     "the chunked exchange repairs every key, so it is resumable to completion");
 
+            TestSupport.await(Duration.ofSeconds(2),
+                    () -> cluster.frames(WireMessage.StoreKeyDigest.class).stream()
+                            .anyMatch(digest -> digest.cursor() == -1),
+                    "the key digest terminator to be sent");
+
             Set<ByteKey> seen = new HashSet<>();
             boolean sawTerminator = false;
             for (WireMessage.StoreKeyDigest digest : cluster.frames(WireMessage.StoreKeyDigest.class)) {
