@@ -190,6 +190,10 @@ public final class TcpTransport implements Transport {
                     .host("0.0.0.0")
                     .maxConnections(maxInboundConnections)
                     .maxConnectionsRetryCount(0)
+                    // One inbound socket blocks its whole connection thread. A virtual thread
+                    // keeps that cheap (no per-socket MB-scale stack), which is the point of the
+                    // mode the design reserves for a single whole-connection handler.
+                    .connectionThreads(org.openmesh.vm.socket.ThreadMode.VIRTUAL)
                     .readTimeout(java.time.Duration.ofMillis(HANDSHAKE_TIMEOUT_MS))
                     .events(inboundEvents())
                     .build(), this::acceptInbound);
