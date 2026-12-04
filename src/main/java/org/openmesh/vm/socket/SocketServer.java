@@ -216,9 +216,14 @@ public final class SocketServer implements AutoCloseable {
         Throwable cause = null;
         try {
             config.events().accepted(connection.remote(), registry.activeCount());
-            applyReadTimeout(connection);
-            handler.onConnection(connection);
-            reason = CloseReason.HANDLER_RETURNED;
+            IOException timeoutFailure = applyReadTimeout(connection);
+            if (timeoutFailure != null) {
+                reason = CloseReason.IO_ERROR;
+                cause = timeoutFailure;
+            } else {
+                handler.onConnection(connection);
+                reason = CloseReason.HANDLER_RETURNED;
+            }
         } catch (Throwable failure) {
             reason = classify(failure);
             cause = failure;
@@ -253,15 +258,17 @@ public final class SocketServer implements AutoCloseable {
         return CloseReason.HANDLER_FAILED;
     }
 
-    private void applyReadTimeout(Connection connection) {
+    private IOException applyReadTimeout(Connection connection) {
         long millis = config.readTimeout().toMillis();
         if (millis <= 0) {
-            return;
+            return null;
         }
         try {
             connection.socket().setSoTimeout((int) Math.min(Integer.MAX_VALUE, millis));
-        } catch (IOException ignored) {
-            // a socket that cannot take a timeout is closed by its handler
+            return null;
+        } catch (IOException failure) {
+            // A connection without the timeout would be unbounded and unobservable: refuse it.
+            return failure;
         }
     }
 
