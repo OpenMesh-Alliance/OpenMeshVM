@@ -51,6 +51,12 @@ public final class TcpTransport implements Transport {
     private static final long MAX_CONTROL_BYTES = 16L * 1024 * 1024;
     private static final int READ_TIMEOUT_MS = 30_000;
     private static final long WRITE_TIMEOUT_NANOS = 5_000_000_000L;
+    /** Test hook: shrink the read timeout (default 30 s). */
+    void readTimeoutNanos(long nanos) {
+        this.readTimeoutNanos = Math.max(1, nanos);
+    }
+
+    private volatile long readTimeoutNanos = TimeUnit.MILLISECONDS.toNanos(READ_TIMEOUT_MS);
     private volatile long writeTimeoutNanos = WRITE_TIMEOUT_NANOS;
     private static final long WRITE_WATCHDOG_INTERVAL_MS = 250;
     /** Longest accepted node id; also caps what a rejected handshake can put in a log line. */
@@ -76,6 +82,7 @@ public final class TcpTransport implements Transport {
 
     private volatile SocketServer socketServer;
     private volatile DrainResult lastDrain;
+    private volatile CloseReason lastCloseReason;
     private volatile Consumer<Envelope> messageHandler = envelope -> {
     };
     private volatile Consumer<String> disconnectHandler = nodeId -> {
@@ -187,24 +194,25 @@ public final class TcpTransport implements Transport {
      * protocol. After the handshake the library's connection thread runs the reader loop, so the
      * connection lives exactly as long as the session and a quiescent stop joins it.
      */
-    private void acceptInbound(Connection connection) {
-        boolean handedOff = false;
+    private void acceptInbound(Connection connection) throws IOException {
+        Handshake handshake;
         try {
-            Handshake handshake = handshake(connection.socket(), null, null);
-            if (handshake.owner()) {
-                handedOff = true;
-                readLoop(handshake.peerId(), handshake.session());
-            }
+            handshake = handshake(connection.socket(), null, null);
         } catch (IOException | RuntimeException e) {
             if (running.get()) {
                 LOG.log(System.Logger.Level.WARNING,
                         "[" + selfId + "] inbound handshake rejected: " + e.getMessage());
             }
-        } finally {
-            if (!handedOff) {
-                connection.close();
-            }
+            connection.close();
+            return;
         }
+        if (!handshake.owner()) {
+            // the competing session won; this socket is redundant
+            connection.close();
+            return;
+        }
+        // Let EOF and read-timeout escape: the socket layer turns them into PEER_CLOSED/TIMEOUT.
+        readLoop(handshake.peerId(), handshake.session());
     }
 
     /** Bridge the socket layer's events to this transport's existing log lines. */
@@ -245,6 +253,7 @@ public final class TcpTransport implements Transport {
 
             @Override
             public void closed(InetSocketAddress remote, CloseReason reason, Throwable cause) {
+                lastCloseReason = reason;
                 if (reason == CloseReason.DRAIN_TIMEOUT) {
                     LOG.log(System.Logger.Level.DEBUG,
                             "[" + selfId + "] inbound connection cut at the drain deadline: "
@@ -372,6 +381,11 @@ public final class TcpTransport implements Transport {
         return lastDrain;
     }
 
+    /** Reason the last inbound connection closed, for tests and diagnostics. */
+    CloseReason lastCloseReason() {
+        return lastCloseReason;
+    }
+
     private Session ensureSession(String nodeId) {
         Session existing = sessions.get(nodeId);
         if (existing != null && !existing.closed()) {
@@ -443,7 +457,8 @@ public final class TcpTransport implements Transport {
             throw new ProtocolException(
                     "expected peer " + expectedPeer + ", got " + displayId(hello.nodeId()));
         }
-        socket.setSoTimeout(READ_TIMEOUT_MS);
+        socket.setSoTimeout((int) Math.min(Integer.MAX_VALUE,
+                TimeUnit.NANOSECONDS.toMillis(readTimeoutNanos)));
         String initiator = initiatorHint == null ? hello.nodeId() : initiatorHint;
         session.initiator(initiator);
         Registration registration = register(hello.nodeId(), session, initiator);
@@ -506,10 +521,21 @@ public final class TcpTransport implements Transport {
         Thread.ofPlatform()
                 .daemon(true)
                 .name("openmesh-tcp-" + selfId + "-reader-" + peerId)
-                .start(() -> readLoop(peerId, session));
+                .start(() -> {
+                    try {
+                        readLoop(peerId, session);
+                    } catch (IOException e) {
+                        // Outbound sessions are not owned by the socket layer, so nothing else
+                        // classifies this; log it like the old swallow did.
+                        if (running.get()) {
+                            LOG.log(System.Logger.Level.DEBUG, "[" + selfId + "] connection to "
+                                    + peerId + " ended: " + e.getMessage());
+                        }
+                    }
+                });
     }
 
-    private void readLoop(String peerId, Session session) {
+    private void readLoop(String peerId, Session session) throws IOException {
         try {
             while (running.get() && !session.closed()) {
                 WireMessage message = readFrame(session.in(),
@@ -521,8 +547,9 @@ public final class TcpTransport implements Transport {
                 }
                 messageHandler.accept(new Envelope(peerId, message));
             }
-        } catch (EOFException | SocketTimeoutException e) {
-            // normal disconnect
+        } catch (SocketTimeoutException | EOFException e) {
+            // Not a clean return: the socket layer names the cause PEER_CLOSED or TIMEOUT.
+            throw e;
         } catch (ProtocolException e) {
             if (running.get()) {
                 LOG.log(System.Logger.Level.WARNING,

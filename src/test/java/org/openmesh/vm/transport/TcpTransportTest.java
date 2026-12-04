@@ -2,6 +2,7 @@ package org.openmesh.vm.transport;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -17,6 +18,8 @@ import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Test;
 import org.openmesh.vm.api.ActorId;
+import org.openmesh.vm.TestSupport;
+import org.openmesh.vm.socket.CloseReason;
 import org.openmesh.vm.socket.DrainResult;
 import org.openmesh.vm.transport.Transport.Envelope;
 
@@ -167,6 +170,52 @@ class TcpTransportTest {
             assertTrue(result.finished(), "clean drain, got " + result);
             assertEquals(0, result.cut(), "no forced cuts: " + result);
             assertEquals(0, result.stuckThreads());
+        } finally {
+            a.close();
+            b.close();
+        }
+    }
+
+    @Test
+    void peerCloseReportsPeerClosed() throws Exception {
+        int portA = freePort();
+        int portB = freePort();
+        TcpTransport a = new TcpTransport("a", portA).addPeer("b", "127.0.0.1", portB);
+        TcpTransport b = new TcpTransport("b", portB).addPeer("a", "127.0.0.1", portA);
+        BlockingQueue<Envelope> inboxB = new LinkedBlockingQueue<>();
+        b.setMessageHandler(inboxB::add);
+        try {
+            a.start();
+            b.start();
+            a.send("b", new WireMessage.Heartbeat("a", 1L));
+            assertNotNull(inboxB.poll(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS),
+                    "connection established");
+            a.close();
+            TestSupport.await(TIMEOUT, () -> b.lastCloseReason() == CloseReason.PEER_CLOSED,
+                    "peer close must report PEER_CLOSED, got " + b.lastCloseReason());
+        } finally {
+            a.close();
+            b.close();
+        }
+    }
+
+    @Test
+    void silenceReportsTimeout() throws Exception {
+        int portA = freePort();
+        int portB = freePort();
+        TcpTransport a = new TcpTransport("a", portA).addPeer("b", "127.0.0.1", portB);
+        TcpTransport b = new TcpTransport("b", portB).addPeer("a", "127.0.0.1", portA);
+        b.readTimeoutNanos(TimeUnit.MILLISECONDS.toNanos(500));
+        BlockingQueue<Envelope> inboxB = new LinkedBlockingQueue<>();
+        b.setMessageHandler(inboxB::add);
+        try {
+            a.start();
+            b.start();
+            a.send("b", new WireMessage.Heartbeat("a", 1L));
+            assertNotNull(inboxB.poll(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS),
+                    "connection established");
+            TestSupport.await(TIMEOUT, () -> b.lastCloseReason() == CloseReason.TIMEOUT,
+                    "silence must report TIMEOUT, got " + b.lastCloseReason());
         } finally {
             a.close();
             b.close();
