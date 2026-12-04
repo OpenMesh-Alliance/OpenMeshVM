@@ -198,10 +198,14 @@ public final class SocketServer implements AutoCloseable {
         Connection connection;
         try {
             connection = new Connection(socket);
-        } catch (IOException e) {
+        } catch (Throwable failure) {
+            // Any construction failure must release the reservation, including an Error.
             closeQuietly(socket);
             registry.release(socket.getInetAddress());
             connectionThreads.remove(Thread.currentThread());
+            if (failure instanceof Error error) {
+                throw error;
+            }
             return;
         }
         if (!registry.addIfAccepting(connection)) {

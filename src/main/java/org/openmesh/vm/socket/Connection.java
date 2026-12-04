@@ -29,7 +29,10 @@ public final class Connection {
         this.socket = socket;
         this.in = socket.getInputStream();
         this.out = socket.getOutputStream();
-        this.remote = (InetSocketAddress) socket.getRemoteSocketAddress();
+        if (!(socket.getRemoteSocketAddress() instanceof InetSocketAddress peer)) {
+            throw new IOException("unsupported peer address family: " + socket.getRemoteSocketAddress());
+        }
+        this.remote = peer;
     }
 
     public InputStream in() {
