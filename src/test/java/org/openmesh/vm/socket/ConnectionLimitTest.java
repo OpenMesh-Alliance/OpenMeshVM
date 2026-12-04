@@ -40,6 +40,7 @@ class ConnectionLimitTest {
                     }
                 })) {
             try (Socket first = new Socket("127.0.0.1", server.port())) {
+                assertTrue(first.isConnected(), "first connection is open");
                 assertTrue(firstEntered.await(5, TimeUnit.SECONDS), "first handler started");
                 try (Socket second = new Socket("127.0.0.1", server.port())) {
                     second.setSoTimeout(2_000);
@@ -82,6 +83,7 @@ class ConnectionLimitTest {
                     }
                 })) {
             try (Socket first = new Socket("127.0.0.1", server.port())) {
+                assertTrue(first.isConnected(), "first connection is open");
                 assertTrue(entered.await(5, TimeUnit.SECONDS), "first handler started");
                 try (Socket second = new Socket("127.0.0.1", server.port())) {
                     second.setSoTimeout(2_000);
@@ -121,6 +123,7 @@ class ConnectionLimitTest {
                     }
                 })) {
             try (Socket first = new Socket("127.0.0.1", server.port())) {
+                assertTrue(first.isConnected(), "first connection is open");
                 TestSupport.await(Duration.ofSeconds(2),
                         () -> server.activeConnections() == 1, "first connection admitted");
                 try (Socket second = new Socket("127.0.0.1", server.port())) {

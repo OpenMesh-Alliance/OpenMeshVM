@@ -1,6 +1,7 @@
 package org.openmesh.vm.socket;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.net.Socket;
 import java.time.Duration;
@@ -20,6 +21,7 @@ class ConnectionThreadLeakTest {
             for (int i = 0; i < 1_000; i++) {
                 try (Socket ignored = new Socket("127.0.0.1", server.port())) {
                     // connect and close immediately; the handler returns at once
+                    assertTrue(ignored.isConnected());
                 }
             }
             TestSupport.await(Duration.ofSeconds(10), () -> handled.get() == 1_000,

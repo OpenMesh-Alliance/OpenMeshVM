@@ -24,6 +24,7 @@ class ConnectionConstructionFailureTest {
         try (ServerSocket listener = new ServerSocket(0);
                 Socket client = new Socket("127.0.0.1", listener.getLocalPort());
                 Socket accepted = listener.accept()) {
+            assertTrue(client.isConnected(), "client side of the test pair is connected");
             Socket wrapped = new ForeignAddressSocket(accepted);
             assertThrows(IOException.class, () -> new Connection(wrapped),
                     "a non-INET address family must not crash with ClassCastException");

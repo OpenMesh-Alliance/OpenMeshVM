@@ -41,6 +41,7 @@ class ConnectionRegistryTest {
         try (ServerSocket listener = new ServerSocket(0);
                 Socket client = new Socket("127.0.0.1", listener.getLocalPort());
                 Socket accepted = listener.accept()) {
+            assertTrue(client.isConnected(), "client side of the test pair is connected");
             Connection connection = new Connection(accepted);
             assertTrue(registry.tryReserve(2, LOCAL, 2), "in-flight reservation taken");
             registry.stopAccepting();
