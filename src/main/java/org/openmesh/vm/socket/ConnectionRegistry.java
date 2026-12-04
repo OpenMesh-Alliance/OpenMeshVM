@@ -1,6 +1,8 @@
 package org.openmesh.vm.socket;
 
+import java.util.ArrayList;
 import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
@@ -91,13 +93,17 @@ final class ConnectionRegistry {
 
     /** Closes every live connection with the given reason; returns how many were open. */
     int closeAll(CloseReason reason) {
-        int closed = 0;
+        List<Connection> snapshot;
         synchronized (lock) {
-            for (Connection connection : live) {
-                if (connection.isOpen()) {
-                    connection.closeAs(reason, null);
-                    closed++;
-                }
+            snapshot = new ArrayList<>(live);
+        }
+        // Closing a socket is a syscall; never do it while holding the monitor that admission and
+        // every finishing connection thread needs.
+        int closed = 0;
+        for (Connection connection : snapshot) {
+            if (connection.isOpen()) {
+                connection.closeAs(reason, null);
+                closed++;
             }
         }
         return closed;
