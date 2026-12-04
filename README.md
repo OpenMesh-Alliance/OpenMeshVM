@@ -105,6 +105,8 @@ node.flush(counter);          // barrier: replica acknowledged this version
 node.move(counter, "b");      // byte-identical migration
 ```
 
+The complete, compiled file is [`src/test/java/org/openmesh/vm/examples/EmbeddingExample.java`](src/test/java/org/openmesh/vm/examples/EmbeddingExample.java); `mvn test-compile` builds it, so the sample cannot drift from the API unnoticed.
+
 `tell` is asynchronous. `queryState` may observe the actor before the message was processed, so poll the state or implement a request/reply protocol on top of actors. `flush` sends a state+mailbox snapshot and is the durability barrier at that point. Continuous replication sends the new state with an empty mailbox, which discards the replica's flushed mailbox, so a message enqueued after the last flush is never replayed on top of the newer state; it can be lost if the owner dies before it is flushed.
 
 Install the logging format once from the embedding entry point (`org.openmesh.vm.runtime.NodeLogging`). Without it the runtime still logs through `java.util.logging`, but the default formatter localizes level names and timestamps on non-English JVMs.
