@@ -4,6 +4,8 @@
 
 A distributed actor runtime for Java. Actors keep their state in **off-heap bytes**, can **move between nodes**, and survive the abrupt death of their node through a **replica** on another node.
 
+For: third parties building distributed systems on the JVM who need actors that move and survive node loss, not a general-purpose application server.
+
 > Status: **v0 / incubating**. The mechanics work and are tested, including a real `kill -9` failover between two JVMs. It is not production-ready: there is no quorum, no disk persistence, and replication is asynchronous.
 
 - Spec: [`docs/specs/SPEC-openmesh-vm.md`](docs/specs/SPEC-openmesh-vm.md)
