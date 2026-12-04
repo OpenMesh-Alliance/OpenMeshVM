@@ -58,7 +58,14 @@ public final class SocketServer implements AutoCloseable {
                     "cannot listen on " + config.host() + ":" + config.port(), e);
         }
         SocketServer server = new SocketServer(config, handler, transport, listener);
-        server.startAcceptors();
+        try {
+            server.startAcceptors();
+        } catch (RuntimeException | Error failure) {
+            // Do not leave a phantom bound port behind when no acceptor could start.
+            transport.close(listener);
+            throw new SocketServerException(
+                    "cannot start acceptors on " + config.host() + ":" + config.port(), failure);
+        }
         server.status.set(ServerStatus.RUNNING);
         config.events().listenerBound(server.listenerInfo());
         return server;
@@ -154,6 +161,12 @@ public final class SocketServer implements AutoCloseable {
     /** Closes a throttled socket whose wait was interrupted by {@link #stop}. */
     void abandonAdmission(Socket socket) {
         closeQuietly(socket);
+    }
+
+    /** A handoff failed after the reservation: close the socket and give the slot back. */
+    void releaseReservation(Socket socket) {
+        closeQuietly(socket);
+        registry.release(socket.getInetAddress());
     }
 
     boolean tryReserve(Socket socket) {

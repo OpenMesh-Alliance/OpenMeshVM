@@ -28,7 +28,12 @@ final class Admission implements Runnable {
             long waitedMillis = 0;
             for (int attempt = 0; attempt <= retryCount; attempt++) {
                 if (server.tryReserve(socket)) {
-                    server.startConnection(socket);
+                    try {
+                        server.startConnection(socket);
+                    } catch (RuntimeException | Error failure) {
+                        server.releaseReservation(socket);
+                        throw failure;
+                    }
                     return;
                 }
                 if (attempt == retryCount) {
