@@ -77,6 +77,10 @@ public final class TcpTransport implements Transport {
     private final AtomicBoolean running = new AtomicBoolean();
     private final java.util.concurrent.atomic.AtomicLong droppedFrames =
             new java.util.concurrent.atomic.AtomicLong();
+    private final java.util.concurrent.atomic.AtomicLong inboundRejections =
+            new java.util.concurrent.atomic.AtomicLong();
+    private final java.util.concurrent.atomic.AtomicLong acceptFailures =
+            new java.util.concurrent.atomic.AtomicLong();
     private final java.util.concurrent.atomic.AtomicLong lastDropWarnNanos =
             new java.util.concurrent.atomic.AtomicLong();
     private final java.util.concurrent.atomic.AtomicLong lastHeartbeatFailureLogNanos =
@@ -134,6 +138,16 @@ public final class TcpTransport implements Transport {
     /** Frames dropped because an outbound queue was full or a write failed. */
     public long droppedFrames() {
         return droppedFrames.get();
+    }
+
+    /** Inbound connections refused because the node was at its connection limit. */
+    public long inboundRejections() {
+        return inboundRejections.get();
+    }
+
+    /** Accept-loop failures observed by the socket layer. */
+    public long acceptFailures() {
+        return acceptFailures.get();
     }
 
     /** Retained bytes currently queued across all peers (diagnostic). */
@@ -237,6 +251,7 @@ public final class TcpTransport implements Transport {
         return new ServerEvents() {
             @Override
             public void acceptFailed(IOException cause) {
+                acceptFailures.incrementAndGet();
                 if (running.get()) {
                     logThrottled(lastAcceptFailureLogNanos, suppressedAcceptFailures,
                             "[" + selfId + "] accept failed: " + cause.getMessage());
@@ -245,6 +260,7 @@ public final class TcpTransport implements Transport {
 
             @Override
             public void rejectedOverLimit(InetSocketAddress remote, long waitedMillis) {
+                inboundRejections.incrementAndGet();
                 logThrottled(lastRejectionLogNanos, suppressedRejections,
                         "[" + selfId + "] rejecting inbound connection from " + remote + " after "
                                 + waitedMillis + " ms: limit " + maxInboundConnections + " reached");

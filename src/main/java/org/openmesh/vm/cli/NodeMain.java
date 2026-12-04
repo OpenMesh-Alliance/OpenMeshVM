@@ -233,7 +233,8 @@ public final class NodeMain {
                 + " mailboxDepth=" + health.mailboxDepth() + " outbound="
                 + health.outboundQueueDepth() + " outboundBytes=" + health.outboundQueuedBytes()
                 + " dropped=" + health.droppedFrames() + " inboundDropped="
-                + health.inboundDroppedFrames() + " repairs=" + health.pendingRepairs()
+                + health.inboundDroppedFrames() + " inboundRejected=" + health.inboundRejections()
+                + " acceptFailures=" + health.acceptFailures() + " repairs=" + health.pendingRepairs()
                 + " repairAgeMs=" + health.oldestPendingRepairAgeMillis()
                 + " blocks=" + health.allocatedBlocks() + " slabs=" + health.slabCount();
     }

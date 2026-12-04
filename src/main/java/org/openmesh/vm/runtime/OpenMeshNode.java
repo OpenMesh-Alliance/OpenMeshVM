@@ -553,7 +553,8 @@ public final class OpenMeshNode implements AutoCloseable {
                 oldestDeadMillis, pendingTells.size(), oldestTellMillis, pendingPushes.size(),
                 moves.size(), directory.size(), flushCount, oldestFlushMillis, unsynced,
                 lagging, mailboxDepth, transport.outboundQueueDepth(), transport.droppedFrames(),
-                inboundDroppedFrames.get(), transport.outboundQueuedBytes(), pendingRepairs,
+                inboundDroppedFrames.get(), transport.inboundRejections(),
+                transport.acceptFailures(), transport.outboundQueuedBytes(), pendingRepairs,
                 oldestRepairMillis, allocator.allocatedBlocks(), allocator.slabCount());
     }
 
