@@ -161,7 +161,8 @@ There are 18 message types in v0, as listed above.
 ### 3.3 Socket layer
 
 `org.openmesh.vm.socket` is the accepted-connection foundation: one listener per server,
-`start`/`suspend`/`resume`/`stop(grace)` with drain and quiescent stop, per-acceptor admission
+`start`/`suspend`/`resume`/`stop(grace)` with drain and a quiescent stop when the grace suffices (a
+handler that ignores the cut is reported, not hidden), per-acceptor admission
 limits with throttling on a separate admission thread, read/handshake timeouts, connection
 accounting, and a `ServerEvents` seam. It has no logging and no dependency on any other VM package
 (`PackageBoundaryTest` enforces that).

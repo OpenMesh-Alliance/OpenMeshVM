@@ -308,12 +308,14 @@ States: `NEW → RUNNING ↔ SUSPENDED → STOPPING → STOPPED`.
 - `stop(grace)` closes the listener, emits `draining(activeConnections)`, then waits for active
   connections until the deadline. Connections still open at the deadline are closed (their
   handlers unblock with `IOException` and report `DRAIN_TIMEOUT`), and the server then **joins the
-  handler threads** with a short bound before returning. Idempotent. Returns the drain result
-  (finished vs. cut, and any thread that refused to exit).
-- **`stop` is quiescent when it returns:** no handler thread is still running and no `Connection`
-  is still usable. This is a hard requirement, not politeness: `OpenMeshNode.shutdown` closes the
-  off-heap allocator immediately after `transport.close()` (`OpenMeshNode.java:594`), so a handler
-  that woke up after return would touch freed memory.
+  handler threads**; the join phase is bounded by one deadline derived from the grace. Idempotent.
+  Returns the drain result (finished vs. cut, and any thread that refused to exit).
+- **`stop` is quiescent when the grace suffices:** it returns only after every handler thread
+  exited. A handler that ignores the cut past the grace cannot be stopped safely from outside, so
+  `stop` reports it instead of hiding it: `finished=false`, `stuckThreads>0`, and the status stays
+  `STOPPING`. This matters because `OpenMeshNode.shutdown` frees the off-heap allocator after
+  `transport.close()` (`OpenMeshNode.java:594`), so a caller that sees a stuck thread must not
+  release memory the survivor can still touch.
 - Because the library cannot make a blocked `read()` finish (it does not read the socket), drain
   is *push*, not *pull*: the `draining` event lets the application close its connections (the VM's
   shutdown path already closes every session), and only what the application leaves open waits
@@ -408,7 +410,7 @@ Acceptance matrix:
 | S9 | `TcpTransport` is smaller in lines and its existing suite passes unchanged | `TcpTransportTest`, `ProcessFailoverIT` |
 | S10 | Server works on JDK 21 and 25 (both CI legs) | CI matrix |
 | S11 | A retained `Connection` closed from a foreign thread unblocks its handler once and emits `closed(CLOSED_BY_APP)`; a second close is a no-op | `ExternalCloseTest` |
-| S12 | `stop` returns only after every handler thread exited, and reports a handler that refused to | `QuiescentStopTest` |
+| S12 | `stop` joins every handler thread against one grace-derived deadline and reports a handler that ignored the cut via `finished=false`/`stuckThreads` | `QuiescentStopTest` |
 
 ## 11. Risks
 
@@ -437,7 +439,7 @@ Acceptance matrix:
 | Outbound sockets | Out of v1 | Scope A; separate decision if pursued |
 | `Connection` lifetime | Retainable, thread-safe, `close()` from any thread, idempotent | The VM closes sessions from the registry, the watchdog, and session arbitration (`TcpTransport.register`, `dropConnection`) |
 | Close reason source | Derived from what escapes `onConnection`, plus library intent for app-close and drain | The library never reads the socket; `EOF` is only visible to the handler |
-| `stop` contract | Quiescent: joins handler threads before returning; `draining` event first | `OpenMeshNode.shutdown` frees off-heap memory right after `transport.close()` |
+| `stop` contract | Quiescent when the grace suffices; a stuck handler is reported (`finished=false`, status `STOPPING`), never hidden | `OpenMeshNode.shutdown` frees off-heap memory right after `transport.close()` |
 | Over-limit wait | On an admission thread, never on the acceptor; VM sets retries to 0 | Keeps the acceptor live and keeps `capsInboundConnections` unchanged |
 | Event delivery | Inline on the owning thread; must not block; no re-entry into lifecycle | Same cost as today's inline logging; no dispatch machinery |
 

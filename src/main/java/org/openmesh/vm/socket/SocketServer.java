@@ -288,8 +288,11 @@ public final class SocketServer implements AutoCloseable {
      * Closes the listener, drains active connections until the deadline, cuts the rest, and joins
      * the handler threads before returning.
      *
-     * <p>Quiescent by contract: after this returns, no handler thread runs and no connection is
-     * usable. Idempotent.</p>
+     * <p>Quiescent when the grace suffices: after this returns with zero
+     * {@link DrainResult#stuckThreads()}, no handler thread runs and no connection is usable. A
+     * handler that ignores the cut past the grace is reported in the result, and the status stays
+     * {@link ServerStatus#STOPPING} so a caller does not free memory the survivor can still touch.
+     * Idempotent.</p>
      */
     public DrainResult stop(Duration grace) {
         synchronized (stopLock) {
@@ -299,6 +302,7 @@ public final class SocketServer implements AutoCloseable {
             }
             status.set(ServerStatus.STOPPING);
             registry.stopAccepting();
+            long graceNanos = grace == null ? 0 : Math.max(0, grace.toNanos());
             for (Acceptor acceptor : acceptors) {
                 acceptor.stop();
             }
@@ -309,23 +313,18 @@ public final class SocketServer implements AutoCloseable {
             for (Thread thread : List.copyOf(admissionThreads)) {
                 thread.interrupt();
             }
-            for (Thread thread : List.copyOf(admissionThreads)) {
-                joinQuietly(thread, 200);
-            }
+            joinAll(admissionThreads, System.nanoTime() + graceNanos);
             config.events().draining(registry.activeCount());
-            long graceNanos = grace == null ? 0 : Math.max(0, grace.toNanos());
-            boolean finished = registry.awaitEmpty(System.nanoTime() + graceNanos);
-            int cut = finished ? 0 : registry.closeAll(CloseReason.DRAIN_TIMEOUT);
-            int stuck = 0;
-            for (Thread thread : List.copyOf(connectionThreads)) {
-                joinQuietly(thread, 100);
-                if (thread.isAlive()) {
-                    stuck++;
-                }
-            }
+            boolean drained = registry.awaitEmpty(System.nanoTime() + graceNanos);
+            int cut = drained ? 0 : registry.closeAll(CloseReason.DRAIN_TIMEOUT);
+            // One deadline bounds the whole join phase, so N slow handlers cannot multiply the wait.
+            int stuck = joinAll(connectionThreads, System.nanoTime() + graceNanos);
+            boolean finished = drained && stuck == 0;
             DrainResult result = new DrainResult(finished, cut, stuck);
             lastResult = result;
-            status.set(ServerStatus.STOPPED);
+            if (stuck == 0) {
+                status.set(ServerStatus.STOPPED);
+            }
             config.events().drained(finished, cut, stuck);
             return result;
         }
@@ -342,6 +341,21 @@ public final class SocketServer implements AutoCloseable {
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         }
+    }
+
+    /** Joins every thread against one shared deadline; returns how many were still alive. */
+    private static int joinAll(Set<Thread> threads, long deadlineNanos) {
+        int stuck = 0;
+        for (Thread thread : List.copyOf(threads)) {
+            long remainingNanos = deadlineNanos - System.nanoTime();
+            if (remainingNanos > 0) {
+                joinQuietly(thread, Math.max(1, remainingNanos / 1_000_000L));
+            }
+            if (thread.isAlive()) {
+                stuck++;
+            }
+        }
+        return stuck;
     }
 
     private static void closeQuietly(Socket socket) {

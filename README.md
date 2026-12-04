@@ -139,7 +139,9 @@ try (SocketServer server = SocketServer.start(
 ```
 
 `stop(grace)` drains and joins the handler threads before it returns; a retained `Connection` can be
-closed from any thread. Close reasons come from what escapes the handler
+closed from any thread. If a handler ignores the cut past the grace, the result reports
+`stuckThreads > 0` with `finished == false`, the server stays `STOPPING`, and the caller must not free
+resources the survivor can still touch. Close reasons come from what escapes the handler
 (`EOFException` → `PEER_CLOSED`, `SocketTimeoutException` → `TIMEOUT`), and every event is
 reported through `ServerEvents` instead of a logger.
 
