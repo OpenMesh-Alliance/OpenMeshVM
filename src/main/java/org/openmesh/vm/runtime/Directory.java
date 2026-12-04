@@ -1,16 +1,28 @@
 package org.openmesh.vm.runtime;
 
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.LongSupplier;
 import org.openmesh.vm.api.ActorId;
 
 /** Replicated, eventually consistent actor directory. */
 final class Directory {
 
     private final ConcurrentHashMap<ActorId, Placement> placements = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<ActorId, Long> tombstoneAt = new ConcurrentHashMap<>();
     private final java.util.concurrent.atomic.AtomicLong version =
             new java.util.concurrent.atomic.AtomicLong();
+    private final LongSupplier nowNanos;
+
+    Directory() {
+        this(System::nanoTime);
+    }
+
+    Directory(LongSupplier nowNanos) {
+        this.nowNanos = java.util.Objects.requireNonNull(nowNanos, "nowNanos");
+    }
 
     Optional<Placement> get(ActorId actor) {
         return Optional.ofNullable(placements.get(actor));
@@ -33,6 +45,33 @@ final class Directory {
             }
             return existing;
         });
+        if (placements.get(candidate.actor()) == candidate) {
+            if (candidate.deleted()) {
+                tombstoneAt.put(candidate.actor(), nowNanos.getAsLong());
+            } else {
+                tombstoneAt.remove(candidate.actor());
+            }
+        }
+    }
+
+    /** Drops deleted placements older than {@code ttlNanos}; live placements are untouched. */
+    void gcTombstones(long ttlNanos) {
+        long now = nowNanos.getAsLong();
+        for (Map.Entry<ActorId, Long> entry : tombstoneAt.entrySet()) {
+            if (now - entry.getValue() < ttlNanos) {
+                continue;
+            }
+            Placement placement = placements.get(entry.getKey());
+            if (placement != null && placement.deleted()
+                    && placements.remove(entry.getKey(), placement)) {
+                tombstoneAt.remove(entry.getKey(), entry.getValue());
+                version.incrementAndGet();
+            }
+        }
+    }
+
+    int tombstoneCount() {
+        return tombstoneAt.size();
     }
 
     /** Monotonic counter bumped whenever a placement actually changes. */

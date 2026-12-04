@@ -92,6 +92,7 @@ public final class OpenMeshNode implements AutoCloseable {
     private final int maxReplicas;
     private final int maxDirectoryEntries;
     private final int stateCapacity;
+    private final Duration directoryTombstoneTtl;
     private final java.util.concurrent.atomic.AtomicLong replicationDispatches =
             new java.util.concurrent.atomic.AtomicLong();
 
@@ -179,6 +180,7 @@ public final class OpenMeshNode implements AutoCloseable {
         this.maxReplicas = builder.maxReplicas;
         this.maxDirectoryEntries = builder.maxDirectoryEntries;
         this.stateCapacity = builder.stateCapacity;
+        this.directoryTombstoneTtl = builder.directoryTombstoneTtl;
         this.transport = new TcpTransport(selfId, requestedPort);
         builder.peers.forEach((id, address) -> {
             peerIds.add(id);
@@ -252,6 +254,9 @@ public final class OpenMeshNode implements AutoCloseable {
                     retryInterval.toMillis(), retryInterval.toMillis(), TimeUnit.MILLISECONDS);
             timer.scheduleAtFixedRate(() -> safeTick("ask-retry", this::retryAsks),
                     retryInterval.toMillis(), retryInterval.toMillis(), TimeUnit.MILLISECONDS);
+            timer.scheduleAtFixedRate(() -> safeTick("directory-gc", this::gcTombstones),
+                    directorySyncInterval.toMillis(), directorySyncInterval.toMillis(),
+                    TimeUnit.MILLISECONDS);
             started = true;
         } catch (RuntimeException failure) {
             // A partially started node must not keep the port bound or accept API calls.
@@ -782,6 +787,76 @@ public final class OpenMeshNode implements AutoCloseable {
         }
     }
 
+    /** Deletes an actor and applies a tombstone; idempotent for an unknown or deleted id. */
+    public boolean deleteActor(ActorId actor, Duration timeout) {
+        ensureStarted();
+        Objects.requireNonNull(actor, "actor");
+        Objects.requireNonNull(timeout, "timeout");
+        Placement placement = directory.get(actor).orElse(null);
+        if (placement == null || placement.deleted()) {
+            return false;
+        }
+        if (placement.nodeId().equals(selfId)) {
+            return deleteLocal(actor, placement, timeout);
+        }
+        long requestId = requestIds.getAndIncrement();
+        WireMessage reply = exchange(placement.nodeId(), requestId,
+                new WireMessage.Delete(actor, requestId), timeout, "delete " + actor);
+        if (!(reply instanceof WireMessage.DeleteReply deleteReply)) {
+            throw new IllegalStateException("delete failed for " + actor);
+        }
+        if (!deleteReply.error().isEmpty()) {
+            throw new IllegalStateException(
+                    "delete failed for " + actor + ": " + deleteReply.error());
+        }
+        return deleteReply.ok();
+    }
+
+    private boolean deleteLocal(ActorId actor, Placement placement, Duration timeout) {
+        ActorCell cell = cells.remove(actor);
+        if (cell == null) {
+            return false;
+        }
+        cell.freeze(timeout);
+        cell.dispose();
+        replicas.remove(actor);
+        pushSources.remove(actor);
+        failPendingAsks(actor);
+        failRemoteAsks(actor);
+        long epoch = placement.epoch() + 1;
+        if (epoch > MAX_EPOCH) {
+            throw new IllegalStateException("cannot delete " + actor + ": epoch limit reached");
+        }
+        Placement tombstone = new Placement(actor, selfId, epoch, placement.durable(),
+                placement.type(), placement.stateCapacity(), true);
+        directory.apply(tombstone);
+        broadcast(placementMessage(tombstone));
+        return true;
+    }
+
+    private void failPendingAsks(ActorId actor) {
+        for (Map.Entry<Long, PendingAsk> entry : pendingAsks.entrySet()) {
+            PendingAsk pending = entry.getValue();
+            if (pending.actor.equals(actor) && pendingAsks.remove(entry.getKey(), pending)) {
+                pending.future.completeExceptionally(
+                        new ActorUnavailableException("actor was deleted: " + actor));
+            }
+        }
+    }
+
+    private void failRemoteAsks(ActorId actor) {
+        for (Map.Entry<AskKey, PendingRemoteAsk> entry : remoteAsks.entrySet()) {
+            PendingRemoteAsk pending = entry.getValue();
+            if (!pending.actor().equals(actor) || !remoteAsks.remove(entry.getKey(), pending)) {
+                continue;
+            }
+            CachedAskReply gone = new CachedAskReply(false, "", 0L, new byte[0], "gone",
+                    System.nanoTime() + callTimeout.toNanos());
+            cacheAskReply(entry.getKey(), gone);
+            sendAskReply(entry.getKey().requester(), entry.getKey().requestId(), gone);
+        }
+    }
+
     /** Last known placement of an actor, if the directory has heard of it. */
     public Optional<Placement> placement(ActorId actor) {
         return directory.get(actor);
@@ -912,7 +987,7 @@ public final class OpenMeshNode implements AutoCloseable {
                 inboundDroppedFrames.get(), transport.inboundRejections(),
                 transport.acceptFailures(), transport.outboundQueuedBytes(), pendingRepairs,
                 oldestRepairMillis, allocatedBlocks(), slabCount(), mailboxRejected.get(),
-                endpointDropped.get(), askTimeouts.get(), 0);
+                endpointDropped.get(), askTimeouts.get(), directory.tombstoneCount());
     }
 
     /** Announces `LEAVE`, stops all tasks, closes the transport, and releases state. */
@@ -1383,6 +1458,10 @@ public final class OpenMeshNode implements AutoCloseable {
                 mailboxVersion, state, mailbox, snapshotId));
     }
 
+    private void gcTombstones() {
+        directory.gcTombstones(directoryTombstoneTtl.toNanos());
+    }
+
     private void heartbeatTick() {
         broadcast(new WireMessage.Heartbeat(selfId, incarnation));
         if (debugDue(lastHeartbeatSentLogNanos)) {
@@ -1612,11 +1691,8 @@ public final class OpenMeshNode implements AutoCloseable {
                 }
                 case WireMessage.Ask ask -> onAskRequest(from, ask);
                 case WireMessage.AskReply reply -> onAskReply(from, reply);
-                // Routing for the delete frames is wired in Task 11.
-                case WireMessage.Delete ignored -> {
-                }
-                case WireMessage.DeleteReply ignored -> {
-                }
+                case WireMessage.Delete delete -> onDeleteRequest(from, delete);
+                case WireMessage.DeleteReply reply -> completeReply(reply.requestId(), from, reply);
                 case WireMessage.Unknown unknown -> LOG.log(System.Logger.Level.DEBUG,
                         "[" + selfId + "] ignoring unknown wire type " + unknown.type());
             }
@@ -1872,6 +1948,24 @@ public final class OpenMeshNode implements AutoCloseable {
         if (effective == null) {
             return;
         }
+        if (effective.deleted()) {
+            replicas.remove(placement.actor());
+            ActorCell staleCell = cells.get(placement.actor());
+            if (staleCell != null && staleCell.epoch() < effective.epoch()) {
+                try {
+                    staleCell.freeze(callTimeout);
+                } catch (RuntimeException e) {
+                    LOG.log(System.Logger.Level.WARNING,
+                            "[" + selfId + "] cannot stop stale actor " + placement.actor()
+                                    + " for a tombstone: " + e.getMessage());
+                    return;
+                }
+                if (cells.remove(placement.actor(), staleCell)) {
+                    staleCell.dispose();
+                }
+            }
+            return;
+        }
         ReplicaData replica = replicas.get(placement.actor());
         if (replica == null) {
             return;
@@ -1884,6 +1978,22 @@ public final class OpenMeshNode implements AutoCloseable {
                     "[" + selfId + "] dropped stale replica for " + placement.actor() + " (was held for "
                             + replica.ownerNode() + ", owner is now " + effective.nodeId() + ")");
         }
+    }
+
+    private void onDeleteRequest(String from, WireMessage.Delete delete) {
+        Placement placement = directory.get(delete.actor()).orElse(null);
+        boolean removed = false;
+        if (placement != null && !placement.deleted() && placement.nodeId().equals(selfId)) {
+            try {
+                removed = deleteLocal(delete.actor(), placement, callTimeout);
+            } catch (RuntimeException e) {
+                LOG.log(System.Logger.Level.WARNING,
+                        "[" + selfId + "] delete of " + delete.actor() + " failed: " + e);
+                send(from, new WireMessage.DeleteReply(delete.requestId(), false, "failed"));
+                return;
+            }
+        }
+        send(from, new WireMessage.DeleteReply(delete.requestId(), removed, ""));
     }
 
     private void onTellAck(String from, WireMessage.TellAck ack) {
@@ -2692,6 +2802,11 @@ public final class OpenMeshNode implements AutoCloseable {
             replicas.remove(data.actor());
             return;
         }
+        Placement current = directory.get(data.actor()).orElse(null);
+        if (current != null && current.deleted() && current.epoch() >= data.epoch()) {
+            replicas.remove(data.actor());
+            return;
+        }
         if (data.epoch() >= MAX_EPOCH) {
             LOG.log(System.Logger.Level.ERROR,
                     "[" + selfId + "] cannot promote " + data.actor() + ": replica epoch " + data.epoch()
@@ -3164,6 +3279,7 @@ public final class OpenMeshNode implements AutoCloseable {
         private Duration retryInterval = Duration.ofMillis(200);
         private Duration callTimeout = Duration.ofSeconds(5);
         private Duration directorySyncInterval = Duration.ofSeconds(10);
+        private Duration directoryTombstoneTtl = Duration.ofMinutes(10);
 
         private Builder(String nodeId, int port) {
             if (!TcpTransport.validNodeId(nodeId)) {
@@ -3346,6 +3462,12 @@ public final class OpenMeshNode implements AutoCloseable {
         /** Interval of periodic directory anti-entropy per live peer (default 10 s). */
         public Builder directorySyncInterval(Duration interval) {
             this.directorySyncInterval = requirePositive(interval, "directorySyncInterval");
+            return this;
+        }
+
+        /** How long a deletion tombstone is retained (default 10 minutes). */
+        public Builder directoryTombstoneTtl(Duration ttl) {
+            this.directoryTombstoneTtl = requirePositive(ttl, "directoryTombstoneTtl");
             return this;
         }
 
