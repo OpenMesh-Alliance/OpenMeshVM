@@ -228,7 +228,7 @@ public final class SocketServer implements AutoCloseable {
                 handler.onConnection(connection);
                 reason = CloseReason.HANDLER_RETURNED;
             }
-        } catch (Throwable failure) {
+        } catch (Exception failure) {
             reason = classify(failure);
             cause = failure;
         }
