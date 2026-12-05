@@ -1,5 +1,6 @@
 package org.openmesh.vm.transport;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 
@@ -12,6 +13,11 @@ import org.openmesh.vm.TestSupport;
 import org.openmesh.vm.runtime.OpenMeshNode;
 
 class ProtocolVersionTest {
+
+    @Test
+    void pinsTheWireProtocolVersion() {
+        assertEquals(3, Codec.PROTOCOL_VERSION);
+    }
 
     @Test
     void rejectsAPeerWithADifferentProtocolVersion() throws Exception {

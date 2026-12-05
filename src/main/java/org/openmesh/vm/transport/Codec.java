@@ -26,8 +26,8 @@ public final class Codec {
     public static final int PROTOCOL_VERSION = 3;
     private static final int WRITE_CHUNK_BYTES = 32 * 1024;
     /** Node and peer ids are short cluster names; inbound values are bounded before allocation. */
-    private static final int MAX_NODE_ID_BYTES = 255;
-    private static final int MAX_HEALTH_PEERS = 1024;
+    static final int MAX_NODE_ID_BYTES = 255;
+    static final int MAX_HEALTH_PEERS = 1024;
 
     private static final int HELLO = 1;
     private static final int HEARTBEAT = 2;

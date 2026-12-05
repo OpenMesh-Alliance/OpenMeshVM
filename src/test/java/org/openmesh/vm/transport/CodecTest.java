@@ -112,14 +112,35 @@ class CodecTest {
     }
 
     @Test
-    void rejectsAnOversizedDeadPeerList() {
-        // The codec rejects more than 1024 peer ids, so this test pins the codec-level bound.
+    void roundTripsFailedHealthReply() throws Exception {
+        WireMessage.HealthReply reply = new WireMessage.HealthReply(7L, false, "b", "boom", null);
+        assertEquals(reply, Codec.decode(Codec.encode(reply)));
+    }
+
+    @Test
+    void rejectsHealthReplyStatusAndHealthMismatches() {
+        assertThrows(IllegalArgumentException.class,
+                () -> new WireMessage.HealthReply(7L, true, "b", "", null));
+        WireMessage.WireHealth health = new WireMessage.WireHealth("b", true, false,
+                0, 0, 0, 0, 0, 0, List.of(), 0L, 0, 0L, 0, 0, 0, 0, 0L,
+                0, 0, 0, 0, 0L, 0L, 0L, 0L, 0L, 0, 0L, 0, 0, 0L, 0L, 0L, 0, null);
+        assertThrows(IllegalArgumentException.class,
+                () -> new WireMessage.HealthReply(7L, false, "b", "boom", health));
+    }
+
+    @Test
+    void rejectsHealthFieldsBeyondTheWireBounds() {
         List<String> peers = IntStream.range(0, 1025).mapToObj(i -> "p" + i).toList();
-        WireMessage.HealthReply reply = new WireMessage.HealthReply(1L, true, "b", "",
-                new WireMessage.WireHealth("b", true, false, 0, 0, 0, 0, 0, 0, peers, 0L,
-                        0, 0L, 0, 0, 0, 0, 0L, 0, 0, 0, 0, 0L, 0L, 0L, 0L, 0L, 0, 0L,
-                        0, 0, 0L, 0L, 0L, 0, null));
-        assertThrows(ProtocolException.class, () -> Codec.decode(Codec.encode(reply)));
+        assertThrows(IllegalArgumentException.class, () -> new WireMessage.WireHealth(
+                "b", true, false, 0, 0, 0, 0, 0, 0, peers, 0L,
+                0, 0L, 0, 0, 0, 0, 0L, 0, 0, 0, 0, 0L, 0L, 0L, 0L, 0L, 0, 0L,
+                0, 0, 0L, 0L, 0L, 0, null));
+        assertThrows(IllegalArgumentException.class,
+                () -> new WireMessage.HealthRequest(1L, "x".repeat(256)));
+        assertThrows(IllegalArgumentException.class, () -> new WireMessage.WireHealth(
+                "b", true, false, 0, 0, 0, 0, 0, 0, List.of("x".repeat(256)), 0L,
+                0, 0L, 0, 0, 0, 0, 0L, 0, 0, 0, 0, 0L, 0L, 0L, 0L, 0L, 0, 0L,
+                0, 0, 0L, 0L, 0L, 0, null));
     }
 
     @Test

@@ -3,6 +3,7 @@ package org.openmesh.vm.transport;
 import java.util.List;
 import org.openmesh.vm.api.ActorId;
 import org.openmesh.vm.api.Message;
+import org.openmesh.vm.api.Utf8;
 
 /** Every frame that travels between nodes. The codec assigns one byte per variant. */
 public sealed interface WireMessage {
@@ -121,12 +122,16 @@ public sealed interface WireMessage {
     // them.
 
     record HealthRequest(long requestId, String nodeId) implements WireMessage {
+        public HealthRequest {
+            checkNodeId(nodeId);
+        }
     }
 
     /** Reply to a {@link HealthRequest}; {@code health} is present exactly when {@code ok}. */
     record HealthReply(long requestId, boolean ok, String nodeId, String error, WireHealth health)
             implements WireMessage {
         public HealthReply {
+            checkNodeId(nodeId);
             if (ok && health == null) {
                 throw new IllegalArgumentException("a successful health reply must carry health");
             }
@@ -148,12 +153,30 @@ public sealed interface WireMessage {
                       long oldestPendingRepairAgeMillis, int allocatedBlocks, int slabCount,
                       long mailboxRejected, long endpointDropped, long askTimeouts, int tombstones,
                       WireStoreStats store) {
+        public WireHealth {
+            checkNodeId(nodeId);
+            if (deadPeerIds.size() > Codec.MAX_HEALTH_PEERS) {
+                throw new IllegalArgumentException("dead peer list exceeds "
+                        + Codec.MAX_HEALTH_PEERS + " entries: " + deadPeerIds.size());
+            }
+            for (String peerId : deadPeerIds) {
+                checkNodeId(peerId);
+            }
+        }
     }
 
     record WireStoreStats(long keys, long bytes, int shards, int readyShards, int syncShards,
                           int replicas, long deltasOut, long deltasDropped, long hints,
                           long hintBytes, long repairs, long repairAgeMillis, long digestBytes,
                           long collections, long indexBytes, long sweeps, int liveNodes) {
+    }
+
+    private static void checkNodeId(String nodeId) {
+        int length = Utf8.encodedLength(nodeId);
+        if (length > Codec.MAX_NODE_ID_BYTES) {
+            throw new IllegalArgumentException("node or peer id exceeds "
+                    + Codec.MAX_NODE_ID_BYTES + " UTF-8 bytes: " + length);
+        }
     }
 
     // ---- Store (CRDT store plane) ----
