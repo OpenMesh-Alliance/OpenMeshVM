@@ -10,12 +10,14 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
@@ -23,6 +25,7 @@ import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
@@ -74,6 +77,8 @@ public final class OpenMeshNode implements AutoCloseable {
      * larger epoch, but an arbitrary jump would let one placement outrank every later move.
      */
     private static final long MAX_EPOCH_STEP = 1_000_000L;
+    /** Most health probes in flight on this node; cluster fan-out and direct callers share it. */
+    private static final int MAX_PENDING_HEALTH_REQUESTS = 64;
     private static final long LAG_WARNING_INTERVAL_NANOS = TimeUnit.SECONDS.toNanos(5);
     private volatile long lastLagWarningNanos;
 
@@ -118,6 +123,10 @@ public final class OpenMeshNode implements AutoCloseable {
     private final Map<ActorId, ReplicaData> replicas = new ConcurrentHashMap<>();
     private final Map<Long, PendingReply> pendingReplies = new ConcurrentHashMap<>();
     private final Map<Long, PendingAsk> pendingAsks = new ConcurrentHashMap<>();
+    private final AtomicInteger pendingHealthRequests = new AtomicInteger();
+    private final Object healthPoolLock = new Object();
+    private ExecutorService healthPool;
+    private boolean healthPoolShutdown;
     private final Map<AskKey, PendingRemoteAsk> remoteAsks = new ConcurrentHashMap<>();
     private final Map<AskKey, CachedAskReply> askReplies = new LinkedHashMap<>();
     private long askReplyBytes;
@@ -1184,6 +1193,158 @@ public final class OpenMeshNode implements AutoCloseable {
                 store == null ? null : store.stats());
     }
 
+    /**
+     * Queries another member's current {@link NodeHealth}.
+     *
+     * <p>An unknown node, a self probe that names this node, or an unreachable transport yields
+     * {@link Optional#empty()}; a peer that was sent the request but did not answer throws
+     * {@link HealthTimeoutException}. There is deliberately no liveness shortcut: a
+     * connected-but-silent peer is a timeout, not an absent node.</p>
+     *
+     * @param nodeId  the member to ask
+     * @param timeout how long to wait for the reply
+     * @return the peer's snapshot, or empty when it cannot answer
+     * @throws IllegalArgumentException for a negative or zero timeout
+     * @throws HealthTimeoutException  when the peer stays silent past the deadline
+     * @throws IllegalStateException   when this node is not running or 64 probes are already
+     *                                 in flight
+     */
+    public Optional<NodeHealth> remoteHealth(String nodeId, Duration timeout) {
+        Objects.requireNonNull(nodeId, "nodeId");
+        Objects.requireNonNull(timeout, "timeout");
+        if (timeout.isZero() || timeout.isNegative()) {
+            throw new IllegalArgumentException("timeout must be positive");
+        }
+        if (!isMember(nodeId)) {
+            return Optional.empty();
+        }
+        if (nodeId.equals(selfId)) {
+            return Optional.of(health());
+        }
+        ensureStarted();
+        if (pendingHealthRequests.incrementAndGet() > MAX_PENDING_HEALTH_REQUESTS) {
+            pendingHealthRequests.decrementAndGet();
+            throw new IllegalStateException("too many pending health requests");
+        }
+        try {
+            long requestId = requestIds.incrementAndGet();
+            CompletableFuture<WireMessage> future = new CompletableFuture<>();
+            pendingReplies.put(requestId, new PendingReply(future, nodeId));
+            try {
+                if (!send(nodeId, new WireMessage.HealthRequest(requestId, nodeId))) {
+                    return Optional.empty();
+                }
+                WireMessage reply;
+                try {
+                    reply = awaitReply(future, timeout, "health " + nodeId);
+                } catch (IllegalStateException e) {
+                    if (e.getCause() instanceof TimeoutException) {
+                        throw new HealthTimeoutException("health of " + nodeId + " timed out", e);
+                    }
+                    throw e;
+                }
+                if (!(reply instanceof WireMessage.HealthReply healthReply) || !healthReply.ok()) {
+                    return Optional.empty();
+                }
+                if (!healthReply.nodeId().equals(nodeId)) {
+                    LOG.log(System.Logger.Level.DEBUG,
+                            "[" + selfId + "] ignoring health reply for " + nodeId
+                                    + " claiming " + TcpTransport.displayId(healthReply.nodeId()));
+                    return Optional.empty();
+                }
+                WireMessage.WireHealth wire = healthReply.health();
+                if (wire == null) {
+                    return Optional.empty();
+                }
+                return Optional.of(HealthWire.fromWire(wire));
+            } finally {
+                pendingReplies.remove(requestId);
+            }
+        } finally {
+            pendingHealthRequests.decrementAndGet();
+        }
+    }
+
+    /**
+     * Reads this node's health plus every configured peer's, in parallel under one deadline.
+     *
+     * <p>Peer failures are omitted rather than fatal, so a cluster with an unreachable or silent
+     * member still returns the reachable nodes (always including this one).</p>
+     *
+     * @throws IllegalArgumentException for a negative or zero timeout
+     * @throws IllegalStateException   when this node is not running
+     */
+    public Map<String, NodeHealth> clusterHealth(Duration timeout) {
+        Objects.requireNonNull(timeout, "timeout");
+        if (timeout.isZero() || timeout.isNegative()) {
+            throw new IllegalArgumentException("timeout must be positive");
+        }
+        ensureStarted();
+        Map<String, NodeHealth> result = new LinkedHashMap<>();
+        result.put(selfId, health());
+        List<String> peers = new ArrayList<>();
+        for (String peer : peerIds) {
+            if (!peer.equals(selfId)) {
+                peers.add(peer);
+            }
+        }
+        if (peers.isEmpty()) {
+            return result;
+        }
+        ExecutorService pool = healthPool();
+        long deadline = System.nanoTime() + timeout.toNanos();
+        List<Map.Entry<String, Future<Optional<NodeHealth>>>> queries = new ArrayList<>(peers.size());
+        for (String peer : peers) {
+            try {
+                queries.add(Map.entry(peer,
+                        pool.<Optional<NodeHealth>>submit(() -> remoteHealth(peer, timeout))));
+            } catch (RejectedExecutionException e) {
+                // The pool is shutting down; the remaining peers are absent, not fatal.
+                break;
+            }
+        }
+        for (Map.Entry<String, Future<Optional<NodeHealth>>> query : queries) {
+            long remaining = deadline - System.nanoTime();
+            if (remaining <= 0) {
+                query.getValue().cancel(true);
+                continue;
+            }
+            try {
+                query.getValue().get(remaining, TimeUnit.NANOSECONDS)
+                        .ifPresent(health -> result.put(query.getKey(), health));
+            } catch (TimeoutException e) {
+                query.getValue().cancel(true);
+            } catch (CancellationException e) {
+                // Cancelled above or by shutdown: the peer is omitted.
+            } catch (ExecutionException e) {
+                LOG.log(System.Logger.Level.DEBUG,
+                        "[" + selfId + "] health of " + query.getKey() + " failed: " + e.getCause());
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                query.getValue().cancel(true);
+                break;
+            }
+        }
+        return result;
+    }
+
+    /** Lazily creates the two-thread pool used to fan a cluster health request out. */
+    private ExecutorService healthPool() {
+        synchronized (healthPoolLock) {
+            if (healthPoolShutdown) {
+                throw new IllegalStateException("node is closed");
+            }
+            if (healthPool == null) {
+                healthPool = Executors.newFixedThreadPool(2, runnable -> {
+                    Thread thread = new Thread(runnable, "openmesh-" + selfId + "-health");
+                    thread.setDaemon(true);
+                    return thread;
+                });
+            }
+            return healthPool;
+        }
+    }
+
     /** Announces `LEAVE`, stops all tasks, closes the transport, and releases state. */
     @Override
     public void close() {
@@ -1226,6 +1387,15 @@ public final class OpenMeshNode implements AutoCloseable {
         timer.shutdownNow();
         replicationTimer.shutdownNow();
         listenerExecutor.shutdownNow();
+        ExecutorService health;
+        synchronized (healthPoolLock) {
+            healthPoolShutdown = true;
+            health = healthPool;
+            healthPool = null;
+        }
+        if (health != null) {
+            health.shutdownNow();
+        }
         if (storeTimer != null) {
             storeTimer.shutdownNow();
         }
@@ -1774,9 +1944,11 @@ public final class OpenMeshNode implements AutoCloseable {
         }
         if (message instanceof WireMessage.Query
                 || message instanceof WireMessage.Move
-                || message instanceof WireMessage.Flush) {
+                || message instanceof WireMessage.Flush
+                || message instanceof WireMessage.HealthRequest) {
             // Control requests may wait on an actor lock. Keep them on their own bounded
-            // per-peer queue so they cannot block tells and cannot grow without limit.
+            // per-peer queue so they cannot block tells and cannot grow without limit. A
+            // health probe belongs here too, so a busy mailbox cannot delay the answer.
             SerialExecutor controls = controlQueues.computeIfAbsent(from,
                     ignored -> new SerialExecutor(actorExecutor, maxInboundQueue,
                             maxInboundQueueBytes, "[" + selfId + "] control:" + from + " "));
@@ -1980,6 +2152,8 @@ public final class OpenMeshNode implements AutoCloseable {
                 case WireMessage.QueryReply reply -> completeReply(reply.requestId(), from, reply);
                 case WireMessage.Flush flush -> onFlushRequest(from, flush);
                 case WireMessage.FlushReply reply -> completeReply(reply.requestId(), from, reply);
+                case WireMessage.HealthRequest request -> onHealthRequest(from, request);
+                case WireMessage.HealthReply reply -> completeReply(reply.requestId(), from, reply);
                 case WireMessage.Heartbeat ignored -> {
                 }
                 case WireMessage.Placement ignored -> {
@@ -2005,11 +2179,6 @@ public final class OpenMeshNode implements AutoCloseable {
                 case WireMessage.StoreStateAck ignored -> storeFallthrough(message);
                 case WireMessage.StoreRangeSync ignored -> storeFallthrough(message);
                 case WireMessage.StoreRangeSyncAck ignored -> storeFallthrough(message);
-                // Remote-health frames are answered by the health path, not the actor handler.
-                case WireMessage.HealthRequest ignored -> {
-                }
-                case WireMessage.HealthReply ignored -> {
-                }
                 case WireMessage.StoreOpId ignored -> {
                 }
                 case WireMessage.StoreKeyDigestEntry ignored -> {
@@ -2877,6 +3046,17 @@ public final class OpenMeshNode implements AutoCloseable {
     private static boolean flushIsDurable(ActorCell cell, long version) {
         return cell.replicaSynced() && cell.lastAckedVersion() >= version
                 && !cell.hasUnsyncedMailbox();
+    }
+
+    /** Answers a health probe only when it names this node; otherwise returns a typed failure. */
+    private void onHealthRequest(String from, WireMessage.HealthRequest request) {
+        if (!request.nodeId().equals(selfId)) {
+            send(from, new WireMessage.HealthReply(request.requestId(), false, selfId,
+                    "not this node", null));
+            return;
+        }
+        send(from, new WireMessage.HealthReply(request.requestId(), true, selfId, "",
+                HealthWire.toWire(health())));
     }
 
     private void completeReply(long requestId, String from, WireMessage reply) {

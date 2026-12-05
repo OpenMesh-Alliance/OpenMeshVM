@@ -177,7 +177,8 @@ askTimeouts, tombstones, store. `store` is a presence byte followed by keys, byt
 readyShards, syncShards, replicas, deltasOut, deltasDropped, hints, hintBytes, repairs,
 repairAgeMillis, digestBytes, collections, indexBytes, sweeps, liveNodes; the byte is 0 when the
 store is disabled. Node and peer ids are limited to 255 UTF-8 bytes, and a reply carries at most
-1024 dead peer ids; inbound values beyond either bound are rejected before allocation.
+1024 dead peer ids; both bounds are enforced when encoding and when decoding, so a value beyond
+either bound is rejected before allocation.
 
 A mailbox is encoded as `int count`, then per message: `long messageId`, `string sender`, `bytes payload`. Ask messages are owner-local and are never encoded into a mailbox snapshot (§12.1). Sender ids are limited to 128 characters and their UTF-8 bytes count toward the mailbox byte budget alongside the payload, both for a live mailbox and for a stored replica. Continuous replication is skipped while the mailbox is non-empty, so it cannot erase a flushed mailbox; once the mailbox drains, the owner sends the new state with an empty mailbox. A `STATE_SYNC` with `mailboxIncluded = false` keeps the replica's existing mailbox, and the replica ignores it when the mailbox version does not match. Every state sync carries a unique `snapshotId`, echoed by `STATE_ACK`; a flush completes only when the ack names the snapshot that included its mailbox.
 
@@ -550,3 +551,34 @@ sharded, replicated CRDT keyspace (map/list/counter/register/set) with its own f
 (23-35); it is separate from actor state and survives independently. There is no
 watch/subscribe or pub/sub feed in v0.1. LiveView session state stays in the actor; shared
 state can use the store when the host enables it.
+
+### 12.9 Remote health
+
+- `remoteHealth(String nodeId, Duration timeout)` returns `Optional<NodeHealth>` for a configured
+  member. An id that names this node returns `health()` without a round trip; an id that is not a
+  configured member returns `Optional.empty()`. A zero or negative timeout is
+  `IllegalArgumentException`; a remote probe on a node that is not running is
+  `IllegalStateException`.
+- A send that cannot reach the peer returns `Optional.empty()`. A request that was sent but got
+  no reply within the caller's timeout throws `HealthTimeoutException`; it is **not** reported as
+  absent. There is deliberately no liveness shortcut: a connected-but-silent peer must time out.
+  A failed reply (`ok = false`), a missing snapshot, or a reply whose `nodeId` is not the
+  requested peer yields `Optional.empty()` and never resolves the call with another node's data.
+- The node keeps at most 64 health probes in flight across direct calls and cluster fan-out. A
+  65th concurrent probe fails fast with `IllegalStateException("too many pending health
+  requests")`. Every outcome removes its pending entry and releases its permit.
+- `clusterHealth(Duration timeout)` queries this node plus every configured peer in parallel on a
+  lazy two-thread daemon pool under one shared deadline. It always includes this node's
+  `health()`; unreachable, failed, and silent peers are omitted rather than fatal, so an
+  all-peer timeout returns just this node. The pool is shut down by `node.close()`.
+- The request handler answers only when `HealthRequest.nodeId` names the receiving node;
+  otherwise it replies `ok = false, error = "not this node"`. Health requests travel on the
+  per-peer control queue, so a busy mailbox cannot delay the answer, and replies complete only
+  the pending request registered for that peer.
+- Health values from a peer are untrusted input. `HEALTH_REPLY` uses the codec's bounded node-id
+  and peer-list reads (§3.1), and the runtime re-checks the node id and treats a missing or
+  inconsistent snapshot as an empty result before it becomes a `NodeHealth`.
+- Acceptance: `RemoteHealthTest` proves a two-node read and cluster aggregate, the
+  unknown-node empty result, the silent-peer timeout with permit release, and omission of a
+  silent peer; `CodecTest` proves a raw reply with more than 1024 dead peer ids is rejected by
+  the decoder.

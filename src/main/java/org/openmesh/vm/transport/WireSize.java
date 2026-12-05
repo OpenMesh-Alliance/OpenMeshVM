@@ -53,6 +53,7 @@ public final class WireSize {
             case WireMessage.Delete delete -> 48 + utf8(delete.actor().value());
             case WireMessage.DeleteReply reply -> 24 + utf8(reply.error());
             case WireMessage.HealthRequest request -> 32 + utf8(request.nodeId());
+            // The 1024-byte health allowance assumes short peer ids; it is an estimate only.
             case WireMessage.HealthReply reply -> 32 + utf8(reply.nodeId()) + utf8(reply.error())
                     + (reply.health() == null ? 0 : 1024);
             case WireMessage.StoreHello hello -> 32 + utf8(hello.nodeId())

@@ -182,6 +182,24 @@ Store frames are types 23-35 on the same transport. The store has no watch/subsc
 change feed in v0.1; poll or use an actor for notifications. Actor state and store state
 are independent: a store write is not covered by an actor `flush`.
 
+## Remote health (v0.1)
+
+`remoteHealth` reads one member's `NodeHealth`; `clusterHealth` asks every configured peer in
+parallel and returns the reachable ones, always including this node. The health frames are types
+40-41 on protocol 3.
+
+```java
+Optional<NodeHealth> b = node.remoteHealth("b", Duration.ofSeconds(1));
+Map<String, NodeHealth> cluster = node.clusterHealth(Duration.ofSeconds(1));
+cluster.forEach((id, health) -> System.out.println(id + " actors=" + health.localActors()));
+```
+
+- A peer that is unreachable, answers `ok=false`, or replies with the wrong node id is omitted
+  (`remoteHealth` returns empty). A peer that was sent the request but stays silent throws
+  `HealthTimeoutException`; it is never silently reported as absent.
+- At most 64 health probes are in flight per node; a 65th concurrent call fails fast.
+- Remote values are untrusted: the codec bounds node ids and peer lists before allocation.
+
 Install the logging format once from the embedding entry point (`org.openmesh.vm.runtime.NodeLogging`). Without it the runtime still logs through `java.util.logging`, but the default formatter localizes level names and timestamps on non-English JVMs.
 
 Behaviors must be stateless. The following is correct:
@@ -296,7 +314,7 @@ The wire format is documented in the spec (§3.1). Frames are hand-encoded; the 
 - One replica per actor; no rebalancing when nodes join. If the replica dies, the owner picks another live node or, without one, stays unreplicated (`flush` then fails and logs a warning).
 - `ask` is at-least-once: a timeout means the outcome is unknown, and a retry after failover can apply an event twice. A queued ask is owner-local and is lost on failover. Non-idempotent events need an application id.
 - Deletion tombstones expire after `directoryTombstoneTtl`; a node partitioned longer can resurrect an old placement. Session ids should be random and never reused.
-- Protocol 2 rejects mixed-version clusters; there is no rolling upgrade.
+- Protocol 3 rejects mixed-version clusters; there is no rolling upgrade.
 - The cluster store is opt-in (`Builder.store(StoreOptions)`) and separate from actor state; there is no watch/subscribe or pub/sub, and `flush` does not cover store writes.
 - Best-effort deduplication; duplicates are allowed after failover.
 - Actor behavior types must be registered on every node before promotion.

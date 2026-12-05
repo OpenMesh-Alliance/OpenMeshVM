@@ -144,6 +144,22 @@ class CodecTest {
     }
 
     @Test
+    void decodeRejectsAnOversizedPeerCountWithoutTheConstructor() {
+        WireMessage.WireHealth health = new WireMessage.WireHealth("b", true, false,
+                0, 0, 0, 0, 0, 0, List.of(), 0L, 0, 0L, 0, 0, 0, 0, 0L,
+                0, 0, 0, 0, 0L, 0L, 0L, 0L, 0L, 0, 0L, 0, 0, 0L, 0L, 0L, 0, null);
+        byte[] payload = Codec.encode(new WireMessage.HealthReply(1L, true, "b", "", health));
+        // Only the decoder sees this frame; the record constructor never runs. The count sits
+        // after type(1), requestId(8), ok(1), reply id "b"(5), error ""(4), presence(1),
+        // health id "b"(5), started/closed(2), and the six ints before the peer list.
+        int peerCountOffset = 1 + Long.BYTES + 1 + Integer.BYTES + 1 + Integer.BYTES
+                + 1 + Integer.BYTES + 1 + 2 + 6 * Integer.BYTES;
+        java.nio.ByteBuffer.wrap(payload).putInt(peerCountOffset, 1025);
+
+        assertThrows(ProtocolException.class, () -> Codec.decode(payload));
+    }
+
+    @Test
     void writeFrameProducesTheSameBytesAsEncode() throws Exception {
         WireMessage message = new WireMessage.QueryReply(7, true, ActorId.of("actor"), "node-a",
                 2, 3, new byte[] {1, 2, 3}, 4);

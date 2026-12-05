@@ -1,0 +1,130 @@
+package org.openmesh.vm.runtime;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
+import java.io.IOException;
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.time.Duration;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
+import org.junit.jupiter.api.Test;
+import org.openmesh.vm.TestFrames;
+import org.openmesh.vm.TestPeer;
+import org.openmesh.vm.TestSupport;
+import org.openmesh.vm.demo.CounterActor;
+import org.openmesh.vm.transport.WireMessage;
+
+class RemoteHealthTest {
+
+    @Test
+    void aNodeReadsAnotherNodesHealth() throws Exception {
+        int portA = TestSupport.freePort();
+        int portB = TestSupport.freePort();
+        try (OpenMeshNode a = TestSupport.counterNode("a", portA)
+                     .peer("b", "127.0.0.1", portB).build();
+             OpenMeshNode b = TestSupport.counterNode("b", portB)
+                     .peer("a", "127.0.0.1", portA).build()) {
+            a.start();
+            b.start();
+            TestSupport.awaitContact(a, "b");
+            b.createActor("counter-1", CounterActor.TYPE, false);
+
+            NodeHealth remote = a.remoteHealth("b", Duration.ofSeconds(5)).orElseThrow();
+            assertEquals("b", remote.nodeId());
+            assertTrue(remote.started());
+            assertEquals(1, remote.localActors());
+
+            Map<String, NodeHealth> cluster = a.clusterHealth(Duration.ofSeconds(5));
+            assertEquals(Set.of("a", "b"), cluster.keySet());
+            assertEquals(1, cluster.get("b").localActors());
+        }
+    }
+
+    @Test
+    void anUnknownNodeIsEmpty() {
+        try (OpenMeshNode a = TestSupport.counterNode("a", 0).build()) {
+            a.start();
+            assertTrue(a.remoteHealth("nope", Duration.ofSeconds(1)).isEmpty());
+        }
+    }
+
+    @Test
+    void aSilentPeerTimesOutAndReleasesItsPermit() throws Exception {
+        int probePort = TestSupport.freePort();
+        try (SilentPeer probe = new SilentPeer(probePort);
+             OpenMeshNode a = TestSupport.counterNode("a", 0)
+                     .failureTimeout(Duration.ofSeconds(5))
+                     .peer("probe", "127.0.0.1", probePort).build()) {
+            a.start();
+            TestSupport.awaitContact(a, "probe");
+            assertThrows(HealthTimeoutException.class,
+                    () -> a.remoteHealth("probe", Duration.ofMillis(200)));
+            // A second call must time out again, not fail fast on a leaked permit.
+            assertThrows(HealthTimeoutException.class,
+                    () -> a.remoteHealth("probe", Duration.ofMillis(200)));
+        }
+    }
+
+    @Test
+    void clusterHealthOmitsASilentPeer() throws Exception {
+        int probePort = TestSupport.freePort();
+        try (OpenMeshNode a = TestSupport.counterNode("a", 0)
+                .peer("probe", "127.0.0.1", probePort).build()) {
+            a.start();
+            try (TestPeer probe = TestPeer.connect("probe", a.port())) {
+                probe.send(new WireMessage.Heartbeat("probe", 1L));
+                TestSupport.awaitContact(a, "probe");
+
+                Map<String, NodeHealth> cluster = a.clusterHealth(Duration.ofMillis(300));
+
+                assertEquals(Set.of("a"), cluster.keySet());
+                assertEquals("a", cluster.get("a").nodeId());
+            }
+        }
+    }
+}
+
+/** A listening peer that completes the handshake, stays alive, and answers no frames. */
+final class SilentPeer implements AutoCloseable {
+
+    private final ServerSocket server;
+    private final AtomicBoolean running = new AtomicBoolean(true);
+
+    SilentPeer(int port) throws IOException {
+        server = new ServerSocket(port, 1, InetAddress.getLoopbackAddress());
+        Thread.ofPlatform().daemon().start(() -> {
+            try (Socket socket = server.accept();
+                 DataInputStream in = new DataInputStream(socket.getInputStream());
+                 DataOutputStream out = new DataOutputStream(socket.getOutputStream())) {
+                TestFrames.writeFrame(out, new WireMessage.Hello("probe"));
+                TestFrames.readFrame(in);                       // the node's HELLO
+                Thread.ofPlatform().daemon().start(() -> {      // stay alive, answer nothing
+                    while (running.get()) {
+                        try {
+                            TestFrames.writeFrame(out, new WireMessage.Heartbeat("probe", 1L));
+                            Thread.sleep(100);
+                        } catch (Exception stop) {
+                            return;
+                        }
+                    }
+                });
+                while (in.read() != -1) {                       // health requests are ignored
+                }
+            } catch (IOException ignored) {
+            }
+        });
+    }
+
+    @Override
+    public void close() throws IOException {
+        running.set(false);
+        server.close();
+    }
+}
