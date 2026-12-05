@@ -1204,7 +1204,8 @@ public final class OpenMeshNode implements AutoCloseable {
      *
      * @param nodeId  the member to ask
      * @param timeout how long to wait for the reply
-     * @return the peer's snapshot, or empty when it cannot answer
+     * @return the peer's snapshot, or empty when the request was refused, the peer reported
+     *         failure, or the reply was not a valid snapshot for the named peer
      * @throws IllegalArgumentException for a negative or zero timeout
      * @throws HealthTimeoutException  when the peer stays silent past the deadline
      * @throws IllegalStateException   when this node is not running or 64 probes are already
@@ -1216,13 +1217,13 @@ public final class OpenMeshNode implements AutoCloseable {
         if (timeout.isZero() || timeout.isNegative()) {
             throw new IllegalArgumentException("timeout must be positive");
         }
+        ensureStarted();
         if (!isMember(nodeId)) {
             return Optional.empty();
         }
         if (nodeId.equals(selfId)) {
             return Optional.of(health());
         }
-        ensureStarted();
         if (pendingHealthRequests.incrementAndGet() > MAX_PENDING_HEALTH_REQUESTS) {
             pendingHealthRequests.decrementAndGet();
             throw new IllegalStateException("too many pending health requests");
@@ -1272,6 +1273,11 @@ public final class OpenMeshNode implements AutoCloseable {
         }
     }
 
+    /** Test hook: health probes currently holding one of the 64 permits. */
+    int pendingHealthRequestCount() {
+        return pendingHealthRequests.get();
+    }
+
     /**
      * Reads this node's health plus every configured peer's, in parallel under one deadline.
      *
@@ -1302,15 +1308,18 @@ public final class OpenMeshNode implements AutoCloseable {
         long deadline = System.nanoTime() + timeout.toNanos();
         List<Map.Entry<String, Future<Optional<NodeHealth>>>> queries = new ArrayList<>(peers.size());
         for (String peer : peers) {
+            // Each probe gets only the budget left on the shared deadline, never a fresh timeout.
+            Duration budget = Duration.ofNanos(Math.max(1L, deadline - System.nanoTime()));
             try {
                 queries.add(Map.entry(peer,
-                        pool.<Optional<NodeHealth>>submit(() -> remoteHealth(peer, timeout))));
+                        pool.<Optional<NodeHealth>>submit(() -> remoteHealth(peer, budget))));
             } catch (RejectedExecutionException e) {
                 // The pool is shutting down; the remaining peers are absent, not fatal.
                 break;
             }
         }
-        for (Map.Entry<String, Future<Optional<NodeHealth>>> query : queries) {
+        for (int i = 0; i < queries.size(); i++) {
+            Map.Entry<String, Future<Optional<NodeHealth>>> query = queries.get(i);
             long remaining = deadline - System.nanoTime();
             if (remaining <= 0) {
                 // A peer that answered before a slow peer consumed the deadline must still count;
@@ -1330,11 +1339,19 @@ public final class OpenMeshNode implements AutoCloseable {
                         "[" + selfId + "] health of " + query.getKey() + " failed: " + e.getCause());
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
-                query.getValue().cancel(true);
+                cancelRemaining(queries, i);
                 break;
             }
         }
         return result;
+    }
+
+    /** Cancels every probe from {@code from} onward; used when the caller is interrupted. */
+    private static void cancelRemaining(
+            List<Map.Entry<String, Future<Optional<NodeHealth>>>> queries, int from) {
+        for (int i = from; i < queries.size(); i++) {
+            queries.get(i).getValue().cancel(true);
+        }
     }
 
     /** Takes a finished answer after the shared deadline; cancels the future only if it runs. */
@@ -1359,14 +1376,15 @@ public final class OpenMeshNode implements AutoCloseable {
         }
     }
 
-    /** Lazily creates the two-thread pool used to fan a cluster health request out. */
+    /** Lazily creates the fan-out pool, sized to the configured membership (2-8 threads). */
     private ExecutorService healthPool() {
         synchronized (healthPoolLock) {
             if (healthPoolShutdown) {
                 throw new IllegalStateException("node is closed");
             }
             if (healthPool == null) {
-                healthPool = Executors.newFixedThreadPool(2, runnable -> {
+                int threads = Math.min(8, Math.max(2, peerIds.size()));
+                healthPool = Executors.newFixedThreadPool(threads, runnable -> {
                     Thread thread = new Thread(runnable, "openmesh-" + selfId + "-health");
                     thread.setDaemon(true);
                     return thread;
@@ -1414,10 +1432,6 @@ public final class OpenMeshNode implements AutoCloseable {
         if (store != null) {
             store.close();
         }
-        transport.close();
-        timer.shutdownNow();
-        replicationTimer.shutdownNow();
-        listenerExecutor.shutdownNow();
         ExecutorService health;
         synchronized (healthPoolLock) {
             healthPoolShutdown = true;
@@ -1427,6 +1441,10 @@ public final class OpenMeshNode implements AutoCloseable {
         if (health != null) {
             health.shutdownNow();
         }
+        transport.close();
+        timer.shutdownNow();
+        replicationTimer.shutdownNow();
+        listenerExecutor.shutdownNow();
         if (storeTimer != null) {
             storeTimer.shutdownNow();
         }

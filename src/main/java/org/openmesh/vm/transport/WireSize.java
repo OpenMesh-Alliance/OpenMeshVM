@@ -53,9 +53,8 @@ public final class WireSize {
             case WireMessage.Delete delete -> 48 + utf8(delete.actor().value());
             case WireMessage.DeleteReply reply -> 24 + utf8(reply.error());
             case WireMessage.HealthRequest request -> 32 + utf8(request.nodeId());
-            // The 1024-byte health allowance assumes short peer ids; it is an estimate only.
             case WireMessage.HealthReply reply -> 32 + utf8(reply.nodeId()) + utf8(reply.error())
-                    + (reply.health() == null ? 0 : 1024);
+                    + (reply.health() == null ? 0 : health(reply.health()));
             case WireMessage.StoreHello hello -> 32 + utf8(hello.nodeId())
                     + 4L * hello.codecIds().size();
             case WireMessage.StoreOp op -> 32 + storeOpId(op.opId())
@@ -90,6 +89,19 @@ public final class WireSize {
 
     private static long storeOpId(WireMessage.StoreOpId opId) {
         return 16 + utf8(opId.nodeId());
+    }
+
+    /** Scalar overhead plus every variable-length string a health snapshot retains. */
+    private static long health(WireMessage.WireHealth health) {
+        long bytes = 256; // scalar fields, presence byte, and the peer-count prefix
+        bytes += utf8(health.nodeId());
+        for (String peerId : health.deadPeerIds()) {
+            bytes += utf8(peerId);
+        }
+        if (health.store() != null) {
+            bytes += 128; // 17 scalar store fields plus its presence byte
+        }
+        return bytes;
     }
 
     private static long keys(List<byte[]> keys) {

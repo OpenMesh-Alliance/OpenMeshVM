@@ -568,7 +568,8 @@ state can use the store when the host enables it.
   65th concurrent probe fails fast with `IllegalStateException("too many pending health
   requests")`. Every outcome removes its pending entry and releases its permit.
 - `clusterHealth(Duration timeout)` queries this node plus every configured peer in parallel on a
-  lazy two-thread daemon pool under one shared deadline. It always includes this node's
+  lazy daemon pool sized to the membership (2-8 threads) under one shared deadline; each probe
+  gets only the time left on that deadline. It always includes this node's
   `health()`; unreachable, failed, and silent peers are omitted rather than fatal, so an
   all-peer timeout returns just this node. The pool is shut down by `node.close()`.
 - The request handler answers only when `HealthRequest.nodeId` names the receiving node;
@@ -576,8 +577,10 @@ state can use the store when the host enables it.
   per-peer control queue, so a busy mailbox cannot delay the answer, and replies complete only
   the pending request registered for that peer.
 - Health values from a peer are untrusted input. `HEALTH_REPLY` uses the codec's bounded node-id
-  and peer-list reads (§3.1), and the runtime re-checks the node id and treats a missing or
-  inconsistent snapshot as an empty result before it becomes a `NodeHealth`.
+  and peer-list reads (§3.1). `remoteHealth` returns empty for a missing snapshot, an envelope
+  `nodeId` that differs from the requested peer, an inner `wire.nodeId` that differs, or
+  `ok = false`. Schema-consistency checks (negative counts, surprising list sizes) are deferred to
+  the telemetry slice.
 - Acceptance: `RemoteHealthTest` proves a two-node read and cluster aggregate, the
   unknown-node empty result, the silent-peer timeout with permit release, and omission of a
   silent peer; `CodecTest` proves a raw reply with more than 1024 dead peer ids is rejected by

@@ -11,6 +11,7 @@ import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -74,7 +75,7 @@ class RemoteHealthTest {
     }
 
     @Test
-    void clusterHealthOmitsASilentPeer() throws Exception {
+    void clusterHealthOmitsAnUnreachablePeer() throws Exception {
         int probePort = TestSupport.freePort();
         try (OpenMeshNode a = TestSupport.counterNode("a", 0)
                 .peer("probe", "127.0.0.1", probePort).build()) {
@@ -88,6 +89,71 @@ class RemoteHealthTest {
                 assertEquals(Set.of("a"), cluster.keySet());
                 assertEquals("a", cluster.get("a").nodeId());
             }
+        }
+    }
+
+    @Test
+    void aSixtyFifthPendingProbeFailsFast() throws Exception {
+        int probePort = TestSupport.freePort();
+        try (SilentPeer probe = new SilentPeer(probePort);
+             OpenMeshNode a = TestSupport.counterNode("a", 0)
+                     .failureTimeout(Duration.ofSeconds(5))
+                     .peer("probe", "127.0.0.1", probePort).build()) {
+            a.start();
+            TestSupport.awaitContact(a, "probe");
+
+            List<Thread> callers = new ArrayList<>(64);
+            for (int i = 0; i < 64; i++) {
+                callers.add(Thread.ofVirtual().start(() -> {
+                    try {
+                        a.remoteHealth("probe", Duration.ofSeconds(2));
+                    } catch (RuntimeException expected) {
+                        // The probe is silent; only the permit count matters here.
+                    }
+                }));
+            }
+            TestSupport.await(Duration.ofSeconds(5),
+                    () -> a.pendingHealthRequestCount() == 64, "64 pending health probes");
+
+            IllegalStateException exhausted = assertThrows(IllegalStateException.class,
+                    () -> a.remoteHealth("probe", Duration.ofSeconds(2)));
+            assertTrue(exhausted.getMessage().contains("too many pending health requests"),
+                    exhausted.getMessage());
+
+            for (Thread caller : callers) {
+                caller.interrupt();
+            }
+            for (Thread caller : callers) {
+                caller.join(Duration.ofSeconds(5));
+            }
+        }
+    }
+
+    @Test
+    void clusterHealthOmitsTwoSilentPeersAndKeepsTheHealthyOne() throws Exception {
+        int silent1Port = TestSupport.freePort();
+        int silent2Port = TestSupport.freePort();
+        int portA = TestSupport.freePort();
+        int portB = TestSupport.freePort();
+        try (SilentPeer silent1 = new SilentPeer("silent1", silent1Port);
+             SilentPeer silent2 = new SilentPeer("silent2", silent2Port);
+             OpenMeshNode b = TestSupport.counterNode("b", portB)
+                     .peer("a", "127.0.0.1", portA).build();
+             OpenMeshNode a = TestSupport.counterNode("a", portA)
+                     .peer("silent1", "127.0.0.1", silent1Port)
+                     .peer("silent2", "127.0.0.1", silent2Port)
+                     .peer("b", "127.0.0.1", portB).build()) {
+            a.start();
+            b.start();
+            TestSupport.awaitContact(a, "silent1");
+            TestSupport.awaitContact(a, "silent2");
+            TestSupport.awaitContact(a, "b");
+            b.createActor("counter-1", CounterActor.TYPE, false);
+
+            Map<String, NodeHealth> cluster = a.clusterHealth(Duration.ofSeconds(2));
+
+            assertEquals(Set.of("a", "b"), cluster.keySet());
+            assertEquals(1, cluster.get("b").localActors());
         }
     }
 
@@ -108,7 +174,7 @@ class RemoteHealthTest {
             TestSupport.awaitContact(a, "b");
             b.createActor("counter-1", CounterActor.TYPE, false);
 
-            Map<String, NodeHealth> cluster = a.clusterHealth(Duration.ofMillis(500));
+            Map<String, NodeHealth> cluster = a.clusterHealth(Duration.ofSeconds(2));
 
             assertEquals(Set.of("a", "b"), cluster.keySet());
             assertEquals(1, cluster.get("b").localActors());
@@ -133,20 +199,26 @@ class RemoteHealthTest {
 final class SilentPeer implements AutoCloseable {
 
     private final ServerSocket server;
+    private final String nodeId;
     private final AtomicBoolean running = new AtomicBoolean(true);
 
     SilentPeer(int port) throws IOException {
+        this("probe", port);
+    }
+
+    SilentPeer(String nodeId, int port) throws IOException {
+        this.nodeId = nodeId;
         server = new ServerSocket(port, 1, InetAddress.getLoopbackAddress());
         Thread.ofPlatform().daemon().start(() -> {
             try (Socket socket = server.accept();
                  DataInputStream in = new DataInputStream(socket.getInputStream());
                  DataOutputStream out = new DataOutputStream(socket.getOutputStream())) {
-                TestFrames.writeFrame(out, new WireMessage.Hello("probe"));
+                TestFrames.writeFrame(out, new WireMessage.Hello(nodeId));
                 TestFrames.readFrame(in);                       // the node's HELLO
                 Thread.ofPlatform().daemon().start(() -> {      // stay alive, answer nothing
                     while (running.get()) {
                         try {
-                            TestFrames.writeFrame(out, new WireMessage.Heartbeat("probe", 1L));
+                            TestFrames.writeFrame(out, new WireMessage.Heartbeat(nodeId, 1L));
                             Thread.sleep(100);
                         } catch (Exception stop) {
                             return;

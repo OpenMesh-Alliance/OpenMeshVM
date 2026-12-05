@@ -1,6 +1,6 @@
 # Intent: OpenMeshVM
 
-Status: confirmed (2026-11-30); session-host addendum proposed 2026-12-04.
+Status: confirmed (2026-11-30); session-host addendum proposed 2026-12-04; remote-health addendum 2026-12-05.
 
 ## Statement of Intent
 
@@ -38,3 +38,15 @@ Status: proposed, awaiting review. No code exists yet.
 - **Success:** A durable session actor on node A answers an `ask`, is flushed, A is killed
   with `destroyForcibly()`, the replica promotes, and the same `ask` succeeds from node B with
   the state intact.
+
+## Addendum 2026-12-05: Remote health and protocol 3
+
+Status: accepted with the remote-health slice.
+
+- **Wire protocol:** version 3. The two new frames are `HEALTH_REQUEST` (40) and
+  `HEALTH_REPLY` (41); types 36-39 remain reserved for the cluster event bus and telemetry.
+  Mixed-version clusters are still rejected at the handshake.
+- **Remote health:** a read-only, advisory capability (`remoteHealth`, `clusterHealth`). It does
+  not add a control plane, quorum, or a durability guarantee.
+- **Consumer:** remote health is the first runtime dependency of the OpenMeshLive artifact; the
+  cluster health dashboard polls it through `clusterHealth`.

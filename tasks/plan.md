@@ -202,9 +202,11 @@ Design: [`docs/superpowers/specs/2026-11-30-distributed-actor-failover-design.md
 
 ### Verification log
 
-- 2026-12-05: Remote health. `.\mvnw.cmd test` → BUILD SUCCESS (562 tests), `RemoteHealthTest` 6/6 green. Covered:
-  codec round-trips with and without store, cluster aggregation, unknown node, timeout,
-  pending budget, protocol 3 rejection.
+- 2026-12-05: Remote health. `.\mvnw.cmd test` → BUILD SUCCESS (567 tests, 0 failures, 0 errors,
+  0 skipped), `RemoteHealthTest` 8/8 and `HealthWireTest` 2/2 green. Covered: codec round-trips
+  with and without store, all-fields health mapping, cluster aggregation with one and two silent
+  peers, unknown node, timeout, the 64-probe budget (the 65th fails fast), proportional WireSize,
+  and protocol 3 rejection.
 - 2026-12-05: Run on JDK 25 (Temurin 25.0.5) locally; no JDK 21 installed on this machine, so the
   JDK 21 leg is covered by CI only.
 

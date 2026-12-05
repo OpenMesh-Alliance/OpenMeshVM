@@ -9,13 +9,10 @@ import org.openmesh.vm.transport.WireMessage;
  * Maps the runtime's {@link NodeHealth} to the transport-level {@link WireMessage.WireHealth}.
  *
  * <p>The transport must not depend on {@code runtime} or {@code store}, so this is the only place
- * where the two shapes meet. Wire values are untrusted: everything that came from a peer is
- * re-checked before it becomes a {@code NodeHealth}.</p>
+ * where the two shapes meet. Identity and bounds are already validated by the wire record and the
+ * caller; this class only maps fields.</p>
  */
 final class HealthWire {
-
-    /** Mirrors the codec's node-id bound; a longer id is rejected before it is retained. */
-    private static final int MAX_NODE_ID_CHARS = 255;
 
     private HealthWire() {
     }
@@ -40,10 +37,6 @@ final class HealthWire {
 
     static NodeHealth fromWire(WireMessage.WireHealth wire) {
         Objects.requireNonNull(wire, "wire");
-        if (wire.nodeId().length() > MAX_NODE_ID_CHARS) {
-            throw new IllegalArgumentException("wire node id exceeds "
-                    + MAX_NODE_ID_CHARS + " characters: " + wire.nodeId().length());
-        }
         return new NodeHealth(wire.nodeId(), wire.started(), wire.closed(), wire.localActors(),
                 wire.heldReplicas(), wire.unreplicatedDurableActors(), wire.peers(),
                 wire.alivePeers(), wire.deadPeers(), List.copyOf(wire.deadPeerIds()),

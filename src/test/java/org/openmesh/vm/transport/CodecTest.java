@@ -47,7 +47,9 @@ class CodecTest {
                 new WireMessage.AskReply(58L, true, "b", 3L, new byte[] {7}, ""),
                 new WireMessage.AskReply(59L, false, "", 0L, new byte[0], "failed"),
                 new WireMessage.Delete(ACTOR, 60L),
-                new WireMessage.DeleteReply(60L, true, ""));
+                new WireMessage.DeleteReply(60L, true, ""),
+                new WireMessage.HealthRequest(61L, "b"),
+                new WireMessage.HealthReply(61L, false, "b", "boom", null));
         for (WireMessage message : messages) {
             WireMessage decoded = Codec.decode(Codec.encode(message));
             assertDeeplyEquals(message, decoded, message.getClass().getSimpleName());
