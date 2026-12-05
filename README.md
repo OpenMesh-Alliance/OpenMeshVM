@@ -194,9 +194,11 @@ Map<String, NodeHealth> cluster = node.clusterHealth(Duration.ofSeconds(1));
 cluster.forEach((id, health) -> System.out.println(id + " actors=" + health.localActors()));
 ```
 
-- A peer that is unreachable, answers `ok=false`, or replies with the wrong node id is omitted
-  (`remoteHealth` returns empty). A peer that was sent the request but stays silent throws
-  `HealthTimeoutException`; it is never silently reported as absent.
+- A peer that answers `ok=false` or replies with the wrong node id is omitted (`remoteHealth`
+  returns empty), as is a request the transport refuses to queue (a full control budget or a
+  closed session). A configured-but-unreachable peer usually accepts the frame into its outbound
+  queue and then never answers, which throws `HealthTimeoutException`; an unanswered probe is
+  never silently reported as absent.
 - At most 64 health probes are in flight per node; a 65th concurrent call fails fast.
 - Remote values are untrusted: the codec bounds node ids and peer lists before allocation.
 

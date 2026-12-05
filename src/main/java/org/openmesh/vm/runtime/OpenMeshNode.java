@@ -1196,8 +1196,9 @@ public final class OpenMeshNode implements AutoCloseable {
     /**
      * Queries another member's current {@link NodeHealth}.
      *
-     * <p>An unknown node, a self probe that names this node, or an unreachable transport yields
-     * {@link Optional#empty()}; a peer that was sent the request but did not answer throws
+     * <p>An unknown node, a rejected send, or a reply that is not a valid snapshot for the named
+     * peer yields {@link Optional#empty()}; a self probe returns this node's own health without
+     * going to the transport; a peer that was sent the request but did not answer throws
      * {@link HealthTimeoutException}. There is deliberately no liveness shortcut: a
      * connected-but-silent peer is a timeout, not an absent node.</p>
      *
