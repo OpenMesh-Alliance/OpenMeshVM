@@ -2005,6 +2005,11 @@ public final class OpenMeshNode implements AutoCloseable {
                 case WireMessage.StoreStateAck ignored -> storeFallthrough(message);
                 case WireMessage.StoreRangeSync ignored -> storeFallthrough(message);
                 case WireMessage.StoreRangeSyncAck ignored -> storeFallthrough(message);
+                // Remote-health frames are answered by the health path, not the actor handler.
+                case WireMessage.HealthRequest ignored -> {
+                }
+                case WireMessage.HealthReply ignored -> {
+                }
                 case WireMessage.StoreOpId ignored -> {
                 }
                 case WireMessage.StoreKeyDigestEntry ignored -> {

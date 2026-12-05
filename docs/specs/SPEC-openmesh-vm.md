@@ -161,17 +161,37 @@ Message types:
 | 33 | `STORE_STATE_ACK` | syncId, key, versions | replica → replica |
 | 34 | `STORE_RANGE_SYNC` | syncId, reason, shardFrom, shardCount, phase, entries | donor → returning node |
 | 35 | `STORE_RANGE_SYNC_ACK` | syncId, shardFrom, shardCount, phase | returning node → donor |
+| 36–39 | reserved | cluster event bus and telemetry (`docs/superpowers/specs/2026-12-05-bus-and-telemetry-design.md`) | — |
+| 40 | `HEALTH_REQUEST` | requestId, nodeId | any → member |
+| 41 | `HEALTH_REPLY` | requestId, ok, nodeId, error, health? | member → requester |
+
+A `HEALTH_REPLY` carries a health snapshot only when `ok`; a failed probe carries `error` and no
+health. The snapshot is, in order: nodeId, started, closed, localActors, heldReplicas,
+unreplicatedDurableActors, peers, alivePeers, deadPeers, deadPeerIds (`int count` then each peer
+id), oldestDeadPeerAgeMillis, pendingTells, oldestPendingTellAgeMillis, pendingPushes, pendingMoves,
+directoryEntries, pendingFlushes, oldestPendingFlushAgeMillis, unsyncedMailboxes,
+replicationLagActors, mailboxDepth, outboundQueueDepth, droppedFrames, inboundDroppedFrames,
+inboundRejections, acceptFailures, outboundQueuedBytes, pendingRepairs,
+oldestPendingRepairAgeMillis, allocatedBlocks, slabCount, mailboxRejected, endpointDropped,
+askTimeouts, tombstones, store. `store` is a presence byte followed by keys, bytes, shards,
+readyShards, syncShards, replicas, deltasOut, deltasDropped, hints, hintBytes, repairs,
+repairAgeMillis, digestBytes, collections, indexBytes, sweeps, liveNodes; the byte is 0 when the
+store is disabled. Node and peer ids are limited to 255 UTF-8 bytes, and a reply carries at most
+1024 dead peer ids; inbound values beyond either bound are rejected before allocation.
 
 A mailbox is encoded as `int count`, then per message: `long messageId`, `string sender`, `bytes payload`. Ask messages are owner-local and are never encoded into a mailbox snapshot (§12.1). Sender ids are limited to 128 characters and their UTF-8 bytes count toward the mailbox byte budget alongside the payload, both for a live mailbox and for a stored replica. Continuous replication is skipped while the mailbox is non-empty, so it cannot erase a flushed mailbox; once the mailbox drains, the owner sends the new state with an empty mailbox. A `STATE_SYNC` with `mailboxIncluded = false` keeps the replica's existing mailbox, and the replica ignores it when the mailbox version does not match. Every state sync carries a unique `snapshotId`, echoed by `STATE_ACK`; a flush completes only when the ack names the snapshot that included its mailbox.
 
 Unknown message types decode to an internal `Unknown` marker, are logged at `DEBUG`, and the frame is skipped; the connection stays open (forward compatibility). Encoding an unknown type is rejected.
 
-There are 35 message types in v0.1, as listed above. Types 23-35 belong to the optional
-cluster store plane (`Builder.store(StoreOptions)`).
+There are 37 message types in v0.1, as listed above. Types 23-35 belong to the optional
+cluster store plane (`Builder.store(StoreOptions)`), types 36-39 are reserved for the cluster
+event bus and telemetry, and types 40-41 report remote health.
 
-`HELLO` carries protocol version 2. The handshake fails and the session is closed when the
+`HELLO` carries protocol version 3. The handshake fails and the session is closed when the
 versions differ; v0.1 has no rolling upgrade. Unknown message types are still skipped for
-forward compatibility, but a version mismatch is rejected before any other frame.
+forward compatibility, but a version mismatch is rejected before any other frame. Version 3
+bumps the wire version once for the reserved bus/telemetry frames and the health frames; the
+existing frames are unchanged.
 
 `PLACEMENT` is accepted from any configured member, because a move's source announces the new owner (which may be another node). Members are trusted in v0: there is no authentication, so a member can forge any control frame; the static-membership allowlist only keeps non-members out.
 
@@ -390,7 +410,7 @@ v0.1 is done when the full suite is green and:
 - Create-if-absent is still not cluster-wide; two nodes can create the same id during a partition. Resume tokens and placement epochs fence the stale owner, but v0.1 cannot stop it.
 - Actor capacity is fixed and rounded up to a size class; there is no growth, compaction, or state-layout migration.
 - Deletion tombstones expire (default 10 minutes). A node partitioned longer can resurrect an old placement; session ids are random and never reused, so this is a leak, not a duplicate session.
-- Protocol version 2 rejects mixed-version clusters; there is no rolling upgrade.
+- Protocol version 3 rejects mixed-version clusters; there is no rolling upgrade.
 - The cluster store is opt-in (`Builder.store(StoreOptions)`); it has no watch/subscribe or
   change feed, and it is separate from actor state.
 

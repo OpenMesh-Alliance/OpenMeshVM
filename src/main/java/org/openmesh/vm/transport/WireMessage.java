@@ -114,6 +114,48 @@ public sealed interface WireMessage {
     record FlushReply(long requestId, boolean ok, long version, String error) implements WireMessage {
     }
 
+    // ---- Health ----
+    //
+    // A health probe and its snapshot. The wire records carry plain values so the transport does
+    // not depend on the runtime's NodeHealth or the store's StoreStats; the runtime maps between
+    // them.
+
+    record HealthRequest(long requestId, String nodeId) implements WireMessage {
+    }
+
+    /** Reply to a {@link HealthRequest}; {@code health} is present exactly when {@code ok}. */
+    record HealthReply(long requestId, boolean ok, String nodeId, String error, WireHealth health)
+            implements WireMessage {
+        public HealthReply {
+            if (ok && health == null) {
+                throw new IllegalArgumentException("a successful health reply must carry health");
+            }
+            if (!ok && health != null) {
+                throw new IllegalArgumentException("a failed health reply must not carry health");
+            }
+        }
+    }
+
+    record WireHealth(String nodeId, boolean started, boolean closed, int localActors,
+                      int heldReplicas, int unreplicatedDurableActors, int peers, int alivePeers,
+                      int deadPeers, List<String> deadPeerIds, long oldestDeadPeerAgeMillis,
+                      int pendingTells, long oldestPendingTellAgeMillis, int pendingPushes,
+                      int pendingMoves, int directoryEntries, int pendingFlushes,
+                      long oldestPendingFlushAgeMillis, int unsyncedMailboxes,
+                      int replicationLagActors, int mailboxDepth, int outboundQueueDepth,
+                      long droppedFrames, long inboundDroppedFrames, long inboundRejections,
+                      long acceptFailures, long outboundQueuedBytes, int pendingRepairs,
+                      long oldestPendingRepairAgeMillis, int allocatedBlocks, int slabCount,
+                      long mailboxRejected, long endpointDropped, long askTimeouts, int tombstones,
+                      WireStoreStats store) {
+    }
+
+    record WireStoreStats(long keys, long bytes, int shards, int readyShards, int syncShards,
+                          int replicas, long deltasOut, long deltasDropped, long hints,
+                          long hintBytes, long repairs, long repairAgeMillis, long digestBytes,
+                          long collections, long indexBytes, long sweeps, int liveNodes) {
+    }
+
     // ---- Store (CRDT store plane) ----
     //
     // These frames belong to the node's store capability. The transport package must not depend

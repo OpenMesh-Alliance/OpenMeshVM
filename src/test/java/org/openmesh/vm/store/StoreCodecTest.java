@@ -128,7 +128,7 @@ class StoreCodecTest {
     @Test
     void unknownTypeStillDecodesToUnknown() {
         assertEquals(new WireMessage.Unknown(99), Codec.decode(new byte[] {99}));
-        assertEquals(new WireMessage.Unknown(40), Codec.decode(new byte[] {40}));
+        assertEquals(new WireMessage.Unknown(42), Codec.decode(new byte[] {42}));
         assertThrows(ProtocolException.class, () -> Codec.encode(new WireMessage.Unknown(99)));
     }
 

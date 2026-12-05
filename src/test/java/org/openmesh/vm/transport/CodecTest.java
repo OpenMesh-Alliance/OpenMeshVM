@@ -7,6 +7,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import java.lang.reflect.RecordComponent;
 import java.util.List;
+import java.util.stream.IntStream;
 import org.junit.jupiter.api.Test;
 import org.openmesh.vm.api.ActorId;
 import org.openmesh.vm.api.Message;
@@ -85,6 +86,40 @@ class CodecTest {
         // type TELL + actor string length -1
         byte[] broken = {5, 0, 0, 0, -1};
         assertThrows(ProtocolException.class, () -> Codec.decode(broken));
+    }
+
+    @Test
+    void roundTripsHealthRequestAndReplyWithoutStore() throws Exception {
+        WireMessage.HealthRequest request = new WireMessage.HealthRequest(7L, "b");
+        assertEquals(request, Codec.decode(Codec.encode(request)));
+
+        WireMessage.WireHealth health = new WireMessage.WireHealth("b", true, false,
+                3, 1, 0, 2, 1, 1, List.of("c"), 1200L, 4, 300L, 2, 0, 9, 1, 40L,
+                0, 1, 12, 5, 6L, 7L, 8L, 9L, 10L, 0, 0L, 11, 1, 2L, 3L, 4L, 5, null);
+        WireMessage.HealthReply reply = new WireMessage.HealthReply(7L, true, "b", "", health);
+        assertEquals(reply, Codec.decode(Codec.encode(reply)));
+    }
+
+    @Test
+    void roundTripsHealthReplyWithStore() throws Exception {
+        WireMessage.WireStoreStats store = new WireMessage.WireStoreStats(
+                100L, 2048L, 64, 64, 0, 1, 10L, 0L, 0L, 0L, 2L, 0L, 0L, 0L, 0L, 3L, 2);
+        WireMessage.WireHealth health = new WireMessage.WireHealth("c", true, false,
+                0, 0, 0, 0, 0, 0, List.of(), 0L, 0, 0L, 0, 0, 0, 0, 0L,
+                0, 0, 0, 0, 0L, 0L, 0L, 0L, 0L, 0, 0L, 0, 0, 0L, 0L, 0L, 0, store);
+        WireMessage.HealthReply reply = new WireMessage.HealthReply(8L, true, "c", "", health);
+        assertEquals(reply, Codec.decode(Codec.encode(reply)));
+    }
+
+    @Test
+    void rejectsAnOversizedDeadPeerList() {
+        // The codec rejects more than 1024 peer ids, so this test pins the codec-level bound.
+        List<String> peers = IntStream.range(0, 1025).mapToObj(i -> "p" + i).toList();
+        WireMessage.HealthReply reply = new WireMessage.HealthReply(1L, true, "b", "",
+                new WireMessage.WireHealth("b", true, false, 0, 0, 0, 0, 0, 0, peers, 0L,
+                        0, 0L, 0, 0, 0, 0, 0L, 0, 0, 0, 0, 0L, 0L, 0L, 0L, 0L, 0, 0L,
+                        0, 0, 0L, 0L, 0L, 0, null));
+        assertThrows(ProtocolException.class, () -> Codec.decode(Codec.encode(reply)));
     }
 
     @Test

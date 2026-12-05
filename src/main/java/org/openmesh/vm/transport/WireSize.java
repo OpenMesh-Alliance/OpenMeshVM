@@ -52,6 +52,9 @@ public final class WireSize {
                     + reply.payload().length + utf8(reply.error());
             case WireMessage.Delete delete -> 48 + utf8(delete.actor().value());
             case WireMessage.DeleteReply reply -> 24 + utf8(reply.error());
+            case WireMessage.HealthRequest request -> 32 + utf8(request.nodeId());
+            case WireMessage.HealthReply reply -> 32 + utf8(reply.nodeId()) + utf8(reply.error())
+                    + (reply.health() == null ? 0 : 1024);
             case WireMessage.StoreHello hello -> 32 + utf8(hello.nodeId())
                     + 4L * hello.codecIds().size();
             case WireMessage.StoreOp op -> 32 + storeOpId(op.opId())

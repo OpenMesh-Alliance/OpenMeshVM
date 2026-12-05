@@ -23,8 +23,11 @@ public final class Codec {
 
     public static final int MAX_BYTES = 16 * 1024 * 1024;
     /** Wire protocol version carried by every {@code HELLO}; mixed versions are rejected. */
-    public static final int PROTOCOL_VERSION = 2;
+    public static final int PROTOCOL_VERSION = 3;
     private static final int WRITE_CHUNK_BYTES = 32 * 1024;
+    /** Node and peer ids are short cluster names; inbound values are bounded before allocation. */
+    private static final int MAX_NODE_ID_BYTES = 255;
+    private static final int MAX_HEALTH_PEERS = 1024;
 
     private static final int HELLO = 1;
     private static final int HEARTBEAT = 2;
@@ -64,6 +67,11 @@ public final class Codec {
     private static final int STORE_STATE_ACK = 33;
     private static final int STORE_RANGE_SYNC = 34;
     private static final int STORE_RANGE_SYNC_ACK = 35;
+
+    // Types 36-39 are reserved for the cluster event bus and telemetry frames. Health is numbered
+    // after that reservation so both designs can land independently under protocol version 3.
+    private static final int HEALTH_REQUEST = 40;
+    private static final int HEALTH_REPLY = 41;
 
     private static final ThreadLocal<Encoder> ENCODERS = ThreadLocal.withInitial(Encoder::new);
     private static final ThreadLocal<Decoder> DECODERS = ThreadLocal.withInitial(Decoder::new);
@@ -298,6 +306,24 @@ public final class Codec {
                         out.writeBoolean(reply.ok());
                         writeString(out, reply.error());
                     }
+                    case WireMessage.HealthRequest request -> {
+                        out.writeByte(HEALTH_REQUEST);
+                        out.writeLong(request.requestId());
+                        writeString(out, request.nodeId());
+                    }
+                    case WireMessage.HealthReply reply -> {
+                        out.writeByte(HEALTH_REPLY);
+                        out.writeLong(reply.requestId());
+                        out.writeBoolean(reply.ok());
+                        writeString(out, reply.nodeId());
+                        writeString(out, reply.error());
+                        if (reply.health() == null) {
+                            out.writeBoolean(false);
+                        } else {
+                            out.writeBoolean(true);
+                            writeHealth(out, reply.health());
+                        }
+                    }
                     case WireMessage.StoreHello hello -> {
                         out.writeByte(STORE_HELLO);
                         writeString(out, hello.nodeId());
@@ -510,6 +536,10 @@ public final class Codec {
                         in.readLong(),
                         in.readBoolean(),
                         readString(in));
+                case HEALTH_REQUEST -> new WireMessage.HealthRequest(
+                        in.readLong(),
+                        readString(in, MAX_NODE_ID_BYTES));
+                case HEALTH_REPLY -> readHealthReply(in);
                 case STORE_HELLO -> new WireMessage.StoreHello(
                         readString(in),
                         in.readLong(),
@@ -649,6 +679,164 @@ public final class Codec {
         if (length < 0 || length > MAX_BYTES || length > available) {
             throw new ProtocolException("invalid length: " + length + " (available " + available + ")");
         }
+    }
+
+    // ---- Health frame helpers ----
+
+    private static WireMessage.HealthReply readHealthReply(DataInputStream in) throws IOException {
+        long requestId = in.readLong();
+        boolean ok = in.readBoolean();
+        String nodeId = readString(in, MAX_NODE_ID_BYTES);
+        String error = readString(in);
+        boolean hasHealth = in.readBoolean();
+        if (hasHealth != ok) {
+            throw new ProtocolException("health presence does not match reply status");
+        }
+        WireMessage.WireHealth health = hasHealth ? readHealth(in) : null;
+        return new WireMessage.HealthReply(requestId, ok, nodeId, error, health);
+    }
+
+    private static void writeHealth(DataOutputStream out, WireMessage.WireHealth health)
+            throws IOException {
+        writeString(out, health.nodeId());
+        out.writeBoolean(health.started());
+        out.writeBoolean(health.closed());
+        out.writeInt(health.localActors());
+        out.writeInt(health.heldReplicas());
+        out.writeInt(health.unreplicatedDurableActors());
+        out.writeInt(health.peers());
+        out.writeInt(health.alivePeers());
+        out.writeInt(health.deadPeers());
+        writePeerIds(out, health.deadPeerIds());
+        out.writeLong(health.oldestDeadPeerAgeMillis());
+        out.writeInt(health.pendingTells());
+        out.writeLong(health.oldestPendingTellAgeMillis());
+        out.writeInt(health.pendingPushes());
+        out.writeInt(health.pendingMoves());
+        out.writeInt(health.directoryEntries());
+        out.writeInt(health.pendingFlushes());
+        out.writeLong(health.oldestPendingFlushAgeMillis());
+        out.writeInt(health.unsyncedMailboxes());
+        out.writeInt(health.replicationLagActors());
+        out.writeInt(health.mailboxDepth());
+        out.writeInt(health.outboundQueueDepth());
+        out.writeLong(health.droppedFrames());
+        out.writeLong(health.inboundDroppedFrames());
+        out.writeLong(health.inboundRejections());
+        out.writeLong(health.acceptFailures());
+        out.writeLong(health.outboundQueuedBytes());
+        out.writeInt(health.pendingRepairs());
+        out.writeLong(health.oldestPendingRepairAgeMillis());
+        out.writeInt(health.allocatedBlocks());
+        out.writeInt(health.slabCount());
+        out.writeLong(health.mailboxRejected());
+        out.writeLong(health.endpointDropped());
+        out.writeLong(health.askTimeouts());
+        out.writeInt(health.tombstones());
+        if (health.store() == null) {
+            out.writeBoolean(false);
+        } else {
+            out.writeBoolean(true);
+            writeStoreStats(out, health.store());
+        }
+    }
+
+    private static WireMessage.WireHealth readHealth(DataInputStream in) throws IOException {
+        String nodeId = readString(in, MAX_NODE_ID_BYTES);
+        boolean started = in.readBoolean();
+        boolean closed = in.readBoolean();
+        int localActors = in.readInt();
+        int heldReplicas = in.readInt();
+        int unreplicatedDurableActors = in.readInt();
+        int peers = in.readInt();
+        int alivePeers = in.readInt();
+        int deadPeers = in.readInt();
+        List<String> deadPeerIds = readPeerIds(in);
+        long oldestDeadPeerAgeMillis = in.readLong();
+        int pendingTells = in.readInt();
+        long oldestPendingTellAgeMillis = in.readLong();
+        int pendingPushes = in.readInt();
+        int pendingMoves = in.readInt();
+        int directoryEntries = in.readInt();
+        int pendingFlushes = in.readInt();
+        long oldestPendingFlushAgeMillis = in.readLong();
+        int unsyncedMailboxes = in.readInt();
+        int replicationLagActors = in.readInt();
+        int mailboxDepth = in.readInt();
+        int outboundQueueDepth = in.readInt();
+        long droppedFrames = in.readLong();
+        long inboundDroppedFrames = in.readLong();
+        long inboundRejections = in.readLong();
+        long acceptFailures = in.readLong();
+        long outboundQueuedBytes = in.readLong();
+        int pendingRepairs = in.readInt();
+        long oldestPendingRepairAgeMillis = in.readLong();
+        int allocatedBlocks = in.readInt();
+        int slabCount = in.readInt();
+        long mailboxRejected = in.readLong();
+        long endpointDropped = in.readLong();
+        long askTimeouts = in.readLong();
+        int tombstones = in.readInt();
+        WireMessage.WireStoreStats store = in.readBoolean() ? readStoreStats(in) : null;
+        return new WireMessage.WireHealth(nodeId, started, closed, localActors, heldReplicas,
+                unreplicatedDurableActors, peers, alivePeers, deadPeers, deadPeerIds,
+                oldestDeadPeerAgeMillis, pendingTells, oldestPendingTellAgeMillis, pendingPushes,
+                pendingMoves, directoryEntries, pendingFlushes, oldestPendingFlushAgeMillis,
+                unsyncedMailboxes, replicationLagActors, mailboxDepth, outboundQueueDepth,
+                droppedFrames, inboundDroppedFrames, inboundRejections, acceptFailures,
+                outboundQueuedBytes, pendingRepairs, oldestPendingRepairAgeMillis, allocatedBlocks,
+                slabCount, mailboxRejected, endpointDropped, askTimeouts, tombstones, store);
+    }
+
+    private static void writePeerIds(DataOutputStream out, List<String> peerIds) throws IOException {
+        out.writeInt(peerIds.size());
+        for (String peerId : peerIds) {
+            writeString(out, peerId);
+        }
+    }
+
+    private static List<String> readPeerIds(DataInputStream in) throws IOException {
+        int count = in.readInt();
+        if (count < 0 || count > MAX_HEALTH_PEERS) {
+            throw new ProtocolException("invalid peer count: " + count);
+        }
+        if (count > in.available() / Integer.BYTES) {
+            throw new ProtocolException("invalid peer count: " + count
+                    + " (available " + in.available() + ")");
+        }
+        List<String> peerIds = new ArrayList<>(count);
+        for (int i = 0; i < count; i++) {
+            peerIds.add(readString(in, MAX_NODE_ID_BYTES));
+        }
+        return peerIds;
+    }
+
+    private static void writeStoreStats(DataOutputStream out, WireMessage.WireStoreStats store)
+            throws IOException {
+        out.writeLong(store.keys());
+        out.writeLong(store.bytes());
+        out.writeInt(store.shards());
+        out.writeInt(store.readyShards());
+        out.writeInt(store.syncShards());
+        out.writeInt(store.replicas());
+        out.writeLong(store.deltasOut());
+        out.writeLong(store.deltasDropped());
+        out.writeLong(store.hints());
+        out.writeLong(store.hintBytes());
+        out.writeLong(store.repairs());
+        out.writeLong(store.repairAgeMillis());
+        out.writeLong(store.digestBytes());
+        out.writeLong(store.collections());
+        out.writeLong(store.indexBytes());
+        out.writeLong(store.sweeps());
+        out.writeInt(store.liveNodes());
+    }
+
+    private static WireMessage.WireStoreStats readStoreStats(DataInputStream in) throws IOException {
+        return new WireMessage.WireStoreStats(in.readLong(), in.readLong(), in.readInt(),
+                in.readInt(), in.readInt(), in.readInt(), in.readLong(), in.readLong(),
+                in.readLong(), in.readLong(), in.readLong(), in.readLong(), in.readLong(),
+                in.readLong(), in.readLong(), in.readLong(), in.readInt());
     }
 
     // ---- Store frame helpers ----
