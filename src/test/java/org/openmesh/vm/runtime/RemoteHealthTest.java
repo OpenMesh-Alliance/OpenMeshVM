@@ -11,6 +11,7 @@ import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.time.Duration;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -89,6 +90,43 @@ class RemoteHealthTest {
             }
         }
     }
+
+    @Test
+    void clusterHealthKeepsAnAnsweredPeerWhenTheSilentPeerExhaustsTheDeadline() throws Exception {
+        int probePort = TestSupport.freePort();
+        int portA = TestSupport.freePort();
+        int portB = TestSupport.freePort();
+        try (SilentPeer probe = new SilentPeer(probePort);
+             OpenMeshNode b = TestSupport.counterNode("b", portB)
+                     .peer("a", "127.0.0.1", portA).build();
+             OpenMeshNode a = TestSupport.counterNode("a", portA)
+                     .peer("probe", "127.0.0.1", probePort)
+                     .peer("b", "127.0.0.1", portB).build()) {
+            a.start();
+            b.start();
+            TestSupport.awaitContact(a, "probe");
+            TestSupport.awaitContact(a, "b");
+            b.createActor("counter-1", CounterActor.TYPE, false);
+
+            Map<String, NodeHealth> cluster = a.clusterHealth(Duration.ofMillis(500));
+
+            assertEquals(Set.of("a", "b"), cluster.keySet());
+            assertEquals(1, cluster.get("b").localActors());
+        }
+    }
+
+    @Test
+    void aSnapshotNamingAnotherNodeIsRejected() throws Exception {
+        int probePort = TestSupport.freePort();
+        try (MismatchedHealthPeer probe = new MismatchedHealthPeer(probePort);
+             OpenMeshNode a = TestSupport.counterNode("a", 0)
+                     .peer("probe", "127.0.0.1", probePort).build()) {
+            a.start();
+            TestSupport.awaitContact(a, "probe");
+
+            assertTrue(a.remoteHealth("probe", Duration.ofSeconds(2)).isEmpty());
+        }
+    }
 }
 
 /** A listening peer that completes the handshake, stays alive, and answers no frames. */
@@ -125,6 +163,49 @@ final class SilentPeer implements AutoCloseable {
     @Override
     public void close() throws IOException {
         running.set(false);
+        server.close();
+    }
+}
+
+/**
+ * A peer that answers a health probe with a matching envelope but a snapshot that names another
+ * node, so only the inner snapshot check can reject it.
+ */
+final class MismatchedHealthPeer implements AutoCloseable {
+
+    private final ServerSocket server;
+
+    MismatchedHealthPeer(int port) throws IOException {
+        server = new ServerSocket(port, 1, InetAddress.getLoopbackAddress());
+        Thread.ofPlatform().daemon().start(() -> {
+            try (Socket socket = server.accept();
+                 DataInputStream in = new DataInputStream(socket.getInputStream());
+                 DataOutputStream out = new DataOutputStream(socket.getOutputStream())) {
+                TestFrames.writeFrame(out, new WireMessage.Hello("probe"));
+                TestFrames.readFrame(in);                       // the node's HELLO
+                TestFrames.writeFrame(out, new WireMessage.Heartbeat("probe", 1L));
+                boolean answered = false;
+                while (true) {
+                    WireMessage message = TestFrames.readFrame(in);
+                    if (message instanceof WireMessage.HealthRequest request && !answered) {
+                        answered = true;
+                        TestFrames.writeFrame(out, new WireMessage.HealthReply(
+                                request.requestId(), true, "probe", "", healthFor("other")));
+                    }
+                }
+            } catch (IOException ignored) {
+            }
+        });
+    }
+
+    private static WireMessage.WireHealth healthFor(String nodeId) {
+        return new WireMessage.WireHealth(nodeId, true, false,
+                0, 0, 0, 0, 0, 0, List.of(), 0L, 0, 0L, 0, 0, 0, 0, 0L,
+                0, 0, 0, 0, 0L, 0L, 0L, 0L, 0L, 0, 0L, 0, 0, 0L, 0L, 0L, 0, null);
+    }
+
+    @Override
+    public void close() throws IOException {
         server.close();
     }
 }

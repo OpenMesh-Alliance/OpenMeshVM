@@ -779,7 +779,8 @@ public final class TcpTransport implements Transport {
     /**
      * Bulk data keeps wire order with other bulk data. A flush request deliberately stays on the
      * data queue: it is a barrier and must not overtake a tell the same peer sent just before it.
-     * Its reply is a control frame so the caller gets it ahead of a tell burst.
+     * Its reply is a control frame so the caller gets it ahead of a tell burst. Health requests
+     * and replies are control too, so a busy mailbox or tell burst cannot delay the answer.
      */
     static boolean orderedWithTells(WireMessage message) {
         return outboundClass(message) == OutboundClass.DATA;
@@ -792,6 +793,8 @@ public final class TcpTransport implements Transport {
         if (message instanceof WireMessage.Query || message instanceof WireMessage.QueryReply
                 || message instanceof WireMessage.Move || message instanceof WireMessage.MoveReply
                 || message instanceof WireMessage.FlushReply
+                || message instanceof WireMessage.HealthRequest
+                || message instanceof WireMessage.HealthReply
                 || message instanceof WireMessage.AskReply
                 || message instanceof WireMessage.DeleteReply
                 || message instanceof WireMessage.TellAck || message instanceof WireMessage.StateAck

@@ -33,6 +33,11 @@ class FlushWireOrderTest {
         assertTrue(!TcpTransport.orderedWithTells(new WireMessage.Query(actor, 1)),
                 "queries may be prioritized");
         assertTrue(!TcpTransport.orderedWithTells(new WireMessage.FlushReply(1, true, 0, "")));
+        assertTrue(!TcpTransport.orderedWithTells(new WireMessage.HealthRequest(1, "b")),
+                "a health request is control traffic");
+        assertTrue(!TcpTransport.orderedWithTells(
+                        new WireMessage.HealthReply(1, false, "b", "boom", null)),
+                "a health reply is control traffic");
     }
 
     @Test

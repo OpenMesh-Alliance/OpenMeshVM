@@ -1256,6 +1256,12 @@ public final class OpenMeshNode implements AutoCloseable {
                 if (wire == null) {
                     return Optional.empty();
                 }
+                if (!wire.nodeId().equals(nodeId)) {
+                    LOG.log(System.Logger.Level.DEBUG,
+                            "[" + selfId + "] ignoring health snapshot for " + nodeId
+                                    + " claiming " + TcpTransport.displayId(wire.nodeId()));
+                    return Optional.empty();
+                }
                 return Optional.of(HealthWire.fromWire(wire));
             } finally {
                 pendingReplies.remove(requestId);
@@ -1306,7 +1312,9 @@ public final class OpenMeshNode implements AutoCloseable {
         for (Map.Entry<String, Future<Optional<NodeHealth>>> query : queries) {
             long remaining = deadline - System.nanoTime();
             if (remaining <= 0) {
-                query.getValue().cancel(true);
+                // A peer that answered before a slow peer consumed the deadline must still count;
+                // only futures that are actually still running are dropped.
+                includeCompleted(query, result);
                 continue;
             }
             try {
@@ -1326,6 +1334,28 @@ public final class OpenMeshNode implements AutoCloseable {
             }
         }
         return result;
+    }
+
+    /** Takes a finished answer after the shared deadline; cancels the future only if it runs. */
+    private static void includeCompleted(
+            Map.Entry<String, Future<Optional<NodeHealth>>> query,
+            Map<String, NodeHealth> result) {
+        Future<Optional<NodeHealth>> future = query.getValue();
+        if (!future.isDone()) {
+            future.cancel(true);
+            return;
+        }
+        if (future.isCancelled()) {
+            return;
+        }
+        try {
+            future.get(0, TimeUnit.NANOSECONDS)
+                    .ifPresent(health -> result.put(query.getKey(), health));
+        } catch (TimeoutException | ExecutionException | CancellationException e) {
+            // Finished without a usable snapshot: omit this peer.
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
     }
 
     /** Lazily creates the two-thread pool used to fan a cluster health request out. */
